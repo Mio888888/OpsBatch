@@ -1,5 +1,5 @@
-//! External MCP card of the tool-access tab (`ExternalMcpCard` + `ExternalMcpHttpSection`): the switches and limits of
-//! the bridge that lets an outside agent drive the app, and the client setup snippets.
+//! External MCP settings page (`ExternalMcpCard`): switch & status, "Send to AI to install" prompt card,
+//! and a collapsible "Manual setup & more options" section (approval/mode settings, CLI/JSON snippets, HTTP).
 //!
 //! The settings are stored and the snippets generated here. The bridge itself (`crate::mcp_bridge`) serves the
 //! Streamable HTTP transport and, through `opsbatch --mcp-stdio` (a launcher script next to the discovery file), the
@@ -8,10 +8,11 @@
 use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
-use gpui_kit::component::button::Button;
+use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::InputState;
 use gpui_kit::component::select::Select;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_ai::prefs::external_mcp::{self as mcp, ApprovalAlert, Mode};
 use ops_ai::prefs::PermissionMode;
@@ -19,6 +20,7 @@ use ops_i18n::t;
 
 use super::ui::{self, CopyBlock};
 use crate::ai::prefs_store::{PrefsEvent, PrefsStore};
+use crate::terminal::workspace::{workspace, ConnState};
 use crate::widgets::choice::{confirmed_value, new_select, Choice, ChoiceSelect};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -50,13 +52,21 @@ impl Client {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Transport {
+    Stdio,
+    Http,
+}
+
 pub struct ExternalMcpCard {
     store: Entity<PrefsStore>,
     client: Client,
+    transport: Transport,
+    advanced_open: bool,
+    http_bind_open: bool,
     mode: Entity<ChoiceSelect>,
     approval: Entity<ChoiceSelect>,
     idle_timeout: Entity<InputState>,
-    session_idle_timeout: Entity<InputState>,
     port: Entity<InputState>,
     listen_address: Entity<InputState>,
     client_host: Entity<InputState>,
@@ -86,12 +96,27 @@ fn alert_choices() -> Vec<Choice> {
         .collect()
 }
 
+fn connected_sessions_count(cx: &App) -> usize {
+    let ws = workspace(cx).read(cx);
+    let mut count = 0;
+    for tab in ws.tabs() {
+        if tab.pane.is_some() && tab.state == ConnState::Connected {
+            count += 1;
+        }
+        if let Some(split) = &tab.split {
+            if split.pane.is_some() && split.state == ConnState::Connected {
+                count += 1;
+            }
+        }
+    }
+    count
+}
+
 impl ExternalMcpCard {
     pub fn new(store: Entity<PrefsStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let mode = cx.new(|cx| new_select(mode_choices(), "persistent", window, cx));
         let approval = cx.new(|cx| new_select(alert_choices(), "unfocused", window, cx));
         let idle_timeout = cx.new(|cx| InputState::new(window, cx));
-        let session_idle_timeout = cx.new(|cx| InputState::new(window, cx));
         let port = cx.new(|cx| InputState::new(window, cx));
         let listen_address = cx.new(|cx| {
             InputState::new(window, cx)
@@ -107,6 +132,7 @@ impl ExternalMcpCard {
                 Some(t!("ncai.externalMcp.universalSetupPrompt")),
                 String::new(),
             )
+            .max_height(220.)
         });
         let snippets = (0..3)
             .map(|i| cx.new(|_| CopyBlock::new(format!("ai-mcp-snippet-{i}"), None, String::new())))
@@ -126,6 +152,9 @@ impl ExternalMcpCard {
             }),
             cx.observe(&crate::mcp_bridge::bridge(cx), |this, _, cx| {
                 this.refresh_blocks(cx);
+                cx.notify();
+            }),
+            cx.observe(&workspace(cx), |_, _, cx| {
                 cx.notify();
             }),
             cx.subscribe_in(&mode, window, |this, _, ev, _, cx| {
@@ -154,19 +183,6 @@ impl ExternalMcpCard {
                 }
                 this.sync(window, cx);
             }),
-            ui::on_commit(
-                &session_idle_timeout,
-                window,
-                cx,
-                |this, text, window, cx| {
-                    if let Some(n) = ui::parse_int(&text) {
-                        this.update(cx, |m| {
-                            m.session_idle_timeout_minutes = n.clamp(1, 1440) as u32
-                        });
-                    }
-                    this.sync(window, cx);
-                },
-            ),
             ui::on_commit(&port, window, cx, |this, text, _, cx| {
                 this.commit_port(&text, cx)
             }),
@@ -180,10 +196,12 @@ impl ExternalMcpCard {
         let mut this = Self {
             store,
             client: Client::Codex,
+            transport: Transport::Stdio,
+            advanced_open: false,
+            http_bind_open: false,
             mode,
             approval,
             idle_timeout,
-            session_idle_timeout,
             port,
             listen_address,
             client_host,
@@ -229,6 +247,11 @@ impl ExternalMcpCard {
             .update(cx, |s, cx| s.update(cx, |p| f(&mut p.external_mcp)));
     }
 
+    pub fn set_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
+        self.store
+            .update(cx, |s, cx| s.update(cx, |p| p.global_permission_mode = mode));
+    }
+
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let s = self.settings(cx);
         self.mode.update(cx, |sel, cx| {
@@ -243,12 +266,6 @@ impl ExternalMcpCard {
             window,
             cx,
         );
-        ui::set_input(
-            &self.session_idle_timeout,
-            &s.session_idle_timeout_minutes.to_string(),
-            window,
-            cx,
-        );
         ui::set_input(&self.port, &s.http.port.to_string(), window, cx);
         ui::set_input(&self.listen_address, &s.http.listen_address, window, cx);
         ui::set_input(&self.client_host, &s.http.client_host, window, cx);
@@ -256,19 +273,25 @@ impl ExternalMcpCard {
         cx.notify();
     }
 
-    /// Rewrites the snippets for the selected client and the HTTP transport.
+    /// Rewrites the onboarding prompt and snippets for the selected client and transport.
     fn refresh_blocks(&mut self, cx: &mut Context<Self>) {
         let s = self.settings(cx);
         let (launcher, discovery) = {
             let b = crate::mcp_bridge::bridge(cx).read(cx);
             (b.launcher_path(), b.discovery_path())
         };
-        self.prompt.update(cx, |b, cx| {
-            b.set_text(
-                mcp::onboarding_prompt(launcher.as_deref(), discovery.as_deref()),
-                cx,
-            )
-        });
+        let url = mcp::http_url(&s.http.listen_address, s.http.port, &s.http.client_host);
+        let prompt_text = if s.http.enabled
+            && self.transport == Transport::Http
+            && !url.is_empty()
+            && !s.http.token.is_empty()
+        {
+            mcp::http_onboarding_prompt(&url, &s.http.token)
+        } else {
+            mcp::onboarding_prompt(launcher.as_deref(), discovery.as_deref())
+        };
+        self.prompt.update(cx, |b, cx| b.set_text(prompt_text, cx));
+
         let texts: Vec<(Option<String>, String)> = match (&launcher, self.client) {
             (None, _) => Vec::new(),
             (Some(l), Client::Codex) => vec![
@@ -313,7 +336,7 @@ impl ExternalMcpCard {
                 b.set_text(text, cx);
             });
         }
-        let url = mcp::http_url(&s.http.listen_address, s.http.port, &s.http.client_host);
+
         let rows: Vec<(String, String)> = if url.is_empty() || s.http.token.is_empty() {
             Vec::new()
         } else {
@@ -355,6 +378,11 @@ impl ExternalMcpCard {
     }
 
     pub fn set_http_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        self.transport = if enabled {
+            Transport::Http
+        } else {
+            Transport::Stdio
+        };
         self.update(cx, |m| {
             m.http.enabled = enabled;
             if enabled && m.http.token.is_empty() {
@@ -399,6 +427,9 @@ impl ExternalMcpCard {
     }
 
     pub fn set_allow_custom_bind(&mut self, on: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if on {
+            self.http_bind_open = true;
+        }
         self.update(cx, |m| m.http.allow_custom_bind = on);
         self.sync(window, cx);
     }
@@ -407,9 +438,9 @@ impl ExternalMcpCard {
 impl Render for ExternalMcpCard {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui_colors = crate::theme::ui(cx);
-        let theme = cx.theme().clone();
+        let danger = cx.theme().danger;
         let s = self.settings(cx);
-        let mode = self.store.read(cx).prefs().global_permission_mode;
+        let perm_mode = self.store.read(cx).prefs().global_permission_mode;
         let weak = cx.entity().downgrade();
 
         let bridge_status = crate::mcp_bridge::bridge(cx).read(cx).status().clone();
@@ -422,372 +453,582 @@ impl Render for ExternalMcpCard {
                 (t!("ncai.externalMcp.status.starting"), ui::amber())
             }
             crate::mcp_bridge::BridgeStatus::Error(_) => {
-                (t!("ncai.externalMcp.status.error"), theme.danger)
+                (t!("ncai.externalMcp.status.error"), danger)
             }
             _ => (t!("ncai.externalMcp.status.unavailable"), ui::amber()),
         };
-        let bridge_note: Option<(String, Hsla)> = match (&bridge_status, s.enabled) {
-            (_, false) => Some((
-                t!("ncai.externalMcp.bridgeUnavailable"),
-                ui_colors.text_muted,
-            )),
-            (crate::mcp_bridge::BridgeStatus::Running(url), _) if s.http.enabled => {
-                Some((t!("mcp.listening", url = url.clone()), ui::green()))
-            }
-            (crate::mcp_bridge::BridgeStatus::Running(_), _) => {
-                Some((t!("mcp.stdioReady"), ui::green()))
-            }
-            (crate::mcp_bridge::BridgeStatus::Error(e), _) => Some((
-                match e.as_str() {
-                    "port_in_use" => t!("mcp.portInUse"),
-                    "invalid_address" => t!("mcp.invalidAddress"),
-                    other => other.to_string(),
-                },
-                theme.danger,
-            )),
-            _ => None,
-        };
+
+        // 卡片 1：对外 MCP 开关与状态
         let w = weak.clone();
         let enable_row = ui::setting_row(
             Some(t!("ncai.externalMcp.title")),
             None,
             h_flex()
-                .gap(px(12.))
+                .gap(px(10.))
                 .items_center()
                 .child(
                     div()
                         .id("ai-mcp-status")
                         .test_support()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(status_color)
-                        .child(status_text),
+                        .child(ui::pill(status_text, status_color)),
                 )
                 .child(ui::switch("ai-mcp-enabled", s.enabled, move |on, _, cx| {
                     let _ = w.update(cx, |this, cx| this.set_enabled(on, cx));
                 })),
             cx,
         );
-        let w = weak.clone();
-        let mut rows = vec![
-            enable_row,
-            ui::setting_row(
-                Some(t!("ncai.externalMcp.mode")),
-                Some(t!("ncai.externalMcp.mode.description")),
-                div().w(px(160.)).child(Select::new(&self.mode)),
-                cx,
-            ),
-        ];
-        if s.mode == Mode::Temporary {
-            rows.push(ui::setting_row(
-                Some(t!("ncai.externalMcp.idleTimeout")),
-                Some(t!("ncai.externalMcp.idleTimeout.description")),
+
+        let connected_sessions = connected_sessions_count(cx);
+        let status_row: AnyElement = match (&bridge_status, s.enabled) {
+            (_, false) => div()
+                .id("ai-mcp-note")
+                .test_support()
+                .child(ui::muted_text(t!("mcp.disabledHint"), cx))
+                .into_any_element(),
+            (crate::mcp_bridge::BridgeStatus::Running(url), _) => {
+                let summary = if s.http.enabled {
+                    t!("mcp.listening", url = url.clone())
+                } else {
+                    t!("mcp.stdioReady")
+                };
                 h_flex()
+                    .id("ai-mcp-note")
+                    .test_support()
+                    .w_full()
                     .gap(px(8.))
                     .items_center()
-                    .child(ui::input(&self.idle_timeout, 80.))
+                    .justify_between()
+                    .flex_wrap()
                     .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(ui_colors.text_muted)
-                            .child(t!("ncai.externalMcp.idleTimeout.minutes")),
-                    ),
-                cx,
-            ));
-        }
-        rows.push(ui::setting_row(
-            Some(t!("ncai.externalMcp.sessionIdleTimeout")),
-            Some(t!("ncai.externalMcp.sessionIdleTimeout.description")),
-            h_flex()
-                .gap(px(8.))
-                .items_center()
-                .child(ui::input(&self.session_idle_timeout, 80.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(ui_colors.text_muted)
-                        .child(t!("ncai.externalMcp.idleTimeout.minutes")),
-                ),
-            cx,
-        ));
-        rows.push(ui::setting_row(
-            Some(t!("ncai.externalMcp.silentSessions")),
-            Some(t!("ncai.externalMcp.silentSessions.description")),
-            ui::switch("ai-mcp-silent", s.silent_sessions, {
-                let w = w.clone();
-                move |on, _, cx| {
-                    let _ = w.update(cx, |this, cx| this.update(cx, |m| m.silent_sessions = on));
-                }
-            }),
-            cx,
-        ));
-        rows.push(ui::setting_row(
-            Some(t!("ncai.externalMcp.focusOnHostOpen")),
-            Some(t!("ncai.externalMcp.focusOnHostOpen.description")),
-            ui::switch("ai-mcp-focus", s.focus_on_host_open, {
-                let w = w.clone();
-                move |on, _, cx| {
-                    let _ = w.update(cx, |this, cx| {
-                        this.update(cx, |m| m.focus_on_host_open = on)
-                    });
-                }
-            }),
-            cx,
-        ));
-        rows.push(ui::setting_row(
-            Some(t!("ncai.externalMcp.approvalAlert")),
-            Some(t!("ncai.externalMcp.approvalAlert.description")),
-            div().w(px(160.)).child(Select::new(&self.approval)),
-            cx,
-        ));
-        let mode_label = match mode {
-            PermissionMode::Observer => t!("ncai.safety.permissionMode.observer"),
-            PermissionMode::Confirm => t!("ncai.safety.permissionMode.confirm"),
-            PermissionMode::Auto => t!("ncai.safety.permissionMode.auto"),
-        };
-        rows.push(
-            v_flex()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(t!("ncai.externalMcp.permissionMode", mode = mode_label)),
-                )
-                .child(ui::muted_text(
-                    t!("ncai.externalMcp.permissionMode.hint"),
-                    cx,
-                ))
-                .into_any_element(),
-        );
-
-        // client setup
-        let client_tabs: Vec<(Client, String)> = Client::ALL
-            .iter()
-            .map(|c| (*c, t!(&format!("ncai.externalMcp.client.{}", c.key()))))
-            .collect();
-        let w2 = weak.clone();
-        let tabs = ui::tab_bar(
-            "ai-mcp-clients",
-            &client_tabs,
-            self.client,
-            move |c, _, cx| {
-                let _ = w2.update(cx, |this, cx| {
-                    this.client = c;
-                    this.refresh_blocks(cx);
-                    cx.notify();
-                });
-            },
-            cx,
-        );
-        let mut client_body: Vec<AnyElement> = Vec::new();
-        let has_launcher = crate::mcp_bridge::bridge(cx)
-            .read(cx)
-            .launcher_path()
-            .is_some();
-        if !has_launcher {
-            client_body.push(
-                ui::colored_text(t!("ncai.externalMcp.enableForLauncher"), ui::amber())
-                    .into_any_element(),
-            );
-        }
-        client_body.extend(
-            self.snippets
-                .iter()
-                .filter(|b| !b.read(cx).text().is_empty())
-                .map(|b| b.clone().into_any_element()),
-        );
-        if matches!(self.client, Client::Other) || !has_launcher {
-            client_body.push(self.prompt.clone().into_any_element());
-        }
-        let clients = ui::padded_card(
-            vec![
-                v_flex()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("ncai.externalMcp.clientConfiguration")),
+                        h_flex()
+                            .gap(px(8.))
+                            .items_center()
+                            .flex_wrap()
+                            .child(div().size(px(7.)).flex_none().rounded_full().bg(ui::green()))
+                            .child(ui::colored_text(summary, ui::green()))
+                            .child(ui::pill(
+                                t!(
+                                    "ncai.externalMcp.sessionsExposed",
+                                    count = connected_sessions
+                                ),
+                                ui_colors.primary,
+                            )),
                     )
-                    .child(ui::muted_text(
-                        t!("ncai.externalMcp.clientConfiguration.description"),
-                        cx,
-                    ))
-                    .into_any_element(),
-                h_flex().child(tabs).into_any_element(),
-                v_flex()
-                    .gap(px(10.))
-                    .children(client_body)
-                    .into_any_element(),
-            ],
-            cx,
-        );
-
-        // HTTP transport
-        let http = &s.http;
-        let url = mcp::http_url(&http.listen_address, http.port, &http.client_host);
-        let wildcard = mcp::is_wildcard_address(&http.listen_address);
-        let err = |k: &str, text: String| {
-            self.http_errors
-                .contains(&k)
-                .then(|| ui::colored_text(text, theme.danger).into_any_element())
-        };
-        let mut http_rows: Vec<AnyElement> = vec![ui::setting_row(
-            Some(t!("ncai.externalMcp.http.enable")),
-            Some(t!("ncai.externalMcp.http.description")),
-            ui::switch("ai-mcp-http-enabled", http.enabled, {
-                let w = weak.clone();
-                move |on, _, cx| {
-                    let _ = w.update(cx, |this, cx| this.set_http_enabled(on, cx));
-                }
-            }),
-            cx,
-        )];
-        if http.enabled {
-            http_rows.push(ui::setting_row(
-                Some(t!("ncai.externalMcp.http.port")),
-                Some(t!("ncai.externalMcp.http.portHint")),
-                ui::input(&self.port, 100.),
-                cx,
-            ));
-            http_rows.push(ui::setting_row(
-                Some(t!("ncai.externalMcp.http.allowCustomBind")),
-                Some(t!("ncai.externalMcp.http.allowCustomBind.description")),
-                ui::switch("ai-mcp-http-bind", http.allow_custom_bind, {
-                    let w = weak.clone();
-                    move |on, window, cx| {
-                        let _ = w.update(cx, |this, cx| this.set_allow_custom_bind(on, window, cx));
-                    }
-                }),
-                cx,
-            ));
-            if http.allow_custom_bind {
-                http_rows.push(ui::setting_row(
-                    Some(t!("ncai.externalMcp.http.listenAddress")),
-                    None,
-                    ui::input(&self.listen_address, 200.),
-                    cx,
-                ));
+                    .child(
+                        Button::new("ai-mcp-open-activity")
+                            .small()
+                            .icon(Icon::new(IconName::Monitor))
+                            .label(t!("mcp.openActivity"))
+                            .on_click(|_, _, cx| crate::mcp_bridge::window::show(true, cx)),
+                    )
+                    .into_any_element()
             }
-            if http.allow_custom_bind && wildcard {
-                http_rows.push(ui::setting_row(
-                    Some(t!("ncai.externalMcp.http.clientHost")),
-                    Some(t!("ncai.externalMcp.http.clientHost.description")),
-                    ui::input(&self.client_host, 200.),
-                    cx,
-                ));
-            }
-            for (k, key) in [
-                ("port", "ncai.externalMcp.http.invalidPort"),
-                ("address", "ncai.externalMcp.http.invalidAddress"),
-                ("clientHost", "ncai.externalMcp.http.invalidClientHost"),
-            ] {
-                if let Some(e) = err(k, t!(key)) {
-                    http_rows.push(e);
-                }
-            }
-        }
-        let mut http_card_children: Vec<AnyElement> =
-            vec![ui::card(http_rows, true, cx).into_any_element()];
-        if http.enabled {
-            if !s.enabled {
-                http_card_children.push(
-                    ui::colored_text(t!("ncai.externalMcp.http.requiresExternalMcp"), ui::amber())
-                        .into_any_element(),
-                );
-            }
-            if wildcard && http.client_host.trim().is_empty() {
-                http_card_children.push(
-                    ui::colored_text(t!("ncai.externalMcp.http.clientHostRequired"), ui::amber())
-                        .into_any_element(),
-                );
-            }
-            if !url.is_empty() {
-                http_card_children.extend(
-                    self.http_blocks
-                        .iter()
-                        .filter(|b| !b.read(cx).text().is_empty())
-                        .map(|b| b.clone().into_any_element()),
-                );
-                http_card_children.push(
-                    h_flex()
-                        .gap(px(10.))
-                        .items_center()
-                        .child(
-                            Button::new("ai-mcp-regenerate")
-                                .small()
-                                .icon(Icon::new(IconName::RefreshCw))
-                                .label(t!("ncai.externalMcp.http.regenerate"))
-                                .on_click(cx.listener(|this, _, _, cx| this.regenerate_token(cx))),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .text_size(px(11.))
-                                .text_color(ui_colors.text_muted)
-                                .child(t!("ncai.externalMcp.http.regenerateHint")),
-                        )
-                        .into_any_element(),
-                );
-            }
-            http_card_children.push(
-                ui::muted_text(t!("ncai.externalMcp.http.legacySseNote"), cx).into_any_element(),
-            );
-            http_card_children
-                .push(ui::muted_text(t!("ncai.externalMcp.http.wslHint"), cx).into_any_element());
-            if http.allow_custom_bind && !mcp::is_loopback_or_default(&http.listen_address) {
-                http_card_children.push(
-                    ui::colored_text(t!("ncai.externalMcp.http.warning"), ui::amber())
-                        .into_any_element(),
-                );
-            }
-        }
-
-        let usage = [
-            "usage.keepRunning",
-            "usage.localhost",
-            "usage.permissions",
-            "usage.capabilities",
-        ];
-        v_flex()
-            .id("ai-external-mcp")
-            .test_support()
-            .gap(px(12.))
-            .child(ui::muted_text(t!("ncai.externalMcp.description"), cx))
-            .child(ui::card(rows, true, cx))
-            .children(bridge_note.map(|(text, color)| {
+            (crate::mcp_bridge::BridgeStatus::Error(e), _) => {
+                let err_text = match e.as_str() {
+                    "port_in_use" => t!("mcp.portInUse"),
+                    "invalid_address" => t!("mcp.invalidAddress"),
+                    other => other.to_string(),
+                };
                 div()
                     .id("ai-mcp-note")
                     .test_support()
-                    .child(ui::colored_text(text, color))
-            }))
+                    .child(ui::colored_text(err_text, danger))
+                    .into_any_element()
+            }
+            _ => div()
+                .id("ai-mcp-note")
+                .test_support()
+                .child(ui::colored_text(
+                    t!("ncai.externalMcp.status.starting"),
+                    ui::amber(),
+                ))
+                .into_any_element(),
+        };
+
+        let mut overview_rows = vec![enable_row, status_row];
+        if s.enabled {
+            let perm_tabs = vec![
+                (PermissionMode::Observer, t!("mcpwin.mode.observer")),
+                (PermissionMode::Confirm, t!("mcpwin.mode.confirm")),
+                (PermissionMode::Auto, t!("mcpwin.mode.auto")),
+            ];
+            let w_perm = weak.clone();
+            overview_rows.push(ui::setting_row(
+                Some(t!("ncai.externalMcp.permissionMode.label")),
+                Some(t!("mcp.permissionHint")),
+                ui::tab_bar(
+                    "ai-mcp-permission-mode",
+                    &perm_tabs,
+                    perm_mode,
+                    move |m, _, cx| {
+                        let _ = w_perm.update(cx, |this, cx| this.set_permission_mode(m, cx));
+                    },
+                    cx,
+                ),
+                cx,
+            ));
+        }
+
+        let overview_card = ui::card(overview_rows, true, cx);
+
+        // 卡片 2：发给 AI 自行安装（核心卡片）
+        let transport_tabs = vec![
+            (Transport::Stdio, t!("mcp.transport.stdio")),
+            (Transport::Http, t!("mcp.transport.http")),
+        ];
+        let w_prompt_tr = weak.clone();
+        let prompt_header = h_flex()
+            .w_full()
+            .gap(px(10.))
+            .items_start()
+            .justify_between()
+            .flex_wrap()
             .child(
                 v_flex()
+                    .flex_1()
+                    .min_w_0()
                     .gap(px(2.))
+                    .child(
+                        h_flex()
+                            .gap(px(6.))
+                            .items_center()
+                            .child(
+                                Icon::new(IconName::Bot)
+                                    .size_4()
+                                    .text_color(if s.enabled {
+                                        ui_colors.primary
+                                    } else {
+                                        ui_colors.text_muted
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t!("mcp.installPrompt.title")),
+                            ),
+                    )
+                    .child(ui::muted_text(t!("mcp.installPrompt.description"), cx)),
+            )
+            .when(s.enabled && s.http.enabled, |d| {
+                d.child(ui::tab_bar(
+                    "ai-mcp-prompt-transport",
+                    &transport_tabs,
+                    self.transport,
+                    move |tr, _, cx| {
+                        let _ = w_prompt_tr.update(cx, |this, cx| {
+                            this.transport = tr;
+                            this.refresh_blocks(cx);
+                            cx.notify();
+                        });
+                    },
+                    cx,
+                ))
+            });
+
+        let prompt_body: AnyElement = if !s.enabled {
+            let w_enable = weak.clone();
+            h_flex()
+                .w_full()
+                .px(px(12.))
+                .py(px(10.))
+                .gap(px(10.))
+                .items_center()
+                .justify_between()
+                .flex_wrap()
+                .rounded(px(8.))
+                .border_1()
+                .border_color(ui_colors.border)
+                .bg(ui_colors.input_bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(ui::muted_text(t!("mcp.installPrompt.enableFirst"), cx)),
+                )
+                .child(
+                    Button::new("ai-mcp-quick-enable")
+                        .small()
+                        .primary()
+                        .label(t!("mcp.installPrompt.enableAndGenerate"))
+                        .on_click(move |_, _, cx| {
+                            let _ = w_enable.update(cx, |this, cx| {
+                                this.set_enabled(true, cx);
+                            });
+                        }),
+                )
+                .into_any_element()
+        } else {
+            self.prompt.clone().into_any_element()
+        };
+
+        let install_card = div()
+            .id("ai-mcp-install-prompt")
+            .test_support()
+            .child(
+                ui::list_card(s.enabled, cx)
+                    .gap(px(10.))
+                    .child(prompt_header)
+                    .child(prompt_body),
+            );
+
+        if !s.enabled {
+            return v_flex()
+                .id("ai-external-mcp")
+                .test_support()
+                .gap(px(12.))
+                .child(overview_card)
+                .child(install_card);
+        }
+
+        // 卡片 3：手动配置与更多选项（默认折叠，仅在启用后可用）
+        let adv_open = self.advanced_open;
+        let w_adv = weak.clone();
+        let alert_label = t!(&format!(
+            "ncai.externalMcp.approvalAlert.{}",
+            s.approval_alert.as_str()
+        ));
+        let (summary_text, summary_color) = if s.mode == Mode::Temporary {
+            (
+                format!(
+                    "{} {} {} · {}",
+                    t!("ncai.externalMcp.mode.temporary"),
+                    s.idle_timeout_minutes,
+                    t!("ncai.externalMcp.idleTimeout.minutes"),
+                    alert_label
+                ),
+                ui::amber(),
+            )
+        } else {
+            (
+                format!("{} · {}", t!("ncai.externalMcp.mode.persistent"), alert_label),
+                ui_colors.text_muted,
+            )
+        };
+        let mut adv_children: Vec<AnyElement> = vec![h_flex()
+            .id("ai-mcp-advanced-toggle")
+            .test_support()
+            .w_full()
+            .gap(px(10.))
+            .px(px(6.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .hover(move |d| d.bg(ui_colors.input_bg.opacity(0.6)))
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .on_click(move |_, _, cx| {
+                let _ = w_adv.update(cx, |this, cx| {
+                    this.advanced_open = !this.advanced_open;
+                    cx.notify();
+                });
+            })
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .items_center()
+                    .flex_1()
+                    .min_w_0()
+                    .child(
+                        Icon::new(if adv_open {
+                            IconName::ChevronDown
+                        } else {
+                            IconName::ChevronRight
+                        })
+                        .size_4()
+                        .text_color(ui_colors.text_muted),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w_0()
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(t!("mcp.manualAndMore")),
+                            )
+                            .child(ui::muted_text(t!("mcp.manualAndMoreSummary"), cx)),
+                    ),
+            )
+            .child(ui::pill(summary_text, summary_color))
+            .into_any_element()];
+
+        if adv_open {
+            // 1) 行为设置：仅保留 2 项真实生效设置
+            let mut adv_rows: Vec<AnyElement> = vec![
+                ui::setting_row(
+                    Some(t!("ncai.externalMcp.approvalAlert")),
+                    Some(t!("ncai.externalMcp.approvalAlert.description")),
+                    div().w(px(160.)).child(Select::new(&self.approval)),
+                    cx,
+                ),
+                ui::setting_row(
+                    Some(t!("ncai.externalMcp.mode")),
+                    Some(t!("ncai.externalMcp.mode.description")),
+                    div().w(px(160.)).child(Select::new(&self.mode)),
+                    cx,
+                ),
+            ];
+            if s.mode == Mode::Temporary {
+                adv_rows.push(ui::setting_row(
+                    Some(t!("ncai.externalMcp.idleTimeout")),
+                    Some(t!("ncai.externalMcp.idleTimeout.description")),
+                    h_flex()
+                        .gap(px(8.))
+                        .items_center()
+                        .child(ui::input(&self.idle_timeout, 80.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .text_color(ui_colors.text_muted)
+                                .child(t!("ncai.externalMcp.idleTimeout.minutes")),
+                        ),
+                    cx,
+                ));
+            }
+            adv_children.push(ui::card(adv_rows, true, cx).into_any_element());
+
+            // 2) 手动配置（客户端 CLI / JSON 与 Streamable HTTP）
+            let client_tabs: Vec<(Client, String)> = Client::ALL
+                .iter()
+                .map(|c| (*c, t!(&format!("ncai.externalMcp.client.{}", c.key()))))
+                .collect();
+            let w_client = weak.clone();
+            let tabs = ui::tab_bar(
+                "ai-mcp-clients",
+                &client_tabs,
+                self.client,
+                move |c, _, cx| {
+                    let _ = w_client.update(cx, |this, cx| {
+                        this.client = c;
+                        this.refresh_blocks(cx);
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+            let w_transport = weak.clone();
+            let transport_bar = ui::tab_bar(
+                "ai-mcp-transport",
+                &transport_tabs,
+                self.transport,
+                move |tr, _, cx| {
+                    let _ = w_transport.update(cx, |this, cx| {
+                        this.transport = tr;
+                        this.refresh_blocks(cx);
+                        cx.notify();
+                    });
+                },
+                cx,
+            );
+
+            let mut manual_body: Vec<AnyElement> = Vec::new();
+            match self.transport {
+                Transport::Stdio => {
+                    manual_body.extend(
+                        self.snippets
+                            .iter()
+                            .filter(|b| !b.read(cx).text().is_empty())
+                            .map(|b| b.clone().into_any_element()),
+                    );
+                }
+                Transport::Http => {
+                    let http = &s.http;
+                    let url = mcp::http_url(&http.listen_address, http.port, &http.client_host);
+                    let wildcard = mcp::is_wildcard_address(&http.listen_address);
+                    let has_bind_errors = self
+                        .http_errors
+                        .iter()
+                        .any(|e| *e == "address" || *e == "clientHost");
+                    let bind_visible =
+                        self.http_bind_open || http.allow_custom_bind || has_bind_errors;
+
+                    let mut http_rows: Vec<AnyElement> = vec![ui::setting_row(
+                        Some(t!("ncai.externalMcp.http.enable")),
+                        Some(t!("ncai.externalMcp.http.description")),
+                        ui::switch("ai-mcp-http-enabled", http.enabled, {
+                            let w = weak.clone();
+                            move |on, _, cx| {
+                                let _ = w.update(cx, |this, cx| this.set_http_enabled(on, cx));
+                            }
+                        }),
+                        cx,
+                    )];
+                    if http.enabled {
+                        http_rows.push(ui::setting_row(
+                            Some(t!("ncai.externalMcp.http.port")),
+                            Some(t!("mcp.portShortHint")),
+                            ui::input(&self.port, 100.),
+                            cx,
+                        ));
+                        if self.http_errors.contains(&"port") {
+                            http_rows.push(
+                                ui::colored_text(
+                                    t!("ncai.externalMcp.http.invalidPort"),
+                                    danger,
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                    }
+                    manual_body.push(ui::card(http_rows, true, cx).into_any_element());
+
+                    if http.enabled {
+                        if wildcard && http.client_host.trim().is_empty() {
+                            manual_body.push(
+                                ui::colored_text(
+                                    t!("ncai.externalMcp.http.clientHostRequired"),
+                                    ui::amber(),
+                                )
+                                .into_any_element(),
+                            );
+                        }
+                        if !url.is_empty() {
+                            let indices: &[usize] = match self.client {
+                                Client::Codex => &[0, 1, 2],
+                                Client::Claude => &[0, 3],
+                                Client::Grok | Client::Cursor | Client::Other => &[0, 4],
+                            };
+                            for &ix in indices {
+                                if let Some(b) = self.http_blocks.get(ix) {
+                                    if !b.read(cx).text().is_empty() {
+                                        manual_body.push(b.clone().into_any_element());
+                                    }
+                                }
+                            }
+                        }
+
+                        let w_bind = weak.clone();
+                        manual_body.push(
+                            h_flex()
+                                .w_full()
+                                .gap(px(8.))
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .child(
+                                    Button::new("ai-mcp-http-bind-toggle")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(if bind_visible {
+                                            IconName::ChevronDown
+                                        } else {
+                                            IconName::ChevronRight
+                                        }))
+                                        .label(t!("mcp.http.customBindToggle"))
+                                        .on_click(move |_, _, cx| {
+                                            let _ = w_bind.update(cx, |this, cx| {
+                                                this.http_bind_open = !this.http_bind_open;
+                                                cx.notify();
+                                            });
+                                        }),
+                                )
+                                .when(!url.is_empty(), |d| {
+                                    d.child(
+                                        Button::new("ai-mcp-regenerate")
+                                            .small()
+                                            .icon(Icon::new(IconName::RefreshCw))
+                                            .label(t!("ncai.externalMcp.http.regenerate"))
+                                            .tooltip(t!("ncai.externalMcp.http.regenerateHint"))
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.regenerate_token(cx)
+                                            })),
+                                    )
+                                })
+                                .into_any_element(),
+                        );
+
+                        if bind_visible {
+                            let mut bind_rows: Vec<AnyElement> = vec![ui::setting_row(
+                                Some(t!("ncai.externalMcp.http.allowCustomBind")),
+                                Some(t!("ncai.externalMcp.http.allowCustomBind.description")),
+                                ui::switch("ai-mcp-http-bind", http.allow_custom_bind, {
+                                    let w = weak.clone();
+                                    move |on, window, cx| {
+                                        let _ = w.update(cx, |this, cx| {
+                                            this.set_allow_custom_bind(on, window, cx)
+                                        });
+                                    }
+                                }),
+                                cx,
+                            )];
+                            if http.allow_custom_bind {
+                                bind_rows.push(ui::setting_row(
+                                    Some(t!("ncai.externalMcp.http.listenAddress")),
+                                    None,
+                                    ui::input(&self.listen_address, 200.),
+                                    cx,
+                                ));
+                            }
+                            if http.allow_custom_bind && wildcard {
+                                bind_rows.push(ui::setting_row(
+                                    Some(t!("ncai.externalMcp.http.clientHost")),
+                                    Some(t!("ncai.externalMcp.http.clientHost.description")),
+                                    ui::input(&self.client_host, 200.),
+                                    cx,
+                                ));
+                            }
+                            for (k, key) in [
+                                ("address", "ncai.externalMcp.http.invalidAddress"),
+                                ("clientHost", "ncai.externalMcp.http.invalidClientHost"),
+                            ] {
+                                if self.http_errors.contains(&k) {
+                                    bind_rows.push(
+                                        ui::colored_text(t!(key), danger).into_any_element(),
+                                    );
+                                }
+                            }
+                            manual_body.push(ui::card(bind_rows, true, cx).into_any_element());
+                            if http.allow_custom_bind
+                                && !mcp::is_loopback_or_default(&http.listen_address)
+                            {
+                                manual_body.push(
+                                    ui::colored_text(
+                                        t!("ncai.externalMcp.http.warning"),
+                                        ui::amber(),
+                                    )
+                                    .into_any_element(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+
+            adv_children.push(
+                v_flex()
+                    .pt(px(4.))
+                    .gap(px(10.))
                     .child(
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ui_colors.text_secondary)
-                            .child(t!("ncai.externalMcp.usage.title")),
+                            .child(t!("ncai.externalMcp.clientConfiguration")),
                     )
-                    .children(
-                        usage
-                            .iter()
-                            .map(|k| ui::muted_text(t!(&format!("ncai.externalMcp.{k}")), cx)),
-                    ),
-            )
-            .child(clients)
-            .child(
-                v_flex()
-                    .gap(px(8.))
                     .child(
-                        div()
-                            .text_size(px(13.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(t!("ncai.externalMcp.http.title")),
+                        h_flex()
+                            .w_full()
+                            .gap(px(8.))
+                            .items_center()
+                            .justify_between()
+                            .flex_wrap()
+                            .child(tabs)
+                            .child(transport_bar),
                     )
-                    .children(http_card_children),
-            )
+                    .children(manual_body)
+                    .into_any_element(),
+            );
+        }
+
+        let advanced_card = ui::padded_card(adv_children, cx);
+
+        v_flex()
+            .id("ai-external-mcp")
+            .test_support()
+            .gap(px(12.))
+            .child(overview_card)
+            .child(install_card)
+            .child(advanced_card)
     }
 }

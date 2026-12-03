@@ -101,6 +101,16 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+/// 计算供展示和提示词使用的监听 URL。
+fn display_url(url_host: &str, addr: std::net::SocketAddr) -> String {
+    let url = external_mcp::http_url(url_host, addr.port(), "");
+    if url.is_empty() {
+        format!("http://{}{}", addr, external_mcp::HTTP_PATH)
+    } else {
+        url
+    }
+}
+
 impl McpBridge {
     pub fn status(&self) -> &BridgeStatus {
         &self.status
@@ -108,7 +118,9 @@ impl McpBridge {
 
     /// The script an MCP client starts for the stdio transport (`opsbatch --mcp-stdio`), once the bridge is running.
     pub fn launcher_path(&self) -> Option<String> {
-        self.launcher.as_ref().map(|p| p.display().to_string())
+        matches!(self.status, BridgeStatus::Running(_))
+            .then(|| self.launcher.as_ref().map(|p| p.display().to_string()))
+            .flatten()
     }
 
     /// The file the launcher reads the port and token from, while the bridge is running.
@@ -145,8 +157,21 @@ impl McpBridge {
         } else {
             (external_mcp::DEFAULT_HTTP_HOST.to_string(), 0)
         };
+        let url_host = if external_mcp::is_wildcard_address(&address) {
+            s.http.client_host.clone()
+        } else {
+            address.clone()
+        };
         let wanted = (address.clone(), port, s.http.token.clone());
         if self.desired.as_ref() == Some(&wanted) {
+            // 监听通配符地址时若用户只修改了 client_host，直接热更新展示 URL，无需重启监听端口。
+            if let (BridgeStatus::Running(cur), Some(handle)) = (&self.status, &self.handle) {
+                let next_url = display_url(&url_host, handle.addr);
+                if *cur != next_url {
+                    self.status = BridgeStatus::Running(next_url);
+                    cx.notify();
+                }
+            }
             return;
         }
         self.handle = None;
@@ -155,44 +180,48 @@ impl McpBridge {
         cx.notify();
         let calls = self.calls.clone();
         let token = s.http.token.clone();
-        let url_host = if external_mcp::is_wildcard_address(&address) {
-            s.http.client_host.clone()
-        } else {
-            address.clone()
-        };
         let dir = self.dir.clone();
+        let discovery = ops_ai::mcp_bridge::default_discovery_path(dir.parent().unwrap_or(&dir));
+        let discovery_for_check = discovery.clone();
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                ops_ai::mcp_bridge::start(&address, port, token, calls).await
+                let handle = ops_ai::mcp_bridge::start(&address, port, token.clone(), calls).await?;
+                let addr = handle.addr;
+                let dir_for_launcher = dir;
+                // discovery 文件与 launcher 脚本的磁盘读写移到后台线程池执行，避免阻塞 GPUI 主线程。
+                let launcher = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = ops_ai::mcp_bridge::write_discovery(&discovery, addr, &token) {
+                        log::warn!("could not write the MCP discovery file: {e}");
+                    }
+                    write_launcher(&dir_for_launcher)
+                })
+                .await
+                .ok()
+                .flatten();
+                Ok::<_, String>((handle, launcher))
             })
             .await
             .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                // the settings changed again while the listener was starting
+                // 启动过程中若用户修改或关闭了配置，则丢弃过时启动结果。
                 if this.desired.as_ref() != Some(&wanted) {
+                    if this.desired.is_none() {
+                        ops_ai::mcp_bridge::remove_discovery(&discovery_for_check);
+                    }
                     return;
                 }
                 match result {
-                    Ok(handle) => {
-                        let url = external_mcp::http_url(&url_host, handle.addr.port(), "");
-                        let url = if url.is_empty() {
-                            format!("http://{}{}", handle.addr, external_mcp::HTTP_PATH)
-                        } else {
-                            url
-                        };
-                        let data_dir = dir.parent().unwrap_or(&dir).to_path_buf();
-                        let discovery = ops_ai::mcp_bridge::default_discovery_path(&data_dir);
-                        if let Err(e) =
-                            ops_ai::mcp_bridge::write_discovery(&discovery, handle.addr, &wanted.2)
-                        {
-                            log::warn!("could not write the MCP discovery file: {e}");
-                        }
-                        this.launcher = write_launcher(&dir);
+                    Ok((handle, launcher)) => {
+                        let url = display_url(&url_host, handle.addr);
+                        this.launcher = launcher;
+                        this.last_call = Instant::now();
                         this.status = BridgeStatus::Running(url);
                         this.handle = Some(handle);
                     }
                     Err(e) => {
+                        ops_ai::mcp_bridge::remove_discovery(&discovery_for_check);
                         this.desired = None;
+                        this.launcher = None;
                         this.status = BridgeStatus::Error(e);
                     }
                 }
@@ -203,12 +232,16 @@ impl McpBridge {
     }
 
     fn stop(&mut self, status: BridgeStatus, cx: &mut Context<Self>) {
-        let changed = self.handle.is_some() || self.desired.is_some() || self.status != status;
+        let changed = self.handle.is_some()
+            || self.desired.is_some()
+            || self.launcher.is_some()
+            || self.status != status;
         ops_ai::mcp_bridge::remove_discovery(&ops_ai::mcp_bridge::default_discovery_path(
             self.dir.parent().unwrap_or(&self.dir),
         ));
         self.handle = None;
         self.desired = None;
+        self.launcher = None;
         self.status = status;
         if changed {
             cx.notify();
@@ -219,7 +252,7 @@ impl McpBridge {
         if !matches!(self.status, BridgeStatus::Running(_)) {
             return;
         }
-        let s = self.prefs.read(cx).prefs().external_mcp.clone();
+        let s = &self.prefs.read(cx).prefs().external_mcp;
         if s.mode == Mode::Temporary
             && self.last_call.elapsed() >= Duration::from_secs(s.idle_timeout_minutes as u64 * 60)
         {
@@ -227,6 +260,15 @@ impl McpBridge {
                 p.update(cx, |prefs| prefs.external_mcp.enabled = false)
             });
         }
+    }
+}
+
+impl Drop for McpBridge {
+    fn drop(&mut self) {
+        // 应用或桥接实体销毁时清理 discovery.json，避免残留失效端口信息。
+        ops_ai::mcp_bridge::remove_discovery(&ops_ai::mcp_bridge::default_discovery_path(
+            self.dir.parent().unwrap_or(&self.dir),
+        ));
     }
 }
 
@@ -478,16 +520,6 @@ fn detail_of(text: &str, command: &str) -> String {
     line.chars().take(300).collect()
 }
 
-pub(crate) fn last_lines(text: &str, n: usize) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let end = lines
-        .iter()
-        .rposition(|l| !l.trim().is_empty())
-        .map(|i| i + 1)
-        .unwrap_or(0);
-    lines[end.saturating_sub(n)..end].join("\n")
-}
-
 fn permission_label(mode: PermissionMode) -> &'static str {
     mode.as_str()
 }
@@ -578,7 +610,7 @@ fn dispatch(call: BridgeCall, cx: &mut App) {
                 .clamp(1, 500) as usize;
             match resolve(wanted, cx) {
                 Ok(s) => {
-                    let text = strip_ansi(&last_lines(&s.pane.read(cx).buffer_text(), lines));
+                    let text = strip_ansi(&s.pane.read(cx).tail_text(lines));
                     let detail = text.lines().last().unwrap_or("").to_string();
                     finish_now(
                         cx,

@@ -127,6 +127,8 @@ impl Workbench {
         let update_sub = cx.observe(&crate::update::update_store(cx), |_, _, cx| cx.notify());
         let mut subs = subs;
         subs.push(update_sub);
+        subs.push(cx.observe(&crate::mcp_bridge::bridge(cx), |_, _, cx| cx.notify()));
+        subs.push(cx.observe(&crate::mcp_bridge::activity(cx), |_, _, cx| cx.notify()));
         let mut this = Self {
             mode,
             assets,
@@ -423,6 +425,150 @@ fn tool_button(
         .on_click(on_click)
 }
 
+/// 标题栏右侧的对外 MCP 快捷状态入口：待审批/运行中直接打开监控浮窗，关闭/异常直接跳转设置。
+fn mcp_titlebar_button(
+    status: &crate::mcp_bridge::BridgeStatus,
+    pending: usize,
+    ui: &crate::theme::UiColors,
+    cx: &App,
+) -> AnyElement {
+    use crate::ai::settings::AiTab;
+    use crate::mcp_bridge::BridgeStatus;
+    use crate::settings::window::SettingsWindow;
+    use gpui_kit::component::ActiveTheme as _;
+
+    let ui_copy = *ui;
+    let danger = cx.theme().danger;
+    let green = crate::ai::settings::ui::green();
+    let amber = crate::ai::settings::ui::amber();
+
+    if pending > 0 {
+        let tip = t!("mcp.workbench.pending", count = pending);
+        return h_flex()
+            .id("tool-mcp")
+            .test_support()
+            .h(px(28.))
+            .px(px(8.))
+            .gap(px(5.))
+            .items_center()
+            .rounded(px(8.))
+            .cursor_pointer()
+            .bg(amber.opacity(0.14))
+            .border_1()
+            .border_color(amber.opacity(0.55))
+            .text_color(amber)
+            .hover(move |d| d.bg(amber.opacity(0.24)).border_color(amber))
+            .tooltip(move |window, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+            })
+            .child(Icon::new(IconName::Bot).size_3p5())
+            .child(
+                div()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("MCP"),
+            )
+            .child(
+                div()
+                    .px(px(5.))
+                    .py(px(1.))
+                    .rounded_full()
+                    .bg(amber)
+                    .text_color(gpui_kit::white())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .child(pending.to_string()),
+            )
+            .on_click(|_, _, cx| crate::mcp_bridge::window::show(true, cx))
+            .into_any_element();
+    }
+
+    match status {
+        BridgeStatus::Running(_) => {
+            let tip = t!("mcp.workbench.running");
+            h_flex()
+                .id("tool-mcp")
+                .test_support()
+                .h(px(28.))
+                .px(px(8.))
+                .gap(px(5.))
+                .items_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .bg(green.opacity(0.1))
+                .border_1()
+                .border_color(green.opacity(0.4))
+                .text_color(ui_copy.text)
+                .hover(move |d| d.bg(green.opacity(0.18)).border_color(green))
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(div().size(px(6.)).rounded_full().bg(green))
+                .child(Icon::new(IconName::Bot).size_3p5().text_color(green))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child("MCP"),
+                )
+                .on_click(|_, _, cx| crate::mcp_bridge::window::show(true, cx))
+                .into_any_element()
+        }
+        BridgeStatus::Error(_) | BridgeStatus::Starting => {
+            let (dot_color, tip) = if matches!(status, BridgeStatus::Error(_)) {
+                (danger, t!("mcp.workbench.error"))
+            } else {
+                (amber, t!("mcp.workbench.starting"))
+            };
+            div()
+                .id("tool-mcp")
+                .test_support()
+                .relative()
+                .size(px(28.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_color(ui_copy.text)
+                .bg(ui_copy.input_bg)
+                .border_1()
+                .border_color(dot_color.opacity(0.5))
+                .hover(move |d| {
+                    d.bg(ui_copy.primary)
+                        .border_color(ui_copy.primary)
+                        .text_color(gpui_kit::white())
+                })
+                .tooltip(move |window, cx| {
+                    gpui_kit::component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                })
+                .child(Icon::new(IconName::Bot).size_4())
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(4.))
+                        .right(px(4.))
+                        .size(px(7.))
+                        .rounded_full()
+                        .bg(dot_color)
+                        .border_1()
+                        .border_color(ui_copy.card),
+                )
+                .on_click(|_, _, cx| SettingsWindow::open_ai_tab(AiTab::Mcp, cx))
+                .into_any_element()
+        }
+        BridgeStatus::Disabled => tool_button(
+            "tool-mcp",
+            IconName::Bot,
+            t!("mcp.workbench.disabled"),
+            ui,
+            false,
+            |_, _, cx| SettingsWindow::open_ai_tab(AiTab::Mcp, cx),
+        )
+        .into_any_element(),
+    }
+}
+
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = crate::theme::ui(cx);
@@ -454,10 +600,14 @@ impl Render for Workbench {
         } else {
             t!("appUpdate.check")
         };
-        // right: log, settings, update (red dot when a release is waiting)
+        let mcp_status = crate::mcp_bridge::bridge(cx).read(cx).status().clone();
+        let mcp_pending = crate::mcp_bridge::activity(cx).read(cx).pending_count();
+        let mcp_button: AnyElement = mcp_titlebar_button(&mcp_status, mcp_pending, &ui, cx);
+        // right: mcp status, log, settings, update (red dot when a release is waiting)
         let tools = h_flex()
             .gap(px(10.))
             .items_center()
+            .child(mcp_button)
             .child(tool_button(
                 "tool-log",
                 IconName::FileText,

@@ -1,7 +1,6 @@
-//! AI settings (port of Netcatty's `SettingsAITab`): providers, agents, tool access, web search and safety.
+//! AI settings: providers, external MCP, tool access, web search and safety.
 //! `AiSettingsView` is what the settings window embeds; the five tabs share one [`PrefsStore`].
 
-mod agents;
 mod mcp;
 mod providers;
 mod quick_messages;
@@ -19,7 +18,7 @@ use ops_i18n::t;
 use super::prefs_store::{PrefsEvent, PrefsStore};
 use crate::widgets::toast;
 
-pub use agents::AgentsTab;
+pub use mcp::ExternalMcpCard;
 pub use providers::ProvidersTab;
 pub use safety::SafetyTab;
 pub use search::SearchTab;
@@ -28,7 +27,7 @@ pub use tools::ToolsTab;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiTab {
     Providers,
-    Agents,
+    Mcp,
     Tools,
     Search,
     Safety,
@@ -37,7 +36,7 @@ pub enum AiTab {
 impl AiTab {
     pub const ALL: [AiTab; 5] = [
         AiTab::Providers,
-        AiTab::Agents,
+        AiTab::Mcp,
         AiTab::Tools,
         AiTab::Search,
         AiTab::Safety,
@@ -46,7 +45,7 @@ impl AiTab {
     fn label(self) -> String {
         match self {
             AiTab::Providers => t!("ncai.providers"),
-            AiTab::Agents => t!("ncai.agents"),
+            AiTab::Mcp => t!("mcp.tabTitle"),
             AiTab::Tools => t!("ncai.toolAccess.title"),
             AiTab::Search => t!("ncai.webSearch.title"),
             AiTab::Safety => t!("ncai.safety.title"),
@@ -58,7 +57,7 @@ pub struct AiSettingsView {
     store: Entity<PrefsStore>,
     tab: AiTab,
     providers: Entity<ProvidersTab>,
-    agents: Entity<AgentsTab>,
+    mcp: Entity<ExternalMcpCard>,
     tools: Entity<ToolsTab>,
     search: Entity<SearchTab>,
     safety: Entity<SafetyTab>,
@@ -81,7 +80,7 @@ impl AiSettingsView {
         ];
         Self {
             providers: cx.new(|cx| ProvidersTab::new(store.clone(), window, cx)),
-            agents: cx.new(|cx| AgentsTab::new(store.clone(), window, cx)),
+            mcp: cx.new(|cx| ExternalMcpCard::new(store.clone(), window, cx)),
             tools: cx.new(|cx| ToolsTab::new(store.clone(), window, cx)),
             search: cx.new(|cx| SearchTab::new(store.clone(), window, cx)),
             safety: cx.new(|cx| SafetyTab::new(store.clone(), window, cx)),
@@ -108,8 +107,8 @@ impl AiSettingsView {
     pub fn providers(&self) -> &Entity<ProvidersTab> {
         &self.providers
     }
-    pub fn agents(&self) -> &Entity<AgentsTab> {
-        &self.agents
+    pub fn mcp(&self) -> &Entity<ExternalMcpCard> {
+        &self.mcp
     }
     pub fn tools(&self) -> &Entity<ToolsTab> {
         &self.tools
@@ -137,7 +136,7 @@ impl Render for AiSettingsView {
         );
         let body: AnyElement = match self.tab {
             AiTab::Providers => self.providers.clone().into_any_element(),
-            AiTab::Agents => self.agents.clone().into_any_element(),
+            AiTab::Mcp => self.mcp.clone().into_any_element(),
             AiTab::Tools => self.tools.clone().into_any_element(),
             AiTab::Search => self.search.clone().into_any_element(),
             AiTab::Safety => self.safety.clone().into_any_element(),

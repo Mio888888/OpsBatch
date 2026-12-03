@@ -253,9 +253,11 @@ fn auto_mode_runs_commands_in_the_terminal_and_the_window_shows_the_server(
             w.try_find("mcp-target").is_some(),
             w.try_find("mcp-preview").is_some(),
             w.try_find("mcp-record-0").is_some(),
+            w.try_find("mcp-focus-target").is_some(),
+            w.try_find("mcp-open-settings").is_some(),
         )
     });
-    assert_eq!(shown, Some((true, true, true)));
+    assert_eq!(shown, Some((true, true, true, true, true)));
 
     // reading the terminal back
     let read = send(
@@ -511,6 +513,48 @@ fn the_server_follows_the_settings_and_keeps_a_discovery_file(cx: &mut TestAppCo
         "the discovery file goes with the server"
     );
     assert!(b.read_with(cx, |b, _| b.discovery_path()).is_none());
+    assert!(b.read_with(cx, |b, _| b.launcher_path()).is_none());
+}
+
+#[gpui_kit::test]
+fn wildcard_client_host_updates_display_url_without_restart(cx: &mut TestAppContext) {
+    let _s = serial();
+    let _fx = common::setup(cx, |_| {});
+    let store = cx.update(prefs_store::shared);
+    wait_until(cx, "preferences loaded", |cx| {
+        store.read_with(cx, |s, _| s.loaded())
+    });
+    let port = free_port();
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.update(cx, |p| {
+                p.external_mcp.enabled = true;
+                p.external_mcp.http.enabled = true;
+                p.external_mcp.http.port = port;
+                p.external_mcp.http.allow_custom_bind = true;
+                p.external_mcp.http.listen_address = "0.0.0.0".into();
+                p.external_mcp.http.client_host.clear();
+                p.external_mcp.http.token = "test-token".into();
+            })
+        })
+    });
+    let b = cx.update(|cx| bridge(cx));
+    wait_until(cx, "bridge listening on wildcard", |cx| {
+        b.read_with(cx, |b, _| {
+            matches!(b.status(), BridgeStatus::Running(u) if u == &format!("http://0.0.0.0:{port}/mcp"))
+        })
+    });
+    // 仅修改 client_host 时应热更新展示 URL，而不中断已有监听（不会切回 Starting）。
+    cx.update(|cx| {
+        store.update(cx, |s, cx| {
+            s.update(cx, |p| p.external_mcp.http.client_host = "10.0.0.5".into())
+        })
+    });
+    cx.run_until_parked();
+    assert_eq!(
+        b.read_with(cx, |b, _| b.status().clone()),
+        BridgeStatus::Running(format!("http://10.0.0.5:{port}/mcp"))
+    );
 }
 
 #[gpui_kit::test]

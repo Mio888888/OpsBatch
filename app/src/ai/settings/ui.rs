@@ -337,6 +337,8 @@ pub struct CopyBlock {
     label: Option<String>,
     text: String,
     copied: bool,
+    copy_seq: u64,
+    max_height: f32,
 }
 
 impl CopyBlock {
@@ -346,7 +348,15 @@ impl CopyBlock {
             label,
             text,
             copied: false,
+            copy_seq: 0,
+            max_height: 160.,
         }
+    }
+
+    /// 设置代码块最大滚动高度（像素）。
+    pub fn max_height(mut self, height: f32) -> Self {
+        self.max_height = height;
+        self
     }
 
     pub fn text(&self) -> &str {
@@ -372,6 +382,8 @@ impl CopyBlock {
             return;
         }
         cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
+        self.copy_seq = self.copy_seq.wrapping_add(1);
+        let seq = self.copy_seq;
         self.copied = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
@@ -379,8 +391,11 @@ impl CopyBlock {
                 .timer(std::time::Duration::from_millis(1200))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                this.copied = false;
-                cx.notify();
+                // 仅重置对应那一次点击的状态，避免连续复制时旧定时器提前清除反馈。
+                if this.copy_seq == seq {
+                    this.copied = false;
+                    cx.notify();
+                }
             });
         })
         .detach();
@@ -392,17 +407,47 @@ impl Render for CopyBlock {
         use gpui_kit::base::TestSupportExt as _;
         let ui = crate::theme::ui(cx);
         let empty = self.text.is_empty();
+        let copy_label = if self.copied {
+            ops_i18n::t!("ncai.externalMcp.copied")
+        } else {
+            ops_i18n::t!("ncai.externalMcp.copy")
+        };
+        let make_copy_btn = |cx: &mut Context<Self>| {
+            Button::new(SharedString::from(format!("{}-copy", self.id)))
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(if self.copied {
+                    IconName::Check
+                } else {
+                    IconName::Copy
+                }))
+                .label(copy_label.clone())
+                .tooltip(copy_label.clone())
+                .disabled(empty)
+                .when(self.copied, |b| b.text_color(green()))
+                .on_click(cx.listener(|this, _, _, cx| this.copy(cx)))
+        };
+
+        let has_label = self.label.is_some();
+        let scroll_id = SharedString::from(format!("{}-scroll", self.id));
         v_flex()
             .id(self.id.clone())
             .test_support()
             .gap(px(6.))
             .when_some(self.label.clone(), |d, l| {
                 d.child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(ui.text_muted)
-                        .child(l),
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(ui.text_muted)
+                                .child(l),
+                        )
+                        .child(make_copy_btn(cx)),
                 )
             })
             .child(
@@ -410,14 +455,19 @@ impl Render for CopyBlock {
                     .relative()
                     .rounded(px(8.))
                     .border_1()
-                    .border_color(ui.border)
+                    .border_color(if self.copied {
+                        green().opacity(0.55)
+                    } else {
+                        ui.border
+                    })
                     .bg(ui.text_muted.opacity(0.06))
                     .child(
                         div()
-                            .max_h(px(160.))
-                            .overflow_hidden()
+                            .id(scroll_id)
+                            .max_h(px(self.max_height))
+                            .overflow_y_scroll()
                             .pl(px(12.))
-                            .pr(px(40.))
+                            .pr(px(if has_label { 12. } else { 72. }))
                             .py(px(10.))
                             .font_family("Menlo")
                             .text_size(px(12.))
@@ -425,25 +475,19 @@ impl Render for CopyBlock {
                             .text_color(if empty { ui.text_muted } else { ui.text })
                             .child(self.text.clone()),
                     )
-                    .child(
-                        div().absolute().top(px(6.)).right(px(6.)).child(
-                            Button::new(SharedString::from(format!("{}-copy", self.id)))
-                                .ghost()
-                                .xsmall()
-                                .icon(Icon::new(if self.copied {
-                                    IconName::Check
-                                } else {
-                                    IconName::Copy
-                                }))
-                                .tooltip(if self.copied {
-                                    ops_i18n::t!("ncai.externalMcp.copied")
-                                } else {
-                                    ops_i18n::t!("ncai.externalMcp.copy")
-                                })
-                                .disabled(empty)
-                                .on_click(cx.listener(|this, _, _, cx| this.copy(cx))),
-                        ),
-                    ),
+                    .when(!has_label, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(px(6.))
+                                .right(px(6.))
+                                .rounded(px(6.))
+                                .bg(ui.card.opacity(0.92))
+                                .border_1()
+                                .border_color(ui.border.opacity(0.6))
+                                .child(make_copy_btn(cx)),
+                        )
+                    }),
             )
     }
 }

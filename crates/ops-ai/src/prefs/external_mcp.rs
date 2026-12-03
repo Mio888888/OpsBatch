@@ -277,7 +277,7 @@ pub fn json_snippet(launcher: &str, discovery: Option<&str>) -> String {
 /// Prompt that lets an outside AI client register the server itself (`buildMcpOnboardingPrompt`).
 pub fn onboarding_prompt(launcher: Option<&str>, discovery: Option<&str>) -> String {
     let Some(launcher) = launcher.filter(|l| !l.is_empty()) else {
-        return "Please connect OpsBatch to this session via MCP. In the OpsBatch desktop app, open Settings → AI → Tool Access, turn on External MCP, then copy the generated prompt from the Tool Access section and run it here. After that, list the opsbatch-external MCP tools and call get_environment to verify the connection.".to_string();
+        return "Please connect OpsBatch to this session via MCP. In the OpsBatch desktop app, open Settings → AI → MCP, turn on External MCP, then copy the generated prompt and run it here. After that, list the opsbatch-external MCP tools and call get_environment to verify the connection.".to_string();
     };
     let mut lines = vec![
         "Please register OpsBatch's MCP server in your MCP client configuration:".to_string(),
@@ -290,6 +290,21 @@ pub fn onboarding_prompt(launcher: Option<&str>, discovery: Option<&str>) -> Str
     }
     lines.push("After registering, list the server's tools and call get_environment to verify the connection.".into());
     lines.push("Keep the OpsBatch desktop app running while you use these tools.".into());
+    lines.join("\n")
+}
+
+/// 生成用于 Streamable HTTP 接入的 AI 自行安装提示词。
+pub fn http_onboarding_prompt(url: &str, token: &str) -> String {
+    let lines = [
+        "Please register OpsBatch's Streamable HTTP MCP server in your MCP client configuration:"
+            .to_string(),
+        format!("- Server name: {HTTP_SERVER_NAME}"),
+        "- Transport: Streamable HTTP (type: http)".to_string(),
+        format!("- URL: {url}"),
+        format!("- Header: Authorization: Bearer {token}"),
+        "After registering, list the server's tools and call get_environment to verify the connection.".to_string(),
+        "Keep the OpsBatch desktop app running with External MCP HTTP enabled while you use these tools.".to_string(),
+    ];
     lines.join("\n")
 }
 
@@ -402,10 +417,17 @@ mod tests {
 
     #[test]
     fn onboarding_prompt_depends_on_the_launcher() {
-        assert!(onboarding_prompt(None, None).contains("turn on External MCP"));
+        let fallback = onboarding_prompt(None, None);
+        assert!(fallback.contains("turn on External MCP") && fallback.contains("Settings → AI → MCP"));
         let p = onboarding_prompt(Some("/l"), Some("/d"));
         assert!(
             p.contains("- Command: /l") && p.contains("OPSBATCH_EXTERNAL_MCP_DISCOVERY_FILE=/d")
+        );
+        let hp = http_onboarding_prompt("http://127.0.0.1:47391/mcp", "tok-123");
+        assert!(
+            hp.contains("http://127.0.0.1:47391/mcp")
+                && hp.contains("Authorization: Bearer tok-123")
+                && hp.contains("get_environment")
         );
     }
 }

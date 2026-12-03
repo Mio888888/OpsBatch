@@ -74,6 +74,22 @@ impl McpActivity {
             .collect()
     }
 
+    /// 零分配统计待审批记录数，供高频 UI 渲染直接调用。
+    pub fn pending_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.status == Status::Pending)
+            .count()
+    }
+
+    /// 零分配统计正在执行的记录数。
+    pub fn running_count(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|r| r.status == Status::Running)
+            .count()
+    }
+
     /// The server the latest call worked on.
     pub fn target(&self) -> Option<&Target> {
         self.target.as_ref()

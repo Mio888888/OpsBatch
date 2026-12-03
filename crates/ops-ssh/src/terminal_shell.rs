@@ -15,6 +15,16 @@ pub fn current_shell_platform() -> ShellPlatform {
     }
 }
 
+/// 将 OsString 环境变量迭代器安全过滤为 UTF-8 键值对，跳过包含非法 UTF-8 字节的项，避免 `std::env::vars()` panic。
+pub fn utf8_env_vars<I>(vars: I) -> Vec<(String, String)>
+where
+    I: IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+{
+    vars.into_iter()
+        .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
+        .collect()
+}
+
 pub fn select_local_shell<I, K, V, F>(platform: ShellPlatform, env: I, exists: F) -> String
 where
     I: IntoIterator<Item = (K, V)>,
@@ -76,7 +86,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{select_local_shell, ShellPlatform};
+    use super::{select_local_shell, utf8_env_vars, ShellPlatform};
 
     fn exists(path: &str) -> bool {
         matches!(
@@ -129,5 +139,20 @@ mod tests {
         });
 
         assert_eq!("/bin/bash", shell);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skips_non_utf8_env_vars_without_panicking() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+
+        let bad_value = OsString::from_vec(vec![0xE5, 0x83, 0xAF, 0x83, 0xB1]);
+        let vars = utf8_env_vars([
+            (OsString::from("_"), bad_value),
+            (OsString::from("SHELL"), OsString::from("/bin/zsh")),
+        ]);
+        let shell = select_local_shell(ShellPlatform::Macos, vars, exists);
+        assert_eq!("/bin/zsh", shell);
     }
 }

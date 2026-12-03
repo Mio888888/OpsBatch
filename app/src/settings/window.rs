@@ -101,6 +101,15 @@ impl SettingsWindow {
         }
     }
 
+    /// 打开设置窗口并直接切到指定的 AI 子标签页（例如工具接入 / 对外 MCP）。
+    pub fn open_ai_tab(tab: crate::ai::settings::AiTab, cx: &mut App) {
+        Self::open(Section::Ai, cx);
+        if let Some(open) = cx.try_global::<OpenSettings>().and_then(|g| g.0.upgrade()) {
+            let ai = open.read(cx).ai.clone();
+            ai.update(cx, |v, cx| v.select_tab(tab, cx));
+        }
+    }
+
     pub fn new(section: Section, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let weak = cx.entity().downgrade();
         cx.set_global(OpenSettings(weak));

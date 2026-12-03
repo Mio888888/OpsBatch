@@ -13,7 +13,7 @@ use russh::{ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use tokio::sync::mpsc as async_mpsc;
 
 use crate::ssh;
-use crate::terminal_shell::{current_shell_platform, select_local_shell};
+use crate::terminal_shell::{current_shell_platform, select_local_shell, utf8_env_vars};
 
 /// hosts 表查询的终端连接字段：
 /// (ip, port, auth_type, username, password, private_key, jump_chain_json, proxy_settings)
@@ -850,9 +850,11 @@ pub fn terminal_connect_local(
     cols: Option<u16>,
     rows: Option<u16>,
 ) -> Result<String, String> {
-    let shell = select_local_shell(current_shell_platform(), std::env::vars(), |path| {
-        Path::new(path).exists()
-    });
+    let shell = select_local_shell(
+        current_shell_platform(),
+        utf8_env_vars(std::env::vars_os()),
+        |path| Path::new(path).exists(),
+    );
     let cols = cols.unwrap_or(80);
     let rows = rows.unwrap_or(24);
 

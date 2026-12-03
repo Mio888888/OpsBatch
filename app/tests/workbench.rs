@@ -117,6 +117,7 @@ fn main_window_has_the_three_mode_tabs_and_switching_updates_ui_state(cx: &mut T
             "mode-terminal",
             "mode-workflow",
             "mode-github",
+            "tool-mcp",
             "tool-log",
             "tool-settings",
             "tool-update",

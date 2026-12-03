@@ -320,6 +320,9 @@ impl Engine {
     }
 
     pub fn select_all(&mut self) {
+        if self.cols == 0 || self.lines == 0 {
+            return;
+        }
         let start = Point::new(self.term.topmost_line(), Column(0));
         let end = Point::new(self.term.bottommost_line(), Column(self.cols - 1));
         let mut sel = Selection::new(SelectionType::Simple, start, Side::Left);
@@ -331,16 +334,81 @@ impl Engine {
 
     /// The whole buffer (scrollback + screen) as plain text, trailing blank lines removed.
     pub fn buffer_text(&self) -> String {
+        if self.cols == 0 || self.lines == 0 {
+            return String::new();
+        }
         let start = Point::new(self.term.topmost_line(), Column(0));
         let end = Point::new(self.term.bottommost_line(), Column(self.cols - 1));
         let text = self.term.bounds_to_string(start, end);
         text.trim_end().to_string()
     }
 
+    /// 仅提取终端缓冲区的末尾 `max_lines` 个非空结尾行，避免全量拷贝海量 scrollback。
+    pub fn tail_text(&self, max_lines: usize) -> String {
+        if max_lines == 0 || self.cols == 0 || self.lines == 0 {
+            return String::new();
+        }
+        let grid = self.term.grid();
+        let top = self.term.topmost_line();
+        let bottom = self.term.bottommost_line();
+        let last_col = Column(self.cols - 1);
+
+        // 从底部向上定位最后一个包含可见字符的行。
+        let mut last_non_empty = None;
+        let mut line = bottom;
+        while line >= top {
+            let has_text = (0..self.cols).any(|c| {
+                let cell = &grid[Point::new(line, Column(c))];
+                !cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && cell.c != '\0'
+                    && !cell.c.is_whitespace()
+            });
+            if has_text {
+                last_non_empty = Some(line);
+                break;
+            }
+            if line == top {
+                break;
+            }
+            line -= 1;
+        }
+        let Some(end_line) = last_non_empty else {
+            return String::new();
+        };
+
+        // 从最后一个非空行向上按逻辑行边界回溯（跨越软折行 `Flags::WRAPLINE` 不截断）。
+        let mut start_line = end_line;
+        let mut logical_lines = 1usize;
+        while start_line > top {
+            let prev = start_line - 1;
+            let wrapped = grid[Point::new(prev, last_col)]
+                .flags
+                .contains(Flags::WRAPLINE);
+            if !wrapped {
+                if logical_lines >= max_lines {
+                    break;
+                }
+                logical_lines += 1;
+            }
+            start_line = prev;
+        }
+
+        let raw = self.term.bounds_to_string(
+            Point::new(start_line, Column(0)),
+            Point::new(end_line, last_col),
+        );
+        let trimmed = raw.trim_end();
+        let lines: Vec<&str> = trimmed.lines().collect();
+        lines[lines.len().saturating_sub(max_lines)..].join("\n")
+    }
+
     /// Text of the visible screen only.
     pub fn screen_text(&self) -> String {
+        if self.cols == 0 || self.lines == 0 {
+            return String::new();
+        }
         let start = Point::new(Line(0), Column(0));
-        let end = Point::new(Line(self.lines as i32 - 1), Column(self.cols - 1));
+        let end = Point::new(Line((self.lines as i32 - 1).max(0)), Column(self.cols - 1));
         self.term
             .bounds_to_string(start, end)
             .trim_end()
@@ -349,6 +417,9 @@ impl Engine {
 
     /// Text of the screen row under the cursor, trimmed.
     pub fn cursor_line_text(&self) -> String {
+        if self.cols == 0 || self.lines == 0 {
+            return String::new();
+        }
         let (_, row) = self.cursor();
         let p = Point::new(Line(row as i32), Column(0));
         let end = Point::new(Line(row as i32), Column(self.cols - 1));
@@ -549,6 +620,34 @@ mod tests {
         assert!(text.starts_with("line 0\n"), "{text}");
         assert!(text.contains("line 9"));
         assert!(e.history_size() > 0);
+    }
+
+    #[test]
+    fn tail_text_returns_last_lines_without_trailing_blanks() {
+        let mut e = engine(20, 3);
+        assert_eq!(e.tail_text(5), "");
+        for i in 0..10 {
+            e.feed(format!("line {i}\r\n").as_bytes());
+        }
+        assert_eq!(e.tail_text(0), "");
+        assert_eq!(e.tail_text(3), "line 7\nline 8\nline 9");
+        assert_eq!(e.tail_text(20), e.buffer_text());
+
+        // 软折行场景：宽度 10 列写入 15 字符长行，tail_text(1) 应返回完整的最后逻辑行。
+        let mut wrapped = engine(10, 4);
+        wrapped.feed(b"aaaaaaaaaaaaaaa\r\nbbbbbbbbbbbbbbb\r\n");
+        assert_eq!(wrapped.tail_text(1), "bbbbbbbbbbbbbbb");
+        assert_eq!(wrapped.tail_text(2), "aaaaaaaaaaaaaaa\nbbbbbbbbbbbbbbb");
+    }
+
+    #[test]
+    fn empty_or_zero_size_text_helpers_do_not_panic() {
+        let mut e = engine(0, 0);
+        e.select_all();
+        assert_eq!(e.buffer_text(), "");
+        assert_eq!(e.screen_text(), "");
+        assert_eq!(e.cursor_line_text(), "");
+        assert_eq!(e.tail_text(10), "");
     }
 
     #[test]

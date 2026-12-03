@@ -1,31 +1,23 @@
-//! Tool access tab (`SettingsAITab` "tools" section): chat shortcuts, MCP / skills mode, privacy, the external MCP
-//! bridge, user skills and quick messages.
+//! Tool access tab (`SettingsAITab` "tools" section): chat shortcuts, privacy, user skills and quick messages.
 
 use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::Button;
 use gpui_kit::component::input::TextareaState;
-use gpui_kit::component::select::Select;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ops_ai::prefs::external_mcp;
 use ops_ai::prefs::privacy;
 use ops_ai::prefs::user_skills::{self, SkillsStatus};
-use ops_ai::prefs::ToolIntegrationMode;
 use ops_i18n::t;
 
-use super::mcp::ExternalMcpCard;
 use super::quick_messages::QuickMessagesSection;
-use super::ui::{self, CopyBlock};
+use super::ui;
 use crate::ai::prefs_store::{PrefsEvent, PrefsStore};
-use crate::widgets::choice::{confirmed_value, new_select, Choice, ChoiceSelect};
 
 pub struct ToolsTab {
     store: Entity<PrefsStore>,
-    mode: Entity<ChoiceSelect>,
-    guidance: Entity<CopyBlock>,
     // privacy draft (applied with the button)
     privacy_enabled: bool,
     privacy_private_ips: bool,
@@ -36,16 +28,8 @@ pub struct ToolsTab {
     // skills
     skills: Option<Result<SkillsStatus, String>>,
     skills_loading: bool,
-    mcp: Entity<ExternalMcpCard>,
     quick: Entity<QuickMessagesSection>,
     _subs: Vec<Subscription>,
-}
-
-fn mode_choices() -> Vec<Choice> {
-    vec![
-        Choice::new("mcp", t!("ncai.toolAccess.mode.mcp")),
-        Choice::new("skills", t!("ncai.toolAccess.mode.skills")),
-    ]
 }
 
 fn lines(text: &str) -> Vec<String> {
@@ -58,14 +42,6 @@ fn lines(text: &str) -> Vec<String> {
 
 impl ToolsTab {
     pub fn new(store: Entity<PrefsStore>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let mode = cx.new(|cx| new_select(mode_choices(), "mcp", window, cx));
-        let guidance = cx.new(|_| {
-            CopyBlock::new(
-                "ai-tool-guidance",
-                Some(t!("ncai.toolAccess.mcpPrompt.title")),
-                String::new(),
-            )
-        });
         let cidrs = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("192.0.2.0/24\n2001:db8::/32")
@@ -76,7 +52,6 @@ impl ToolsTab {
                 .placeholder("INTERNAL_[A-Z0-9]+")
                 .auto_grow(3, 8)
         });
-        let mcp = cx.new(|cx| ExternalMcpCard::new(store.clone(), window, cx));
         let quick = cx.new(|cx| QuickMessagesSection::new(store.clone(), window, cx));
         let subs = vec![
             cx.subscribe_in(&store, window, |this, _, ev: &PrefsEvent, window, cx| {
@@ -84,22 +59,12 @@ impl ToolsTab {
                     this.sync(window, cx);
                 }
             }),
-            cx.observe(&store, |this, _, cx| {
-                this.refresh_guidance(cx);
+            cx.observe(&store, |_, _, cx| {
                 cx.notify();
-            }),
-            cx.subscribe_in(&mode, window, |this, _, ev, _, cx| {
-                if let Some(v) = confirmed_value(ev) {
-                    let mode = ToolIntegrationMode::parse(&v);
-                    this.store
-                        .update(cx, |s, cx| s.update(cx, |p| p.tool_integration_mode = mode));
-                }
             }),
         ];
         let mut this = Self {
             store,
-            mode,
-            guidance,
             privacy_enabled: false,
             privacy_private_ips: false,
             cidrs,
@@ -108,7 +73,6 @@ impl ToolsTab {
             privacy_error: None,
             skills: None,
             skills_loading: false,
-            mcp,
             quick,
             _subs: subs,
         };
@@ -119,9 +83,6 @@ impl ToolsTab {
 
     // ---- accessors for tests ----
 
-    pub fn mcp(&self) -> &Entity<ExternalMcpCard> {
-        &self.mcp
-    }
     pub fn quick(&self) -> &Entity<QuickMessagesSection> {
         &self.quick
     }
@@ -143,19 +104,9 @@ impl ToolsTab {
     pub fn skills_loading(&self) -> bool {
         self.skills_loading
     }
-    pub fn guidance_text(&self, cx: &App) -> String {
-        self.guidance.read(cx).text().to_string()
-    }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let prefs = self.store.read(cx).prefs().clone();
-        self.mode.update(cx, |s, cx| {
-            s.set_selected_value(
-                &prefs.tool_integration_mode.as_str().to_string(),
-                window,
-                cx,
-            )
-        });
         self.privacy_enabled = prefs.privacy.enabled;
         self.privacy_private_ips = prefs.privacy.redact_private_ips;
         ui::set_textarea(&self.cidrs, &prefs.privacy.cidrs.join("\n"), window, cx);
@@ -165,24 +116,7 @@ impl ToolsTab {
             window,
             cx,
         );
-        self.refresh_guidance(cx);
         cx.notify();
-    }
-
-    fn refresh_guidance(&mut self, cx: &mut Context<Self>) {
-        let mode = self.store.read(cx).prefs().tool_integration_mode;
-        let (label, text) = match mode {
-            ToolIntegrationMode::Mcp => (
-                t!("ncai.toolAccess.mcpPrompt.title"),
-                external_mcp::onboarding_prompt(None, None),
-            ),
-            // the bundled skill file and CLI of Netcatty are not part of this build
-            ToolIntegrationMode::Skills => (t!("ncai.toolAccess.skills.file"), String::new()),
-        };
-        self.guidance.update(cx, |g, cx| {
-            g.set_label(Some(label), cx);
-            g.set_text(text, cx);
-        });
     }
 
     pub fn set_show_selection_action(&mut self, on: bool, cx: &mut Context<Self>) {
@@ -294,47 +228,6 @@ impl Render for ToolsTab {
             cx,
         );
 
-        // tool access mode + guidance
-        let skills_mode = prefs.tool_integration_mode == ToolIntegrationMode::Skills;
-        let access = ui::section(
-            "ai-tool-access-mode",
-            t!("ncai.toolAccess.title"),
-            None,
-            vec![ui::padded_card(
-                vec![
-                    ui::setting_row(
-                        None,
-                        Some(t!("ncai.toolAccess.description")),
-                        div().w(px(192.)).child(Select::new(&self.mode)),
-                        cx,
-                    ),
-                    v_flex()
-                        .gap(px(8.))
-                        .child(ui::muted_text(
-                            if skills_mode {
-                                t!("ncai.toolAccess.skills.description")
-                            } else {
-                                t!("ncai.toolAccess.mcpPrompt.description")
-                            },
-                            cx,
-                        ))
-                        .child(self.guidance.clone())
-                        .child(ui::colored_text(
-                            if skills_mode {
-                                t!("ncai.toolAccess.skills.unavailable")
-                            } else {
-                                t!("ncai.toolAccess.mcpPrompt.enableHint")
-                            },
-                            ui::amber(),
-                        ))
-                        .into_any_element(),
-                ],
-                cx,
-            )
-            .into_any_element()],
-            cx,
-        );
-
         // privacy
         let (w1, w2) = (weak.clone(), weak.clone());
         let applied = self.privacy_applied;
@@ -439,15 +332,6 @@ impl Render for ToolsTab {
                 )
                 .into_any_element(),
             ],
-            cx,
-        );
-
-        // external MCP
-        let mcp = ui::section(
-            "ai-external-mcp-section",
-            t!("ncai.externalMcp.title"),
-            None,
-            vec![self.mcp.clone().into_any_element()],
             cx,
         );
 
@@ -573,9 +457,7 @@ impl Render for ToolsTab {
             .test_support()
             .gap(px(24.))
             .child(shortcuts)
-            .child(access)
             .child(privacy_section)
-            .child(mcp)
             .child(skills)
             .child(self.quick.clone())
     }

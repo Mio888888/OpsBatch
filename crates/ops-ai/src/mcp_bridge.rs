@@ -4,7 +4,7 @@
 //! refuse, or wait for the user's approval).
 
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -46,8 +46,18 @@ pub struct BridgeCall {
     pub reply: oneshot::Sender<ToolOutcome>,
 }
 
+/// 返回缓存的静态工具定义切片，避免每次 JSON-RPC 请求重复构造 Schema。
+fn cached_tool_definitions() -> &'static [Value] {
+    static DEFS: OnceLock<Vec<Value>> = OnceLock::new();
+    DEFS.get_or_init(build_tool_definitions)
+}
+
 /// The tools the bridge offers.
 pub fn tool_definitions() -> Vec<Value> {
+    cached_tool_definitions().to_vec()
+}
+
+fn build_tool_definitions() -> Vec<Value> {
     vec![
         json!({
             "name": "get_environment",
@@ -404,14 +414,14 @@ pub async fn handle_rpc(message: &Value, calls: &flume::Sender<BridgeCall>) -> O
             }))
         }
         "ping" => respond(json!({})),
-        "tools/list" => respond(json!({"tools": tool_definitions()})),
+        "tools/list" => respond(json!({"tools": cached_tool_definitions()})),
         "tools/call" => {
             let name = message
                 .pointer("/params/name")
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
-            if !tool_definitions()
+            if !cached_tool_definitions()
                 .iter()
                 .any(|t| t["name"] == name.as_str())
             {
@@ -767,7 +777,7 @@ pub fn remove_discovery(path: &std::path::Path) {
 }
 
 pub fn read_discovery(path: &std::path::Path) -> Result<Discovery, String> {
-    let text = std::fs::read_to_string(path).map_err(|_| "OpsBatch is not running, or External MCP is switched off in OpsBatch (Settings → AI → Tool access).".to_string())?;
+    let text = std::fs::read_to_string(path).map_err(|_| "OpsBatch is not running, or External MCP is switched off in OpsBatch (Settings → AI → MCP).".to_string())?;
     let v: Value =
         serde_json::from_str(&text).map_err(|e| format!("The discovery file is damaged: {e}"))?;
     let url = v["url"]

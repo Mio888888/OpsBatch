@@ -826,9 +826,6 @@ fn tool_access_mode_and_chat_shortcut_are_stored(cx: &mut TestAppContext) {
     let _s = serial();
     let (fx, view) = open(cx);
     let tools = view.read_with(cx, |v, _| v.tools().clone());
-    tools.read_with(cx, |t, cx| {
-        assert!(t.guidance_text(cx).contains("Settings → AI → Tool Access"))
-    });
     tools.update_in_test(cx, &fx, |t, cx| t.set_show_selection_action(false, cx));
     assert!(
         !cx.update(|cx| runtime::limits(cx)).show_selection_action,
@@ -843,8 +840,37 @@ fn tool_access_mode_and_chat_shortcut_are_stored(cx: &mut TestAppContext) {
 fn external_mcp_settings_validate_and_generate_http_snippets(cx: &mut TestAppContext) {
     let _s = serial();
     let (fx, view) = open(cx);
-    let mcp = view.read_with(cx, |v, cx| v.tools().read(cx).mcp().clone());
+    let mcp = view.read_with(cx, |v, _| v.mcp().clone());
+    mcp.read_with(cx, |m, cx| {
+        assert!(m.prompt_text(cx).contains("Settings → AI → MCP"))
+    });
     mcp.update_in_test(cx, &fx, |m, cx| m.set_enabled(true, cx));
+    wait_until(cx, "bridge running for guidance sync", |cx| {
+        cx.update(|cx| {
+            matches!(
+                opsbatch_app::mcp_bridge::bridge(cx).read(cx).status(),
+                opsbatch_app::mcp_bridge::BridgeStatus::Running(_)
+            )
+        })
+    });
+    mcp.read_with(cx, |m, cx| {
+        let prompt = m.prompt_text(cx);
+        assert!(prompt.contains("opsbatch-mcp"), "{prompt}");
+        assert!(
+            prompt.contains("OPSBATCH_EXTERNAL_MCP_DISCOVERY_FILE="),
+            "{prompt}"
+        );
+    });
+    mcp.update_in_test(cx, &fx, |m, cx| {
+        m.set_permission_mode(PermissionMode::Auto, cx)
+    });
+    assert_eq!(
+        saved(cx, &fx, &view).global_permission_mode,
+        PermissionMode::Auto
+    );
+    mcp.update_in_test(cx, &fx, |m, cx| {
+        m.set_permission_mode(PermissionMode::Confirm, cx)
+    });
     mcp.update_in_test(cx, &fx, |m, cx| m.set_http_enabled(true, cx));
     let stored = saved(cx, &fx, &view);
     assert!(stored.external_mcp.enabled && stored.external_mcp.http.enabled);
@@ -855,6 +881,9 @@ fn external_mcp_settings_validate_and_generate_http_snippets(cx: &mut TestAppCon
     );
     let token = stored.external_mcp.http.token.clone();
     mcp.read_with(cx, |m, cx| {
+        let prompt = m.prompt_text(cx);
+        assert!(prompt.contains("http://127.0.0.1:47391/mcp"), "{prompt}");
+        assert!(prompt.contains(&token), "{prompt}");
         let texts = m.http_texts(cx);
         assert_eq!(texts[0], "http://127.0.0.1:47391/mcp");
         assert!(texts[3].contains(&token) && texts[4].contains(&token));
@@ -899,171 +928,6 @@ fn external_mcp_settings_validate_and_generate_http_snippets(cx: &mut TestAppCon
     set_text(cx, &fx, &idle, "0");
     blur(cx, &idle);
     assert_eq!(saved(cx, &fx, &view).external_mcp.idle_timeout_minutes, 1);
-}
-
-// ---------------------------------------------------------------------------
-// Agents
-// ---------------------------------------------------------------------------
-
-#[gpui_kit::test]
-#[cfg_attr(windows, ignore = "types POSIX shell syntax into the local shell")]
-fn agent_clis_are_detected_and_the_default_agent_follows(cx: &mut TestAppContext) {
-    let _s = serial();
-    let (fx, view) = open(cx);
-    let tab = view.read_with(cx, |v, _| v.agents().clone());
-    wait_until(cx, "discovery finished", |cx| {
-        tab.read_with(cx, |t, _| !t.resolving() && t.path_info("codex").is_some())
-    });
-
-    // a typed path is checked and remembered as a manual command
-    let input = tab.read_with(cx, |t, _| t.path_input("grok").unwrap());
-    set_text(cx, &fx, &input, "/bin/sh");
-    win(cx, &fx, |w, cx| {
-        tab.update(cx, |t, cx| t.check_path("grok", w, cx))
-    });
-    wait_until(cx, "grok checked", |cx| {
-        tab.read_with(cx, |t, _| {
-            !t.resolving()
-                && t.path_info("grok")
-                    .is_some_and(|i| i.path.as_deref() == Some("/bin/sh"))
-        })
-    });
-    let stored = saved(cx, &fx, &view);
-    let grok = stored
-        .external_agents
-        .iter()
-        .find(|a| a.id == "discovered_grok")
-        .unwrap();
-    assert_eq!(
-        (
-            grok.command.as_str(),
-            grok.command_source.as_deref(),
-            grok.enabled,
-            grok.available
-        ),
-        ("/bin/sh", Some("manual"), true, Some(true))
-    );
-
-    // a path that does not exist removes the agent again
-    set_text(cx, &fx, &input, "/definitely/not/here");
-    win(cx, &fx, |w, cx| {
-        tab.update(cx, |t, cx| t.check_path("grok", w, cx))
-    });
-    wait_until(cx, "grok gone", |cx| {
-        tab.read_with(cx, |t, _| {
-            !t.resolving() && t.path_info("grok").is_some_and(|i| !i.available)
-        })
-    });
-    assert!(saved(cx, &fx, &view)
-        .external_agents
-        .iter()
-        .all(|a| a.id != "discovered_grok"));
-
-    // reset goes back to PATH discovery
-    win(cx, &fx, |w, cx| {
-        tab.update(cx, |t, cx| t.reset_path("grok", w, cx))
-    });
-    wait_until(cx, "reset done", |cx| {
-        tab.read_with(cx, |t, _| !t.resolving())
-    });
-    tab.read_with(cx, |t, cx| {
-        assert_eq!(
-            t.path_input("grok").unwrap().read(cx).value().to_string(),
-            ""
-        )
-    });
-}
-
-#[gpui_kit::test]
-fn claude_config_cursor_key_and_codebuddy_options_are_kept_without_the_cli(
-    cx: &mut TestAppContext,
-) {
-    let _s = serial();
-    let (fx, view) = open(cx);
-    let tab = view.read_with(cx, |v, _| v.agents().clone());
-    wait_until(cx, "discovery finished", |cx| {
-        tab.read_with(cx, |t, _| !t.resolving() && t.path_info("codex").is_some())
-    });
-    // these tests must not depend on what the machine has installed: the entries below are created by the user's input
-    let (dir, env) = tab.read_with(cx, |t, _| (t.claude_dir().clone(), t.claude_env().clone()));
-    set_text(cx, &fx, &dir, "/home/me/.claude");
-    win(cx, &fx, |w, cx| {
-        env.update(cx, |s, cx| {
-            s.set_value(
-                "FOO=1\nCLAUDE_CONFIG_DIR=ignored\n# comment".to_string(),
-                w,
-                cx,
-            )
-        })
-    });
-    blur(cx, &dir);
-    let stored = saved(cx, &fx, &view);
-    let claude = stored
-        .external_agents
-        .iter()
-        .find(|a| a.id == "discovered_claude")
-        .unwrap();
-    assert_eq!(
-        claude.env.get("CLAUDE_CONFIG_DIR").map(String::as_str),
-        Some("/home/me/.claude")
-    );
-    assert_eq!(claude.env.get("FOO").map(String::as_str), Some("1"));
-    assert!(claude
-        .env
-        .keys()
-        .all(|k| k != "CLAUDE_CONFIG_DIR" || claude.env[k] == "/home/me/.claude"));
-
-    // CodeBuddy options
-    tab.update_in_test(cx, &fx, |t, cx| {
-        t.update_codebuddy_options(cx, |o| {
-            o.max_turns = Some(5);
-            o.sandbox_enabled = Some(true);
-        })
-    });
-    let stored = saved(cx, &fx, &view);
-    let cb = stored
-        .external_agents
-        .iter()
-        .find(|a| a.id == "discovered_codebuddy")
-        .unwrap();
-    assert_eq!(
-        (
-            cb.codebuddy_options.as_ref().unwrap().max_turns,
-            cb.codebuddy_options.as_ref().unwrap().sandbox_enabled
-        ),
-        (Some(5), Some(true))
-    );
-
-    // Cursor API key
-    let key = tab.read_with(cx, |t, _| t.cursor_key().clone());
-    set_text(cx, &fx, &key, "cursor-key-123");
-    win(cx, &fx, |w, cx| {
-        tab.update(cx, |t, cx| t.save_cursor_key(w, cx))
-    });
-    let stored = saved(cx, &fx, &view);
-    let cursor = stored
-        .external_agents
-        .iter()
-        .find(|a| a.id == "discovered_cursor")
-        .unwrap();
-    assert_eq!(
-        (
-            cursor.api_key.as_deref(),
-            cursor.cursor_auth_mode.as_deref()
-        ),
-        (Some("cursor-key-123"), Some("api-key"))
-    );
-    tab.update_in_test(cx, &fx, |t, cx| t.set_cursor_mode("cli-login", cx));
-    assert_eq!(
-        saved(cx, &fx, &view)
-            .external_agents
-            .iter()
-            .find(|a| a.id == "discovered_cursor")
-            .unwrap()
-            .cursor_auth_mode
-            .as_deref(),
-        Some("cli-login")
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,6 +986,22 @@ fn every_dynamic_translation_key_exists(_cx: &mut TestAppContext) {
     ] {
         keys.push(format!("ncai.externalMcp.{k}"));
     }
+    for k in [
+        "mcp.tabTitle",
+        "mcp.installPrompt.title",
+        "mcp.installPrompt.description",
+        "mcp.manualAndMore",
+        "mcp.http.customBindToggle",
+        "mcp.permissionHint",
+        "mcp.portShortHint",
+        "mcp.transport.stdio",
+        "mcp.transport.http",
+        "mcpwin.mode.observer",
+        "mcpwin.mode.confirm",
+        "mcpwin.mode.auto",
+    ] {
+        keys.push(k.to_string());
+    }
     let mut missing = Vec::new();
     for lang in [ops_i18n::Language::ZhCn, ops_i18n::Language::EnUs] {
         for key in &keys {
@@ -1157,14 +1037,11 @@ fn every_tab_renders_in_both_languages(cx: &mut TestAppContext) {
     wait_until(cx, "preferences loaded", |cx| {
         view.read_with(cx, |v, cx| v.loaded(cx))
     });
-    wait_until(cx, "agents discovered", |cx| {
-        view.read_with(cx, |v, cx| v.agents().read(cx).path_info("codex").is_some())
-    });
     for lang in [ops_i18n::LanguageMode::ZhCn, ops_i18n::LanguageMode::EnUs] {
         cx.update(|cx| opsbatch_app::language::set_mode(lang, cx));
         for (tab, marker) in [
             (AiTab::Providers, "ai-providers-tab"),
-            (AiTab::Agents, "ai-agents-tab"),
+            (AiTab::Mcp, "ai-external-mcp"),
             (AiTab::Tools, "ai-tools-tab"),
             (AiTab::Search, "ai-search-tab"),
             (AiTab::Safety, "ai-safety-tab"),
@@ -1178,6 +1055,27 @@ fn every_tab_renders_in_both_languages(cx: &mut TestAppContext) {
             .unwrap();
         }
     }
+    // MCP page shows the AI install prompt card, switches to generated prompt and collapsible options when enabled
+    let mcp = cx.update(|cx| view.read(cx).mcp().clone());
+    cx.update_window(handle.into(), |_, w, cx| {
+        view.update(cx, |v, cx| v.select_tab(AiTab::Mcp, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("ai-mcp-install-prompt").is_some());
+        assert!(w.try_find("ai-mcp-quick-enable").is_some());
+        assert!(w.try_find("ai-mcp-prompt").is_none());
+        assert!(w.try_find("ai-mcp-advanced-toggle").is_none());
+
+        mcp.update(cx, |m, cx| m.set_enabled(true, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("ai-mcp-prompt").is_some());
+        assert!(w.try_find("ai-mcp-advanced-toggle").is_some());
+
+        mcp.update(cx, |m, cx| m.set_enabled(false, cx));
+        w.render_frame(cx);
+        assert!(w.try_find("ai-mcp-quick-enable").is_some());
+        assert!(w.try_find("ai-mcp-advanced-toggle").is_none());
+    })
+    .unwrap();
     // an open provider form renders too
     let providers = cx.update(|cx| view.read(cx).providers().clone());
     cx.update_window(handle.into(), |_, w, cx| {

@@ -60,6 +60,7 @@ pub struct TerminalPane {
     cleaner: TrackedCommandOutputCleaner,
     pty: flume::Sender<PtyCmd>,
     focus: FocusHandle,
+    focused: bool,
     closed: bool,
     broadcast: bool,
     title: Option<String>,
@@ -194,6 +195,7 @@ impl TerminalPane {
             cleaner: TrackedCommandOutputCleaner::new(),
             pty: pty_tx,
             focus: cx.focus_handle(),
+            focused: false,
             closed: false,
             broadcast: false,
             title: None,
@@ -297,6 +299,10 @@ impl TerminalPane {
     pub fn buffer_text(&self) -> String {
         self.engine.buffer_text()
     }
+    /// 仅返回终端缓冲区末尾的若干行内容，供预览窗口与 MCP 工具读取复用。
+    pub fn tail_text(&self, max_lines: usize) -> String {
+        self.engine.tail_text(max_lines)
+    }
     pub fn selection_text(&self) -> Option<String> {
         self.engine.selection_text()
     }
@@ -305,7 +311,7 @@ impl TerminalPane {
     }
 
     fn blink_due(&self) -> bool {
-        self.last_activity.elapsed() >= CURSOR_BLINK
+        !self.closed && self.focused && self.last_activity.elapsed() >= CURSOR_BLINK
     }
 
     // ---- layout / backend size ----
@@ -375,6 +381,7 @@ impl TerminalPane {
             return;
         }
         self.closed = true;
+        self.focused = false;
         self.executions.fail_all();
         let msg = format!("\r\n\x1b[31m{}\x1b[0m\r\n", t!("terminalRuntime.closed"));
         self.engine.feed(msg.as_bytes());
@@ -871,7 +878,8 @@ pub fn pane_element_id(session_id: &str) -> ElementId {
 }
 
 impl Render for TerminalPane {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.focused = self.focus.is_focused(window);
         div()
             .id(pane_element_id(&self.session_id))
             .test_support()

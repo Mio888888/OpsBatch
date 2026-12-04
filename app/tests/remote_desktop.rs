@@ -158,7 +158,7 @@ fn start_vnc_mock(silent: bool) -> VncMock {
             .unwrap();
         s.write_u32(4).await.unwrap();
         s.write_all(b"mock").await.unwrap();
-        let mut setup = [0u8; 20 + 4 + 20 + 10];
+        let mut setup = [0u8; 20 + 4 + 24 + 10];
         s.read_exact(&mut setup).await.unwrap();
         let mut u = vec![0u8, 0, 0, 1];
         for v in [0u16, 0, 4, 2] {
@@ -337,24 +337,35 @@ fn pasting_sends_the_local_clipboard_first_and_releases_command_chords(cx: &mut 
     });
     win(cx, handle, |w, cx| w.press("cmd-v", cx));
     let mut sent = Vec::new();
-    wait_until(cx, "clipboard and the v key reach the server", |_| {
+    let ctrl_down = [4u8, 1, 0, 0, 0, 0, 0xff, 0xe3];
+    let v_down = [4u8, 1, 0, 0, 0, 0, 0, 0x76];
+    let v_up = [4u8, 0, 0, 0, 0, 0, 0, 0x76];
+    let ctrl_up = [4u8, 0, 0, 0, 0, 0, 0xff, 0xe3];
+    wait_until(cx, "clipboard and the Ctrl+V chord reach the server", |_| {
         sent.extend(drain(&mock.received));
         contains(&sent, b"from the mac")
-            && contains(&sent, &[4, 1, 0, 0, 0, 0, 0, 0x76])
-            && contains(&sent, &[4, 0, 0, 0, 0, 0, 0, 0x76])
+            && contains(&sent, &ctrl_down)
+            && contains(&sent, &v_down)
+            && contains(&sent, &v_up)
+            && contains(&sent, &ctrl_up)
     });
     let at = |needle: &[u8]| {
         sent.windows(needle.len())
             .position(|w| w == needle)
             .unwrap()
     };
+    let cut_at = at(b"from the mac");
+    let cd_at = at(&ctrl_down);
+    let vd_at = at(&v_down);
+    let vu_at = at(&v_up);
+    let cu_at = at(&ctrl_up);
     assert!(
-        at(b"from the mac") < at(&[4, 1, 0, 0, 0, 0, 0, 0x76]),
-        "the remote must have the text before the paste key arrives"
+        cut_at < cd_at && cd_at < vd_at && vd_at < vu_at && vu_at < cu_at,
+        "clipboard precedes full Ctrl+V press and release: cut={cut_at}, ctrl_down={cd_at}, v_down={vd_at}, v_up={vu_at}, ctrl_up={cu_at}"
     );
     // a ClientCutText message: type 6, three padding bytes, the length
     assert_eq!(
-        &sent[at(b"from the mac") - 8..at(b"from the mac")],
+        &sent[cut_at - 8..cut_at],
         &[6, 0, 0, 0, 0, 0, 0, 12]
     );
 
@@ -362,6 +373,199 @@ fn pasting_sends_the_local_clipboard_first_and_releases_command_chords(cx: &mut 
     cx.executor().advance_clock(Duration::from_millis(1200));
     cx.run_until_parked();
     assert!(!contains(&drain(&mock.received), b"from the mac"));
+
+    // Pressing Cmd+C sends Ctrl+C cleanly and clears deduplication so a subsequent paste resyncs.
+    let _ = drain(&mock.received);
+    win(cx, handle, |w, cx| w.press("cmd-c", cx));
+    let mut copy_sent = Vec::new();
+    let c_down = [4u8, 1, 0, 0, 0, 0, 0, 0x63];
+    let c_up = [4u8, 0, 0, 0, 0, 0, 0, 0x63];
+    wait_until(cx, "Ctrl+C press and release", |_| {
+        copy_sent.extend(drain(&mock.received));
+        contains(&copy_sent, &ctrl_down)
+            && contains(&copy_sent, &c_down)
+            && contains(&copy_sent, &c_up)
+            && contains(&copy_sent, &ctrl_up)
+    });
+
+    // Pressing Cmd+V again still resends the clipboard even when the local text did not change.
+    let _ = drain(&mock.received);
+    win(cx, handle, |w, cx| w.press("cmd-v", cx));
+    let mut resync = Vec::new();
+    wait_until(cx, "forced clipboard sync on repeat paste", |_| {
+        resync.extend(drain(&mock.received));
+        contains(&resync, b"from the mac") && contains(&resync, &v_down) && contains(&resync, &ctrl_up)
+    });
+
+    win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
+}
+
+#[gpui_kit::test]
+fn vnc_window_auto_focuses_and_syncs_utf8_clipboard(cx: &mut TestAppContext) {
+    let _s = serial();
+    let fx = common::setup(cx, |_| {});
+    let mock = start_vnc_mock(false);
+    let id = add_host(
+        &fx,
+        new_remote_host("vnc-box", "vnc", Some(vnc_settings(mock.port, false)), None),
+    );
+    let (handle, view) = open_vnc(cx, &id, mock.port);
+    wait_until(cx, "connected", |cx| {
+        view.read_with(cx, |v, _| {
+            v.state() == VncState::Connected && v.surface().has_frame()
+        })
+    });
+    win(cx, handle, |w, cx| w.render_frame(cx));
+    let _ = drain(&mock.received);
+
+    // 无需事先点击画面，连接后已自动获得焦点并可直接响应中文剪贴板粘贴快捷键。
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("你好VNC世界".into()))
+    });
+    win(cx, handle, |w, cx| w.press("cmd-v", cx));
+    let mut sent = Vec::new();
+    let want = "你好VNC世界".as_bytes();
+    wait_until(cx, "UTF-8 clipboard and Ctrl+V sent without clicking stage", |_| {
+        sent.extend(drain(&mock.received));
+        contains(&sent, want) && contains(&sent, &[4, 1, 0, 0, 0, 0, 0, 0x76])
+    });
+
+    // 服务端下发 UTF-8 中文 CutText，本地剪贴板能正确解码同步。
+    mock.cut_text.send("服务端回传\r\n测试".into()).unwrap();
+    wait_until(cx, "UTF-8 clipboard from server", |cx| {
+        cx.update(|cx| {
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref() == Some("服务端回传\n测试")
+        })
+    });
+
+    win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
+}
+
+#[gpui_kit::test]
+fn vnc_clipboard_panel_pastes_types_and_copies_remote_text(cx: &mut TestAppContext) {
+    let _s = serial();
+    let fx = common::setup(cx, |_| {});
+    let mock = start_vnc_mock(false);
+    let id = add_host(
+        &fx,
+        new_remote_host("vnc-box", "vnc", Some(vnc_settings(mock.port, false)), None),
+    );
+    let (handle, view) = open_vnc(cx, &id, mock.port);
+    wait_until(cx, "connected", |cx| {
+        view.read_with(cx, |v, _| {
+            v.state() == VncState::Connected && v.surface().has_frame()
+        })
+    });
+    win(cx, handle, |w, cx| w.render_frame(cx));
+    let _ = drain(&mock.received);
+
+    // 1. 从外部粘贴进去：打开顶部「剪贴板」面板应自动载入本机文本，点击「粘贴到远端」发出剪贴板与 Ctrl+V。
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hello 远程".into()))
+    });
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-panel").is_some());
+    });
+    view.read_with(cx, |v, cx| {
+        assert!(v.clipboard_open());
+        assert_eq!(v.clipboard_input_text(cx), "hello 远程");
+    });
+
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-paste", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-panel").is_none());
+    });
+    let mut pasted = Vec::new();
+    wait_until(cx, "clipboard payload and Ctrl+V sent", |_| {
+        pasted.extend(drain(&mock.received));
+        contains(&pasted, "hello 远程".as_bytes())
+            && contains(&pasted, &[4, 1, 0, 0, 0, 0, 0xff, 0xe3])
+            && contains(&pasted, &[4, 1, 0, 0, 0, 0, 0, 0x76])
+            && contains(&pasted, &[4, 0, 0, 0, 0, 0, 0, 0x76])
+    });
+
+    // 2. 模拟键入兜底：打开面板点击「模拟键入」，应逐字符发送 Unicode keysym 按键序列。
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-toggle", cx);
+        w.render_frame(cx);
+        w.click("vnc-clipboard-type", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-panel").is_none());
+    });
+    let mut typed = Vec::new();
+    let cjk_down = ops_vnc::client::key_message(ops_vnc::keys::keysym_for_char('远'), true);
+    let cjk_up = ops_vnc::client::key_message(ops_vnc::keys::keysym_for_char('远'), false);
+    wait_until(cx, "simulated TypeText keysyms sent", |_| {
+        typed.extend(drain(&mock.received));
+        contains(&typed, &[4, 1, 0, 0, 0, 0, 0, 0x68])
+            && contains(&typed, &cjk_down)
+            && contains(&typed, &cjk_up)
+    });
+
+    // 3. 从内部复制出来：点击「在远端执行复制」发送 Ctrl+C，接收远端内容后可一键「复制到本机」。
+    let _ = drain(&mock.received);
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-toggle", cx);
+        w.render_frame(cx);
+        w.click("vnc-clipboard-pull", cx);
+    });
+    let mut copied_chord = Vec::new();
+    wait_until(cx, "Ctrl+C sent to remote", |_| {
+        copied_chord.extend(drain(&mock.received));
+        contains(&copied_chord, &[4, 1, 0, 0, 0, 0, 0xff, 0xe3])
+            && contains(&copied_chord, &[4, 1, 0, 0, 0, 0, 0, 0x63])
+    });
+
+    mock.cut_text.send("remote secret".into()).unwrap();
+    wait_until(cx, "remote clipboard captured in panel", |cx| {
+        view.read_with(cx, |v, _| v.remote_clipboard() == Some("remote secret"))
+    });
+
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("overwritten".into()))
+    });
+    win(cx, handle, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-remote-text").is_some());
+        assert!(w.try_find("vnc-clipboard-status").is_some());
+        w.click("vnc-clipboard-copy-local", cx);
+    });
+    assert_eq!(
+        cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text())),
+        Some("remote secret".into())
+    );
+
+    // 4. 二次打开自动刷新：关闭面板并更新本机剪贴板后再次打开，应自动同步新内容并支持粘贴到远端。
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-close", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-panel").is_none());
+    });
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("second 文本".into()))
+    });
+    let _ = drain(&mock.received);
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-toggle", cx);
+        w.render_frame(cx);
+        assert!(w.try_find("vnc-clipboard-panel").is_some());
+    });
+    view.read_with(cx, |v, cx| {
+        assert_eq!(v.clipboard_input_text(cx), "second 文本");
+    });
+    win(cx, handle, |w, cx| {
+        w.click("vnc-clipboard-paste", cx);
+        w.render_frame(cx);
+    });
+    let mut second_paste = Vec::new();
+    wait_until(cx, "second local clipboard pasted", |_| {
+        second_paste.extend(drain(&mock.received));
+        contains(&second_paste, "second 文本".as_bytes())
+            && contains(&second_paste, &[4, 1, 0, 0, 0, 0, 0, 0x76])
+    });
 
     win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
 }

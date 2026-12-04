@@ -46,12 +46,12 @@ fn fill_field(dst: &mut [u8], text: &str) {
     dst[n] = 0;
 }
 
-/// Client side of ARD authentication. Returns `(encrypted_credentials[128], client_public[keylen])`.
-pub fn ard_client_response(
+/// Apple ARD 认证客户端实现：返回 `(encrypted_credentials[128], client_public[keylen], aes_key[16])`。
+pub fn ard_client_response_with_key(
     hello: &ArdServerHello,
     username: &str,
     password: &str,
-) -> Result<(Vec<u8>, Vec<u8>)> {
+) -> Result<(Vec<u8>, Vec<u8>, [u8; 16])> {
     let key_len = hello.prime.len();
     if key_len == 0 || key_len != hello.server_public.len() || key_len > 1024 {
         bail!("invalid ARD key length {key_len}");
@@ -75,7 +75,29 @@ pub fn ard_client_response(
     for block in creds.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(block.into());
     }
-    Ok((creds.to_vec(), client_public))
+    Ok((creds.to_vec(), client_public, aes_key))
+}
+
+/// Client side of ARD authentication. Returns `(encrypted_credentials[128], client_public[keylen])`.
+pub fn ard_client_response(
+    hello: &ArdServerHello,
+    username: &str,
+    password: &str,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let (creds, client_public, _) = ard_client_response_with_key(hello, username, password)?;
+    Ok((creds, client_public))
+}
+
+/// 使用 ARD 会话 AES-128 密钥加密 16 字节键盘事件块（未开启整条流加密时 macOS `RFB 003.889` 通过消息 `0x10` 接收输入）。
+pub fn ard_key_event_block(key: &[u8; 16], keysym: u32, down: bool, stamp: u32) -> [u8; 16] {
+    let mut plain = [0u8; 16];
+    plain[0] = 0xff;
+    plain[1] = u8::from(down);
+    plain[2..6].copy_from_slice(&keysym.to_be_bytes());
+    plain[6..10].copy_from_slice(&stamp.to_be_bytes());
+    let cipher = aes::Aes128::new(key.into());
+    cipher.encrypt_block((&mut plain).into());
+    plain
 }
 
 /// Server side of ARD (used by the mock server in tests): decrypt and split the credentials.
@@ -162,6 +184,20 @@ mod tests {
         assert_eq!(client_pub.len(), 128);
         let (u, p) = ard_server_decrypt(&prime, &server_priv, &client_pub, &enc);
         assert_eq!((u.as_str(), p.as_str()), ("alice", "p@ssw0rd"));
+    }
+
+    #[test]
+    fn ard_key_event_block_encrypts_expected_layout() {
+        let key = [0x5au8; 16];
+        let enc = ard_key_event_block(&key, 0xffeb, true, 0x0102_0304);
+        let cipher = aes::Aes128::new(&key.into());
+        let mut plain = enc;
+        cipher.decrypt_block((&mut plain).into());
+        assert_eq!(plain[0], 0xff);
+        assert_eq!(plain[1], 1);
+        assert_eq!(&plain[2..6], &0xffebu32.to_be_bytes());
+        assert_eq!(&plain[6..10], &0x0102_0304u32.to_be_bytes());
+        assert_eq!(&plain[10..], &[0u8; 6]);
     }
 
     fn hex(s: &str) -> Vec<u8> {

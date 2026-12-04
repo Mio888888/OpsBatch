@@ -21,9 +21,13 @@ async fn mock_server(
     user: &str,
     pass: &str,
 ) -> Result<(), ()> {
+    let apple = version == "RFB 003.889\n";
     s.write_all(version.as_bytes()).await.unwrap();
     let cver = read_exact_vec(&mut s, 12).await;
-    let v38 = cver == b"RFB 003.008\n";
+    if apple {
+        assert_eq!(cver, b"RFB 003.889\n");
+    }
+    let v38 = cver == b"RFB 003.008\n" || apple;
     let v33 = cver == b"RFB 003.003\n";
     if v33 {
         s.write_u32(sec as u32).await.unwrap();
@@ -61,7 +65,7 @@ async fn mock_server(
     };
     if sec != SEC_NONE || v38 {
         s.write_u32(if ok { 0 } else { 1 }).await.unwrap();
-        if !ok && v38 {
+        if !ok && v38 && !apple {
             s.write_u32(4).await.unwrap();
             s.write_all(b"nope").await.unwrap();
         }
@@ -69,7 +73,11 @@ async fn mock_server(
     if !ok {
         return Err(());
     }
-    assert_eq!(read_exact_vec(&mut s, 1).await.len(), 1); // ClientInit
+    let init = read_exact_vec(&mut s, 1).await; // ClientInit
+    assert_eq!(init.len(), 1);
+    if apple {
+        assert_eq!(init[0], 0xc1);
+    }
     s.write_u16(W).await.unwrap();
     s.write_u16(H).await.unwrap();
     s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
@@ -78,6 +86,13 @@ async fn mock_server(
     s.write_u32(4).await.unwrap();
     s.write_all(b"mock").await.unwrap();
 
+    if apple {
+        // Apple post-init messages: ViewerInfo(66) + SetMode(4) + SetDisplay(8) + AutoPasteboard(8)
+        assert_eq!(read_exact_vec(&mut s, 66).await[0], 0x21);
+        assert_eq!(read_exact_vec(&mut s, 4).await, [0x0a, 0, 0, 1]);
+        assert_eq!(read_exact_vec(&mut s, 8).await, [0x0d, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(read_exact_vec(&mut s, 8).await, [0x15, 0, 0, 1, 0, 0, 0, 0]);
+    }
     assert_eq!(read_exact_vec(&mut s, 20).await[0], 0); // SetPixelFormat
     let hdr = read_exact_vec(&mut s, 4).await; // SetEncodings
     assert_eq!(hdr[0], 2);
@@ -366,8 +381,8 @@ async fn simple_server(mut s: DuplexStream, updates: Vec<u8>) {
     let hdr = read_exact_vec(&mut s, 4).await;
     let n = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
     let encodings = read_exact_vec(&mut s, n * 4).await;
-    // ZRLE (16), Hextile (5), CopyRect (1), Raw (0), DesktopSize (-223) in that order.
-    let expected: Vec<u8> = [16i32, 5, 1, 0, -223]
+    // ZRLE (16), Hextile (5), CopyRect (1), Raw (0), DesktopSize (-223), ExtendedClipboard (-1063131698) in that order.
+    let expected: Vec<u8> = [16i32, 5, 1, 0, -223, EXTENDED_CLIPBOARD]
         .iter()
         .flat_map(|e| e.to_be_bytes())
         .collect();
@@ -479,8 +494,8 @@ async fn a_session_streams_frames_forwards_input_and_honours_view_only() {
                 .unwrap();
             s.write_u32(4).await.unwrap();
             s.write_all(b"mock").await.unwrap();
-            // SetPixelFormat(20) + SetEncodings(4 + 5*4) + first FramebufferUpdateRequest(10)
-            let mut setup = [0u8; 20 + 4 + 20 + 10];
+            // SetPixelFormat(20) + SetEncodings(4 + 6*4) + first FramebufferUpdateRequest(10)
+            let mut setup = [0u8; 20 + 4 + 24 + 10];
             s.read_exact(&mut setup).await.unwrap();
             // Whole-screen raw update, then every later client message is reported.
             let mut u = vec![0u8, 0, 0, 1];
@@ -663,7 +678,7 @@ async fn the_next_update_is_requested_while_the_current_one_is_still_arriving() 
             .unwrap();
         ss.write_u32(1).await.unwrap();
         ss.write_all(b"s").await.unwrap();
-        read_exact_vec(&mut ss, 20 + 4 + 20).await;
+        read_exact_vec(&mut ss, 20 + 4 + 24).await;
         // the start of an update whose pixels never come until the test says so
         let mut u = vec![0u8, 0, 0, 1];
         u.extend(rect_header(0, 0, 4, 4, 0));
@@ -860,7 +875,7 @@ async fn decode_bench(label: &str, w: u16, h: u16, rects: u16, payload: Vec<u8>)
             .unwrap();
         s.write_u32(5).await.unwrap();
         s.write_all(b"bench").await.unwrap();
-        let mut setup = [0u8; 20 + 4 + 20];
+        let mut setup = [0u8; 20 + 4 + 24];
         s.read_exact(&mut setup).await.unwrap();
         let mut m = vec![0u8, 0];
         m.extend_from_slice(&rects.to_be_bytes());
@@ -888,6 +903,846 @@ async fn decode_bench(label: &str, w: u16, h: u16, rects: u16, payload: Vec<u8>)
             "unexpected event"
         }
     );
+}
+
+#[test]
+fn classic_cut_text_handles_utf8_and_latin1_fallback() {
+    let ascii = cut_text_message("hello");
+    assert_eq!(&ascii[8..], b"hello");
+
+    let utf8_msg = cut_text_message("你好，世界 😀");
+    let len = u32::from_be_bytes([utf8_msg[4], utf8_msg[5], utf8_msg[6], utf8_msg[7]]) as usize;
+    assert_eq!(len, "你好，世界 😀".len());
+    assert_eq!(&utf8_msg[8..], "你好，世界 😀".as_bytes());
+    assert_eq!(decode_legacy_cut_text(&utf8_msg[8..]), "你好，世界 😀");
+
+    // 兼容 Windows \r\n 换行与纯 Latin-1 字节回退
+    assert_eq!(decode_legacy_cut_text("line1\r\nline2".as_bytes()), "line1\nline2");
+    assert_eq!(decode_legacy_cut_text(&[0xe9]), "é");
+}
+
+#[tokio::test]
+async fn apple_rfb_omits_extended_clipboard_encoding() {
+    let (cs, mut ss) = tokio::io::duplex(1 << 16);
+    let srv = tokio::spawn(async move {
+        ss.write_all(b"RFB 003.889\n").await.unwrap();
+        assert_eq!(read_exact_vec(&mut ss, 12).await, b"RFB 003.889\n");
+        ss.write_all(&[1, SEC_NONE]).await.unwrap();
+        read_exact_vec(&mut ss, 1).await;
+        ss.write_u32(0).await.unwrap();
+        assert_eq!(read_exact_vec(&mut ss, 1).await, [0xc1]);
+        ss.write_u16(32).await.unwrap();
+        ss.write_u16(32).await.unwrap();
+        ss.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        ss.write_u32(3).await.unwrap();
+        ss.write_all(b"mac").await.unwrap();
+        // Apple ARD post-init: ViewerInfo(66) + SetMode(4) + SetDisplay(8) + AutoPasteboard(8)
+        assert_eq!(read_exact_vec(&mut ss, 66).await[0], 0x21);
+        assert_eq!(read_exact_vec(&mut ss, 4).await, [0x0a, 0, 0, 1]);
+        assert_eq!(read_exact_vec(&mut ss, 8).await, [0x0d, 1, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(read_exact_vec(&mut ss, 8).await, [0x15, 0, 0, 1, 0, 0, 0, 0]);
+        read_exact_vec(&mut ss, 20).await;
+        let hdr = read_exact_vec(&mut ss, 4).await;
+        let n = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let encs = read_exact_vec(&mut ss, n * 4).await;
+        (n, encs)
+    });
+    let (info, _r, _w) = connect(cs, &opts("", "")).await.unwrap();
+    assert!(info.apple);
+    assert!(info.apple_pasteboard);
+    let (n, encs) = srv.await.unwrap();
+    let expected: Vec<u8> = [16i32, 5, 1, 0, -223]
+        .iter()
+        .flat_map(|e| e.to_be_bytes())
+        .collect();
+    assert_eq!(n, 5);
+    assert_eq!(encs, expected);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn extended_clipboard_negotiates_and_syncs_utf8_both_ways() {
+    use crate::config::VncHostConfig;
+    use crate::session::{start_session, VncCommand, VncEvent};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (srv_got_tx, mut srv_got_rx) = tokio::sync::mpsc::unbounded_channel::<(i32, u32, Vec<u8>)>();
+    let (srv_key_tx, mut srv_key_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, bool)>();
+    let (srv_cmd_tx, mut srv_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&[1, SEC_NONE]).await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u16(4).await.unwrap();
+        s.write_u16(2).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        s.write_u32(4).await.unwrap();
+        s.write_all(b"mock").await.unwrap();
+        let mut setup = [0u8; 20 + 4 + 24 + 10];
+        s.read_exact(&mut setup).await.unwrap();
+
+        // 1) 发送 Extended Clipboard CAPS（支持直接 PROVIDE 最大 65536 字节）
+        let mut caps_srv = vec![3u8, 0, 0, 0];
+        caps_srv.extend_from_slice(&(-8i32).to_be_bytes());
+        let caps_flags = CLIP_FORMAT_UTF8
+            | CLIP_ACTION_CAPS
+            | CLIP_ACTION_REQUEST
+            | CLIP_ACTION_PEEK
+            | CLIP_ACTION_NOTIFY
+            | CLIP_ACTION_PROVIDE;
+        caps_srv.extend_from_slice(&caps_flags.to_be_bytes());
+        caps_srv.extend_from_slice(&65536u32.to_be_bytes());
+        s.write_all(&caps_srv).await.unwrap();
+
+        // 2) 发出 NOTIFY 通知客户端服务端有 UTF-8 剪贴板文本
+        let mut notify_srv = vec![3u8, 0, 0, 0];
+        notify_srv.extend_from_slice(&(-4i32).to_be_bytes());
+        notify_srv.extend_from_slice(&(CLIP_ACTION_NOTIFY | CLIP_FORMAT_UTF8).to_be_bytes());
+        s.write_all(&notify_srv).await.unwrap();
+
+        // 循环读取客户端帧并根据测试用例控制下发不同服务端消息
+        loop {
+            tokio::select! {
+                step = srv_cmd_rx.recv() => {
+                    let Some(cmd) = step else { break };
+                    match cmd {
+                        // 发送 max_size=0 的 CAPS，强制客户端走 NOTIFY -> REQUEST -> PROVIDE 流程
+                        1 => {
+                            let mut zero_caps = vec![3u8, 0, 0, 0];
+                            zero_caps.extend_from_slice(&(-8i32).to_be_bytes());
+                            zero_caps.extend_from_slice(&caps_flags.to_be_bytes());
+                            zero_caps.extend_from_slice(&0u32.to_be_bytes());
+                            s.write_all(&zero_caps).await.unwrap();
+                        }
+                        _ => break,
+                    }
+                }
+                tag = s.read_u8() => {
+                    let Ok(tag) = tag else { break };
+                    match tag {
+                        3 => {
+                            let mut rest = [0u8; 9];
+                            s.read_exact(&mut rest).await.unwrap();
+                        }
+                        4 => {
+                            let mut rest = [0u8; 7];
+                            s.read_exact(&mut rest).await.unwrap();
+                            let down = rest[0] != 0;
+                            let sym = u32::from_be_bytes([rest[3], rest[4], rest[5], rest[6]]);
+                            let _ = srv_key_tx.send((sym, down));
+                        }
+                        5 => {
+                            let mut rest = [0u8; 5];
+                            s.read_exact(&mut rest).await.unwrap();
+                        }
+                        6 => {
+                            let mut pad = [0u8; 3];
+                            s.read_exact(&mut pad).await.unwrap();
+                            let slen = s.read_i32().await.unwrap();
+                            let alen = slen.unsigned_abs() as usize;
+                            let mut body = vec![0u8; alen];
+                            s.read_exact(&mut body).await.unwrap();
+                            let flags = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+                            let payload = body[4..].to_vec();
+                            let is_caps_from_cli = slen < 0 && (flags & CLIP_ACTION_CAPS) != 0;
+                            let is_req_from_cli =
+                                !is_caps_from_cli && slen < 0 && (flags & CLIP_ACTION_REQUEST) != 0;
+                            let is_notify_from_cli =
+                                !is_caps_from_cli && slen < 0 && (flags & CLIP_ACTION_NOTIFY) != 0;
+                            let _ = srv_got_tx.send((slen, flags, payload));
+                            if is_req_from_cli {
+                                // 收到客户端 REQUEST，回复 zlib 压缩后的 PROVIDE
+                                let frame = extended_clipboard_provide_utf8_message("远端中文\r\n第二行").unwrap();
+                                // 将客户端头 type=6 改为服务端 type=3 回传
+                                let mut srv_provide = frame;
+                                srv_provide[0] = 3;
+                                s.write_all(&srv_provide).await.unwrap();
+                            } else if is_notify_from_cli && (flags & CLIP_FORMAT_UTF8) != 0 {
+                                // 收到客户端 NOTIFY 后，立即向客户端发出 REQUEST 拉取内容
+                                let mut req_cli = vec![3u8, 0, 0, 0];
+                                req_cli.extend_from_slice(&(-4i32).to_be_bytes());
+                                req_cli.extend_from_slice(&(CLIP_ACTION_REQUEST | CLIP_FORMAT_UTF8).to_be_bytes());
+                                s.write_all(&req_cli).await.unwrap();
+                            }
+                        }
+                        other => panic!("unexpected RFB client msg {other}"),
+                    }
+                }
+            }
+        }
+    });
+
+    let session = start_session(VncHostConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        shared: true,
+        view_only: false,
+        proxy: None,
+    });
+
+    // 等待 CAPS + REQUEST + PROVIDE 链路产出远程中文剪贴板事件
+    let events = session.events.clone();
+    let got_clip = tokio::task::spawn_blocking(move || loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            VncEvent::Clipboard(t) => break t,
+            VncEvent::Closed { reason, .. } => panic!("closed early: {reason:?}"),
+            _ => continue,
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(got_clip, "远端中文\n第二行");
+
+    // 确认服务端收到了客户端的 CAPS 回复与 REQUEST
+    let mut caps_seen = false;
+    while let Ok(Some((slen, flags, _))) =
+        tokio::time::timeout(Duration::from_millis(200), srv_got_rx.recv()).await
+    {
+        if slen < 0 && (flags & CLIP_ACTION_CAPS) != 0 {
+            caps_seen = true;
+        }
+    }
+    assert!(caps_seen, "client replies with CAPS");
+
+    // 验证本地剪贴板先于后续按键以 Extended Clipboard PROVIDE (UTF-8 zlib) 发送
+    session.send(VncCommand::Clipboard("本地粘贴内容".into()));
+    session.send(VncCommand::Key {
+        keysym: 0x76,
+        down: true,
+    });
+    let (slen, flags, payload) = tokio::time::timeout(Duration::from_secs(3), srv_got_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(slen < 0 && (flags & CLIP_ACTION_PROVIDE) != 0 && (flags & CLIP_FORMAT_UTF8) != 0);
+    assert_eq!(decode_extended_clipboard_utf8(&payload).unwrap(), "本地粘贴内容");
+    let key = tokio::time::timeout(Duration::from_secs(3), srv_key_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(key, (0x76, true));
+
+    // 验证 max_size=0 时改走 NOTIFY -> REQUEST -> PROVIDE 流程，且在发键前完成推送
+    srv_cmd_tx.send(1).unwrap();
+    // CAPS 重协商会立即触发一次对现有 local_text ("本地粘贴内容") 的 NOTIFY -> REQUEST -> PROVIDE
+    let mut saw_provide_repush = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some((slen, flags, payload))) =
+            tokio::time::timeout(Duration::from_millis(200), srv_got_rx.recv()).await
+        {
+            if slen < 0 && (flags & CLIP_ACTION_CAPS) == 0 && (flags & CLIP_ACTION_PROVIDE) != 0 {
+                assert_eq!(decode_extended_clipboard_utf8(&payload).unwrap(), "本地粘贴内容");
+                saw_provide_repush = true;
+                break;
+            }
+        }
+    }
+    assert!(saw_provide_repush);
+
+    session.send(VncCommand::Clipboard("延迟拉取".into()));
+    session.send(VncCommand::Key {
+        keysym: 0x61,
+        down: true,
+    });
+    let mut order = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        tokio::select! {
+            Some((slen, flags, payload)) = srv_got_rx.recv() => {
+                if slen < 0 && (flags & CLIP_ACTION_CAPS) == 0 && (flags & CLIP_ACTION_PROVIDE) != 0 {
+                    assert_eq!(decode_extended_clipboard_utf8(&payload).unwrap(), "延迟拉取");
+                    order.push("provide");
+                }
+            }
+            Some((sym, true)) = srv_key_rx.recv() => {
+                if sym == 0x61 {
+                    order.push("key");
+                    break;
+                }
+            }
+        }
+    }
+    assert_eq!(order, vec!["provide", "key"]);
+    session.disconnect();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn type_text_command_sends_key_press_and_release_sequence() {
+    use crate::client::key_message;
+    use crate::config::VncHostConfig;
+    use crate::keys::XK_RETURN;
+    use crate::session::{start_session, VncCommand, VncEvent};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&[1, SEC_NONE]).await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u16(4).await.unwrap();
+        s.write_u16(2).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        s.write_u32(4).await.unwrap();
+        s.write_all(b"mock").await.unwrap();
+        let mut setup = [0u8; 20 + 4 + 24 + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        let mut u = vec![0u8, 0, 0, 1];
+        u.extend(rect_header(0, 0, 4, 2, 0));
+        u.extend(vec![0u8; 4 * 2 * 4]);
+        s.write_all(&u).await.unwrap();
+        let mut msg = [0u8; 64];
+        loop {
+            let n = s.read(&mut msg).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let _ = seen_tx.send(msg[..n].to_vec());
+        }
+    });
+
+    let session = start_session(VncHostConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        shared: true,
+        view_only: false,
+        proxy: None,
+    });
+    let events = session.events.clone();
+    tokio::task::spawn_blocking(move || loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            VncEvent::Frame(_) => break,
+            VncEvent::Closed { reason, .. } => panic!("closed early: {reason:?}"),
+            _ => continue,
+        }
+    })
+    .await
+    .unwrap();
+    let _ = seen_rx.recv().await;
+
+    session.send(VncCommand::TypeText("a\n中".into()));
+    let mut got = Vec::new();
+    let mut expected = Vec::new();
+    for sym in [b'a' as u32, XK_RETURN, 0x0100_4e2d] {
+        expected.extend_from_slice(&key_message(sym, true));
+        expected.extend_from_slice(&key_message(sym, false));
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await
+        {
+            got.extend(chunk);
+            if got.windows(expected.len()).any(|w| w == expected.as_slice()) {
+                break;
+            }
+        }
+    }
+    assert!(
+        got.windows(expected.len()).any(|w| w == expected.as_slice()),
+        "expected sequential TypeText key frames, got {got:?}"
+    );
+    session.disconnect();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn paste_and_copy_commands_send_clipboard_then_paced_chords() {
+    use crate::client::{
+        ard_fetch_pasteboard_message, encode_apple_packed_text, key_message,
+    };
+    use crate::config::VncHostConfig;
+    use crate::keys::{XK_CONTROL_L, XK_SUPER_L};
+    use crate::session::{start_session, VncCommand, VncEvent};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (seen_tx, mut seen_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"RFB 003.889\n");
+        s.write_all(&[1, SEC_NONE]).await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_exact(&mut one).await.unwrap();
+        assert_eq!(one[0], 0xc1);
+        s.write_u16(4).await.unwrap();
+        s.write_u16(2).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        s.write_u32(4).await.unwrap();
+        s.write_all(b"mock").await.unwrap();
+        // Apple ARD post-init(86) + SetPixelFormat(20) + SetEncodings(4 + 5*4) + FramebufferUpdateRequest(10)
+        let mut setup = [0u8; 86 + 20 + 4 + 20 + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        let mut u = vec![0u8, 0, 0, 1];
+        u.extend(rect_header(0, 0, 4, 2, 0));
+        u.extend(vec![0u8; 4 * 2 * 4]);
+        s.write_all(&u).await.unwrap();
+        let mut msg = [0u8; 256];
+        loop {
+            let n = s.read(&mut msg).await.unwrap_or(0);
+            if n == 0 {
+                break;
+            }
+            let _ = seen_tx.send(msg[..n].to_vec());
+        }
+    });
+
+    let session = start_session(VncHostConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        shared: true,
+        view_only: false,
+        proxy: None,
+    });
+    let events = session.events.clone();
+    tokio::task::spawn_blocking(move || loop {
+        match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+            VncEvent::Frame(_) => break,
+            VncEvent::Closed { reason, .. } => panic!("closed early: {reason:?}"),
+            _ => continue,
+        }
+    })
+    .await
+    .unwrap();
+    let _ = seen_rx.recv().await;
+
+    // Paste: Apple RFB 003.889 下应发送 0x1f PackedScrap（换行已统一为 \n），再按节奏发出 Super+V 四步。
+    session.send(VncCommand::Paste {
+        text: "line1\r\n第二行".into(),
+        remote_is_mac: true,
+    });
+    let expected_apple_clip = encode_apple_packed_text("line1\n第二行").unwrap();
+    let sup_down = key_message(XK_SUPER_L, true);
+    let v_down = key_message(b'v' as u32, true);
+    let v_up = key_message(b'v' as u32, false);
+    let sup_up = key_message(XK_SUPER_L, false);
+
+    let mut got = Vec::new();
+    let find_after = |buf: &[u8], start: usize, needle: &[u8]| {
+        buf.get(start..)?
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .map(|rel| start + rel)
+    };
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut verified_paste = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await
+        {
+            got.extend(chunk);
+            if let Some(p0) = find_after(&got, 0, &expected_apple_clip) {
+                if let Some(p1) = find_after(&got, p0 + expected_apple_clip.len(), &sup_down) {
+                    if let Some(p2) = find_after(&got, p1 + sup_down.len(), &v_down) {
+                        if let Some(p3) = find_after(&got, p2 + v_down.len(), &v_up) {
+                            if find_after(&got, p3 + v_up.len(), &sup_up).is_some() {
+                                verified_paste = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        verified_paste,
+        "expected Apple 0x1f PackedScrap followed by paced Super+V, got {got:?}"
+    );
+
+    // Copy: 发送 Ctrl+C 四步后，Apple 会话还应主动发出 0x0b 拉取剪贴板。
+    session.send(VncCommand::Copy {
+        remote_is_mac: false,
+    });
+    let ctrl_down = key_message(XK_CONTROL_L, true);
+    let c_down = key_message(b'c' as u32, true);
+    let c_up = key_message(b'c' as u32, false);
+    let ctrl_up = key_message(XK_CONTROL_L, false);
+    let fetch_req = ard_fetch_pasteboard_message();
+    let mut copy_got = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut verified_copy = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Ok(Some(chunk)) =
+            tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await
+        {
+            copy_got.extend(chunk);
+            if let Some(p1) = find_after(&copy_got, 0, &ctrl_down) {
+                if let Some(p2) = find_after(&copy_got, p1 + ctrl_down.len(), &c_down) {
+                    if let Some(p3) = find_after(&copy_got, p2 + c_down.len(), &c_up) {
+                        if let Some(p4) = find_after(&copy_got, p3 + c_up.len(), &ctrl_up) {
+                            if find_after(&copy_got, p4 + ctrl_up.len(), &fetch_req).is_some() {
+                                verified_copy = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    assert!(
+        verified_copy,
+        "expected paced Ctrl+C followed by 0x0b fetch, got {copy_got:?}"
+    );
+    session.disconnect();
+}
+
+#[test]
+fn apple_packed_text_roundtrip_utf8_utf16_and_multiflavor() {
+    use flate2::write::ZlibEncoder;
+    use std::io::Write as _;
+
+    // 1. UTF-8 中文/Emoji + 换行符规范化 + 校验保留 Sync-Flush 边界
+    let packed = encode_apple_packed_text("你好\r\n世界 🚀\r第三行").unwrap();
+    assert_eq!(packed[0], 0x1f);
+    assert_eq!(&packed[packed.len() - 4..], &[0x00, 0x00, 0xff, 0xff]);
+    let uncompressed = u32::from_be_bytes([packed[8], packed[9], packed[10], packed[11]]) as usize;
+    let compressed_len =
+        u32::from_be_bytes([packed[12], packed[13], packed[14], packed[15]]) as usize;
+    assert_eq!(compressed_len, packed.len() - 16);
+    assert_eq!(
+        decode_apple_packed_text(&packed[16..], uncompressed).unwrap(),
+        Some("你好\n世界 🚀\n第三行".to_string())
+    );
+
+    // 2. 空字符串清空剪贴板
+    let empty = encode_apple_packed_text("").unwrap();
+    let empty_uncomp = u32::from_be_bytes([empty[8], empty[9], empty[10], empty[11]]) as usize;
+    assert_eq!(empty_uncomp, 4);
+    assert_eq!(
+        decode_apple_packed_text(&empty[16..], empty_uncomp).unwrap(),
+        None
+    );
+
+    // 3. 大于 64KB 文本的往返编解码
+    let huge = "远程剪贴板-0123456789\n".repeat(4000);
+    let huge_packed = encode_apple_packed_text(&huge).unwrap();
+    let huge_uncomp =
+        u32::from_be_bytes([huge_packed[8], huge_packed[9], huge_packed[10], huge_packed[11]])
+            as usize;
+    assert_eq!(
+        decode_apple_packed_text(&huge_packed[16..], huge_uncomp).unwrap(),
+        Some(huge)
+    );
+
+    // 4. 多 flavor + UTI tag + 含非文本 flavor 与 UTF-16 BOM / 无 BOM 回退 + 完整结束 zlib 流
+    type ScrapItem<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a [u8]);
+    let build_archive_with_flavors = |items: &[ScrapItem<'_>]| {
+        let mut scrap = Vec::new();
+        scrap.extend_from_slice(&(items.len() as u32).to_be_bytes());
+        for (typ, tags, data) in items {
+            scrap.extend_from_slice(&(typ.len() as u32).to_be_bytes());
+            scrap.extend_from_slice(typ.as_bytes());
+            scrap.extend_from_slice(&0u32.to_be_bytes()); // translation flag
+            scrap.extend_from_slice(&(tags.len() as u32).to_be_bytes());
+            for (k, v) in *tags {
+                scrap.extend_from_slice(&(k.len() as u32).to_be_bytes());
+                scrap.extend_from_slice(k.as_bytes());
+                scrap.extend_from_slice(&(v.len() as u32).to_be_bytes());
+                scrap.extend_from_slice(v.as_bytes());
+            }
+            scrap.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            scrap.extend_from_slice(data);
+        }
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::default());
+        enc.write_all(&scrap).unwrap();
+        (scrap.len(), enc.finish().unwrap())
+    };
+
+    // 第 1 个是图片 flavor（跳过），第 2 个是 UTF-16 LE BOM 携带 tag 匹配
+    let mut utf16_le_bom = vec![0xffu8, 0xfe];
+    for unit in "你好Mac".encode_utf16() {
+        utf16_le_bom.extend_from_slice(&unit.to_le_bytes());
+    }
+    let (sz1, z1) = build_archive_with_flavors(&[
+        ("public.png", &[("public.uti", "image/png")], b"PNGDATA"),
+        ("custom.flavor", &[("public.uti", "public.utf16-plain-text")], &utf16_le_bom),
+    ]);
+    assert_eq!(
+        decode_apple_packed_text(&z1, sz1).unwrap(),
+        Some("你好Mac".to_string())
+    );
+
+    // UTF-16 无 BOM 大端文本
+    let mut utf16_be_raw = Vec::new();
+    for unit in "Apple".encode_utf16() {
+        utf16_be_raw.extend_from_slice(&unit.to_be_bytes());
+    }
+    let (sz2, z2) = build_archive_with_flavors(&[("public.utf16-plain-text", &[], &utf16_be_raw)]);
+    assert_eq!(
+        decode_apple_packed_text(&z2, sz2).unwrap(),
+        Some("Apple".to_string())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
+    use crate::config::VncHostConfig;
+    use crate::session::{start_session, VncCommand, VncEvent};
+    use aes::cipher::{BlockCipherDecrypt, KeyInit};
+    use md5::{Digest, Md5};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (srv_clip_tx, mut srv_clip_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
+    let (srv_key_tx, mut srv_key_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(u32, bool, u32)>();
+    let (srv_ptr_tx, mut srv_ptr_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
+    let (srv_fetch_tx, mut srv_fetch_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
+
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.889\n").await.unwrap();
+        let mut cver = [0u8; 12];
+        s.read_exact(&mut cver).await.unwrap();
+        assert_eq!(&cver, b"RFB 003.889\n");
+
+        // 提供 SEC_ARD (30) 并完成 DH + AES-128-ECB 认证
+        s.write_all(&[1, SEC_ARD]).await.unwrap();
+        let mut chosen = [0u8; 1];
+        s.read_exact(&mut chosen).await.unwrap();
+        assert_eq!(chosen[0], SEC_ARD);
+
+        let prime = hex_prime();
+        let g = 2u16;
+        let sp = BigUint::from_bytes_be(&[0x37; 128]);
+        let pb = BigUint::from_bytes_be(&prime);
+        let spub = {
+            let b = BigUint::from(g).modpow(&sp, &pb).to_bytes_be();
+            let mut o = vec![0; 128 - b.len()];
+            o.extend(b);
+            o
+        };
+        s.write_u16(g).await.unwrap();
+        s.write_u16(128).await.unwrap();
+        s.write_all(&prime).await.unwrap();
+        s.write_all(&spub).await.unwrap();
+        let mut enc = [0u8; 128];
+        let mut cpub = [0u8; 128];
+        s.read_exact(&mut enc).await.unwrap();
+        s.read_exact(&mut cpub).await.unwrap();
+        assert_eq!(
+            ard_server_decrypt(&prime, &sp, &cpub, &enc),
+            ("alice".to_string(), "pw12".to_string())
+        );
+        let shared_secret = {
+            let b = BigUint::from_bytes_be(&cpub).modpow(&sp, &pb).to_bytes_be();
+            let mut o = vec![0; 128 - b.len()];
+            o.extend(b);
+            o
+        };
+        let ard_key: [u8; 16] = Md5::digest(&shared_secret).into();
+        s.write_u32(0).await.unwrap();
+
+        // ClientInit (0xc1) -> ServerInit（附带 22 字节 ARD 命令位图与 ard_flags=0x04）
+        let mut init = [0u8; 1];
+        s.read_exact(&mut init).await.unwrap();
+        assert_eq!(init[0], 0xc1);
+        s.write_u16(4).await.unwrap();
+        s.write_u16(2).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        let mut sname = vec![0u8; 22];
+        sname[5] = 0x04; // ard_flags = 0x04 触发 ARD session select
+        sname[6 + (0x1f >> 3)] |= 0x80 >> (0x1f & 7); // 声明支持 0x1f PackedScrap
+        sname.extend_from_slice(b"Mac mini");
+        s.write_u32(sname.len() as u32).await.unwrap();
+        s.write_all(&sname).await.unwrap();
+
+        // ARD Session Select: 发 session info，读 74 字节回执并回复 status=0
+        let mut sinfo = Vec::new();
+        sinfo.extend_from_slice(&(10 + 5u16).to_be_bytes());
+        sinfo.extend_from_slice(&[0u8; 10]);
+        sinfo.extend_from_slice(b"alice");
+        s.write_all(&sinfo).await.unwrap();
+        let mut sel_reply = [0u8; 74];
+        s.read_exact(&mut sel_reply).await.unwrap();
+        assert_eq!(&sel_reply[10..15], b"alice");
+        let mut sel_res = [0u8; 8];
+        sel_res[..2].copy_from_slice(&6u16.to_be_bytes());
+        s.write_all(&sel_res).await.unwrap();
+
+        // Post-init(86) + SetPixelFormat(20) + SetEncodings(4 + 5*4) + FramebufferUpdateRequest(10)
+        let mut post = [0u8; 86 + 20 + 24 + 10];
+        s.read_exact(&mut post).await.unwrap();
+        assert_eq!(post[0], 0x21);
+        assert_eq!(post[66], 0x0a);
+        assert_eq!(post[70], 0x0d);
+        assert_eq!(&post[78..86], &[0x15, 0, 0, 1, 0, 0, 0, 0]);
+
+        // 首帧画面
+        let mut u = vec![0u8, 0, 0, 1];
+        u.extend(rect_header(0, 0, 4, 2, 0));
+        u.extend(vec![0u8; 4 * 2 * 4]);
+        s.write_all(&u).await.unwrap();
+
+        // 插入 Apple 无关控制帧（0x04, 0x07, 0x51）+ MiscStatus 剪贴板变更通知 (0x14 cmd=2)
+        s.write_all(&[0x04, 0x07, 0x51, 0, 2, 0xaa, 0xbb]).await.unwrap();
+        s.write_all(&[0x14, 0, 0, 4, 0, 1, 0, 2]).await.unwrap();
+
+        // 解析客户端后续发来的帧
+        let mut pending_ard_clip = true;
+        while let Ok(kind) = s.read_u8().await {
+            match kind {
+                3 => {
+                    let mut rest = [0u8; 9];
+                    if s.read_exact(&mut rest).await.is_err() {
+                        break;
+                    }
+                }
+                5 => {
+                    let mut rest = [0u8; 5];
+                    s.read_exact(&mut rest).await.unwrap();
+                    let _ = srv_ptr_tx.send(rest[0]);
+                }
+                0x10 => {
+                    let _pad = s.read_u8().await.unwrap();
+                    let mut blk = [0u8; 16];
+                    s.read_exact(&mut blk).await.unwrap();
+                    let cipher = aes::Aes128::new(&ard_key.into());
+                    cipher.decrypt_block((&mut blk).into());
+                    assert_eq!(blk[0], 0xff);
+                    let down = blk[1] != 0;
+                    let sym = u32::from_be_bytes([blk[2], blk[3], blk[4], blk[5]]);
+                    let stamp = u32::from_be_bytes([blk[6], blk[7], blk[8], blk[9]]);
+                    let _ = srv_key_tx.send((sym, down, stamp));
+                }
+                0x0b => {
+                    let mut rest = [0u8; 7];
+                    s.read_exact(&mut rest).await.unwrap();
+                    let _ = srv_fetch_tx.send(());
+                    if pending_ard_clip {
+                        pending_ard_clip = false;
+                        // 下发 0x1f PackedScrap（注意服务端帧格式为 7 字节跳跳过字段 + 2 个 u32 + zlib）
+                        let packed = encode_apple_packed_text("来自 Mac 剪贴板").unwrap();
+                        let mut reply = vec![0x1f, 0, 0, 0, 0, 0, 0, 0];
+                        reply.extend_from_slice(&packed[8..]);
+                        s.write_all(&reply).await.unwrap();
+                    }
+                }
+                0x1f => {
+                    let mut hdr = [0u8; 15];
+                    s.read_exact(&mut hdr).await.unwrap();
+                    let uncomp = u32::from_be_bytes([hdr[7], hdr[8], hdr[9], hdr[10]]) as usize;
+                    let comp_len =
+                        u32::from_be_bytes([hdr[11], hdr[12], hdr[13], hdr[14]]) as usize;
+                    let mut comp = vec![0; comp_len];
+                    s.read_exact(&mut comp).await.unwrap();
+                    if let Some(txt) = decode_apple_packed_text(&comp, uncomp).unwrap() {
+                        let _ = srv_clip_tx.send(txt);
+                    }
+                }
+                other => panic!("unexpected client msg {other:#x}"),
+            }
+        }
+    });
+
+    let session = start_session(VncHostConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: Some("alice".into()),
+        password: Some("pw12".into()),
+        shared: true,
+        view_only: false,
+        proxy: None,
+    });
+    let events = session.events.clone();
+    let (info_name, got_clip) = tokio::task::spawn_blocking(move || {
+        let mut name = String::new();
+        loop {
+            match events.recv_timeout(Duration::from_secs(5)).unwrap() {
+                VncEvent::Connected {
+                    name: n, apple: true, ..
+                } => name = n,
+                VncEvent::Clipboard(t) => break (name, t),
+                VncEvent::Closed { reason, .. } => panic!("closed early: {reason:?}"),
+                _ => continue,
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(info_name, "Mac mini");
+    assert_eq!(got_clip, "来自 Mac 剪贴板");
+    assert!(tokio::time::timeout(Duration::from_secs(3), srv_fetch_rx.recv())
+        .await
+        .is_ok());
+
+    session.send(VncCommand::Clipboard("来自外部的中文".into()));
+    session.send(VncCommand::Key {
+        keysym: 0x61,
+        down: true,
+    });
+    session.send(VncCommand::Pointer {
+        x: 1,
+        y: 1,
+        buttons: 4, // 右键在 Apple 下应转为 0x02
+    });
+
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), srv_clip_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        "来自外部的中文"
+    );
+    let (sym, down, stamp) = tokio::time::timeout(Duration::from_secs(3), srv_key_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!((sym, down), (0x61, true));
+    assert_ne!(stamp, 0, "macOS drops ARD keys with zero timestamp");
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(3), srv_ptr_rx.recv())
+            .await
+            .unwrap()
+            .unwrap(),
+        2
+    );
+
+    session.disconnect();
 }
 
 /// `cargo test -p ops-vnc --release decode_speed -- --ignored --nocapture`

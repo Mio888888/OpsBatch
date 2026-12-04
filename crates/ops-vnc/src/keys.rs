@@ -123,6 +123,51 @@ pub fn ctrl_alt_del() -> [(u32, bool); 6] {
     ]
 }
 
+/// 生成远端复制组合键（macOS 为 Super+C，其他系统为 Ctrl+C）的按下与松开序列。
+pub fn copy_chord(remote_is_mac: bool) -> [(u32, bool); 4] {
+    let modifier = if remote_is_mac {
+        XK_SUPER_L
+    } else {
+        XK_CONTROL_L
+    };
+    [
+        (modifier, true),
+        (b'c' as u32, true),
+        (b'c' as u32, false),
+        (modifier, false),
+    ]
+}
+
+/// 生成远端粘贴组合键（macOS 为 Super+V，其他系统为 Ctrl+V）的按下与松开序列。
+pub fn paste_chord(remote_is_mac: bool) -> [(u32, bool); 4] {
+    let modifier = if remote_is_mac {
+        XK_SUPER_L
+    } else {
+        XK_CONTROL_L
+    };
+    [
+        (modifier, true),
+        (b'v' as u32, true),
+        (b'v' as u32, false),
+        (modifier, false),
+    ]
+}
+
+/// 将多行纯文本转为逐字发送的 X11 keysym 列表（统一换行符并保留制表符，过滤其余控制字符）。
+pub fn keysyms_for_text(text: &str) -> Vec<u32> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut out = Vec::with_capacity(normalized.chars().count());
+    for c in normalized.chars() {
+        match c {
+            '\n' => out.push(XK_RETURN),
+            '\t' => out.push(XK_TAB),
+            _ if c.is_control() => {}
+            _ => out.push(keysym_for_char(c)),
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -209,5 +254,61 @@ mod tests {
         let chord = ctrl_alt_del();
         assert_eq!(chord[2], (XK_DELETE, true));
         assert_eq!(chord[5], (XK_CONTROL_L, false));
+    }
+
+    #[test]
+    fn copy_and_paste_chords_adapt_to_remote_os() {
+        assert_eq!(
+            copy_chord(true),
+            [
+                (XK_SUPER_L, true),
+                (b'c' as u32, true),
+                (b'c' as u32, false),
+                (XK_SUPER_L, false),
+            ]
+        );
+        assert_eq!(
+            copy_chord(false),
+            [
+                (XK_CONTROL_L, true),
+                (b'c' as u32, true),
+                (b'c' as u32, false),
+                (XK_CONTROL_L, false),
+            ]
+        );
+        assert_eq!(
+            paste_chord(true),
+            [
+                (XK_SUPER_L, true),
+                (b'v' as u32, true),
+                (b'v' as u32, false),
+                (XK_SUPER_L, false),
+            ]
+        );
+        assert_eq!(
+            paste_chord(false),
+            [
+                (XK_CONTROL_L, true),
+                (b'v' as u32, true),
+                (b'v' as u32, false),
+                (XK_CONTROL_L, false),
+            ]
+        );
+    }
+
+    #[test]
+    fn text_converts_to_keysyms_with_newlines_tabs_and_unicode() {
+        assert_eq!(
+            keysyms_for_text("a\t中\r\nb\x07\rc"),
+            vec![
+                0x61,
+                XK_TAB,
+                0x0100_4e2d,
+                XK_RETURN,
+                0x62,
+                XK_RETURN,
+                0x63
+            ]
+        );
     }
 }

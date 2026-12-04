@@ -3,10 +3,18 @@
 
 use std::time::Duration;
 
+use tokio::io::WriteHalf;
+use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
 use crate::client::{
-    connect, cut_text_message, key_message, pointer_message, Options, Rect, ServerEvent,
+    ard_fetch_pasteboard_message, ard_key_message, connect, cut_text_message,
+    cut_text_message_utf8, decode_extended_clipboard_utf8, encode_apple_packed_text,
+    extended_clipboard_caps_message, extended_clipboard_notify_message,
+    extended_clipboard_provide_utf8_message, extended_clipboard_request_utf8_message,
+    key_message, parse_extended_clipboard_caps, pointer_message_for, Options, Rect, RfbWriter,
+    ServerEvent, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PEEK, CLIP_ACTION_PROVIDE,
+    CLIP_ACTION_REQUEST, CLIP_FORMAT_UTF8,
 };
 use crate::config::VncHostConfig;
 use crate::keys;
@@ -40,6 +48,12 @@ pub enum VncEvent {
 pub enum VncCommand {
     Pointer { x: u16, y: u16, buttons: u8 },
     Key { keysym: u32, down: bool },
+    /// 原子粘贴流程：先同步剪贴板、等待远端消化，再按节奏发送粘贴组合键。
+    Paste { text: String, remote_is_mac: bool },
+    /// 按节奏向远端发送复制组合键（macOS 为 Super+C，其他系统为 Ctrl+C）。
+    Copy { remote_is_mac: bool },
+    /// 逐字符向远端发送模拟按键输入（当远端未同步 CutText 或剪贴板拦截时作为兜底）。
+    TypeText(String),
     CtrlAltDel,
     Refresh,
     Clipboard(String),
@@ -122,6 +136,232 @@ async fn open_stream(config: &VncHostConfig) -> Result<tokio::net::TcpStream, St
     Ok(tcp)
 }
 
+enum ReaderMsg {
+    Event(VncEvent),
+    ExtendedClipboard { flags: u32, payload: Vec<u8> },
+    AppleClipboardChanged,
+}
+
+/// 按会话安全模式编码键盘事件：Apple ARD 会话使用 AES-128 加密 `0x10` 帧，其余使用标准 RFB `0x04` 帧。
+struct KeyEncoder {
+    ard_key: Option<[u8; 16]>,
+    clock: tokio::time::Instant,
+}
+
+impl KeyEncoder {
+    fn new(ard_key: Option<[u8; 16]>) -> Self {
+        Self {
+            ard_key,
+            clock: tokio::time::Instant::now(),
+        }
+    }
+
+    fn encode(&self, keysym: u32, down: bool) -> Vec<u8> {
+        if let Some(key) = &self.ard_key {
+            let stamp = (self.clock.elapsed().as_micros() as u32) | 1;
+            ard_key_message(key, keysym, down, stamp).to_vec()
+        } else {
+            key_message(keysym, down).to_vec()
+        }
+    }
+}
+
+/// 会话级剪贴板状态：跟踪服务端是否完成 Extended Clipboard / Apple 原生剪贴板协商与本地文本。
+struct ClipboardState {
+    extended: bool,
+    server_caps: u32,
+    server_utf8_max: u32,
+    local_text: Option<String>,
+    apple: bool,
+    apple_pasteboard: bool,
+}
+
+impl ClipboardState {
+    fn new(apple: bool, apple_pasteboard: bool) -> Self {
+        Self {
+            extended: false,
+            server_caps: 0,
+            server_utf8_max: 0,
+            local_text: None,
+            apple,
+            apple_pasteboard,
+        }
+    }
+
+    /// 编码本地文本剪贴板为线缆字节；返回 `(wire_bytes, waited_for_request)`。
+    fn encode_local(&self, text: &str) -> (Vec<u8>, bool) {
+        if self.apple_pasteboard {
+            if let Ok(frame) = encode_apple_packed_text(text) {
+                return (frame, false);
+            }
+        }
+        if self.extended && (self.server_caps & CLIP_FORMAT_UTF8) != 0 {
+            let need_bytes = (text.len() + 1) as u32;
+            if self.server_utf8_max > 0
+                && need_bytes <= self.server_utf8_max
+                && (self.server_caps & CLIP_ACTION_PROVIDE) != 0
+            {
+                if let Ok(frame) = extended_clipboard_provide_utf8_message(text) {
+                    return (frame, false);
+                }
+            }
+            return (extended_clipboard_notify_message(true), true);
+        }
+        let frame = if self.apple {
+            cut_text_message_utf8(text)
+        } else {
+            cut_text_message(text)
+        };
+        (frame, false)
+    }
+
+    /// 处理服务端发来的 Extended Clipboard 消息，返回可能需要推送到 UI 的剪贴板事件以及需回写的协议帧。
+    fn handle_server(
+        &mut self,
+        flags: u32,
+        payload: &[u8],
+        view_only: bool,
+    ) -> (Option<VncEvent>, Vec<Vec<u8>>, bool) {
+        let mut ui_event = None;
+        let mut replies = Vec::new();
+        let mut fulfilled_request = false;
+
+        if (flags & CLIP_ACTION_CAPS) != 0 {
+            // CAPS 消息的高位动作 bit 表示对方支持哪些能力，并非本次消息动作，需直接结束分派。
+            self.extended = true;
+            self.server_caps = flags;
+            self.server_utf8_max = parse_extended_clipboard_caps(flags, payload);
+            replies.push(extended_clipboard_caps_message());
+            if !view_only {
+                if let Some(text) = &self.local_text {
+                    replies.push(self.encode_local(text).0);
+                }
+            }
+            return (ui_event, replies, fulfilled_request);
+        }
+        if (flags & CLIP_ACTION_NOTIFY) != 0 && (flags & CLIP_FORMAT_UTF8) != 0 {
+            replies.push(extended_clipboard_request_utf8_message());
+        }
+        if (flags & CLIP_ACTION_PEEK) != 0 {
+            let has_text = !view_only && self.local_text.is_some();
+            replies.push(extended_clipboard_notify_message(has_text));
+        }
+        if (flags & CLIP_ACTION_REQUEST) != 0 && !view_only && (flags & CLIP_FORMAT_UTF8) != 0 {
+            if let Some(text) = &self.local_text {
+                if let Ok(frame) = extended_clipboard_provide_utf8_message(text) {
+                    replies.push(frame);
+                    fulfilled_request = true;
+                }
+            }
+        }
+        if (flags & CLIP_ACTION_PROVIDE) != 0 && (flags & CLIP_FORMAT_UTF8) != 0 {
+            if let Ok(text) = decode_extended_clipboard_utf8(payload) {
+                ui_event = Some(VncEvent::Clipboard(text));
+            }
+        }
+
+        (ui_event, replies, fulfilled_request)
+    }
+}
+
+/// 统一处理 reader 读出的服务端事件（画面、Resize、Extended Clipboard 交互）。
+async fn handle_reader_msg(
+    msg: Option<Result<ReaderMsg, String>>,
+    writer: &mut RfbWriter<WriteHalf<TcpStream>>,
+    events: &flume::Sender<VncEvent>,
+    clip: &mut ClipboardState,
+    view_only: bool,
+) -> Result<(bool, bool), String> {
+    match msg {
+        Some(Ok(ReaderMsg::Event(event))) => {
+            if let VncEvent::Resized { width, height } = &event {
+                writer.set_size(*width, *height);
+                writer
+                    .request_update(false)
+                    .await
+                    .map_err(|e| e.to_string())?;
+            }
+            if events.send(event).is_err() {
+                return Ok((false, false));
+            }
+            Ok((true, false))
+        }
+        Some(Ok(ReaderMsg::ExtendedClipboard { flags, payload })) => {
+            let (ui_event, replies, fulfilled) = clip.handle_server(flags, &payload, view_only);
+            for raw in replies {
+                writer.send_raw(&raw).await.map_err(|e| e.to_string())?;
+            }
+            if let Some(ev) = ui_event {
+                if events.send(ev).is_err() {
+                    return Ok((false, fulfilled));
+                }
+            }
+            Ok((true, fulfilled))
+        }
+        Some(Ok(ReaderMsg::AppleClipboardChanged)) => {
+            writer
+                .send_raw(&ard_fetch_pasteboard_message())
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok((true, false))
+        }
+        Some(Err(e)) => Err(e),
+        None => Err("VNC 连接已断开".to_string()),
+    }
+}
+
+/// 分步按节奏写出 4 步组合键（modifier down -> key down -> key up -> modifier up），避免同包粘连被远程 macOS 吞键。
+async fn send_key_chord_paced(
+    writer: &mut RfbWriter<WriteHalf<TcpStream>>,
+    keys_enc: &KeyEncoder,
+    chord: [(u32, bool); 4],
+) -> Result<(), String> {
+    const DELAYS_MS: [u64; 4] = [25, 20, 25, 0];
+    for ((sym, down), delay_ms) in chord.into_iter().zip(DELAYS_MS) {
+        writer
+            .send_raw(&keys_enc.encode(sym, down))
+            .await
+            .map_err(|e| e.to_string())?;
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+    }
+    Ok(())
+}
+
+/// 在截止时间前持续消费读通道上的服务端消息，确保剪贴板先行被对端落盘或完成 Extended Clipboard `REQUEST -> PROVIDE` 握手。
+async fn settle_clipboard_deadline(
+    read_rx: &mut mpsc::UnboundedReceiver<Result<ReaderMsg, String>>,
+    writer: &mut RfbWriter<WriteHalf<TcpStream>>,
+    events: &flume::Sender<VncEvent>,
+    clip: &mut ClipboardState,
+    view_only: bool,
+    deadline: tokio::time::Instant,
+    wait_for_request: bool,
+) -> Result<bool, String> {
+    loop {
+        let now = tokio::time::Instant::now();
+        if now >= deadline {
+            return Ok(true);
+        }
+        tokio::select! {
+            _ = tokio::time::sleep_until(deadline) => return Ok(true),
+            msg = read_rx.recv() => {
+                let (keep_going, fulfilled) =
+                    handle_reader_msg(msg, writer, events, clip, view_only).await?;
+                if !keep_going {
+                    return Ok(false);
+                }
+                if wait_for_request && fulfilled {
+                    // `PROVIDE` 刚发出，留出缓冲窗口避免紧随其后的快捷键抢跑。
+                    tokio::time::sleep(Duration::from_millis(30)).await;
+                    return Ok(true);
+                }
+            }
+        }
+    }
+}
+
 async fn run(
     config: VncHostConfig,
     mut commands: mpsc::UnboundedReceiver<VncCommand>,
@@ -137,11 +377,14 @@ async fn run(
         .await
         .map_err(|_| "VNC 握手超时".to_string())?
         .map_err(|e| format!("{e:#}"))?;
+    let apple = info.apple;
+    let apple_pasteboard = info.apple_pasteboard;
+    let key_encoder = KeyEncoder::new(info.ard_key);
     let _ = events.send(VncEvent::Connected {
         width: info.width,
         height: info.height,
         name: info.name,
-        apple: info.apple,
+        apple,
     });
     writer
         .request_update(false)
@@ -154,10 +397,10 @@ async fn run(
     reader.set_update_hook(move || {
         let _ = want_tx.send(());
     });
-    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<Result<VncEvent, String>>();
+    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<Result<ReaderMsg, String>>();
     let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
-            let event = match reader.next_event().await {
+            let msg = match reader.next_event().await {
                 Ok(ServerEvent::Update(rects)) => {
                     let fb = &reader.fb;
                     let regions = merge_rects(rects)
@@ -173,38 +416,41 @@ async fn run(
                             (r, pixels)
                         })
                         .collect();
-                    VncEvent::Frame(regions)
+                    ReaderMsg::Event(VncEvent::Frame(regions))
                 }
-                Ok(ServerEvent::Resized { width, height }) => VncEvent::Resized { width, height },
-                Ok(ServerEvent::CutText(text)) => VncEvent::Clipboard(text),
-                Ok(ServerEvent::Bell) => VncEvent::Bell,
+                Ok(ServerEvent::Resized { width, height }) => {
+                    ReaderMsg::Event(VncEvent::Resized { width, height })
+                }
+                Ok(ServerEvent::CutText(text)) => ReaderMsg::Event(VncEvent::Clipboard(text)),
+                Ok(ServerEvent::ExtendedClipboard { flags, payload }) => {
+                    ReaderMsg::ExtendedClipboard { flags, payload }
+                }
+                Ok(ServerEvent::AppleClipboardChanged) => ReaderMsg::AppleClipboardChanged,
+                Ok(ServerEvent::Bell) => ReaderMsg::Event(VncEvent::Bell),
                 Ok(ServerEvent::ColorMap) => continue,
                 Err(e) => {
                     let _ = read_tx.send(Err(e.to_string()));
                     return;
                 }
             };
-            if read_tx.send(Ok(event)).is_err() {
+            if read_tx.send(Ok(msg)).is_err() {
                 return;
             }
         }
     }));
 
     let view_only = config.view_only;
+    let mut clip = ClipboardState::new(apple, apple_pasteboard);
+    let mut clipboard_settle_until: Option<tokio::time::Instant> = None;
+    let mut clipboard_waiting_request = false;
     let result = loop {
         tokio::select! {
-            msg = read_rx.recv() => match msg {
-                Some(Ok(event)) => {
-                    if let VncEvent::Resized { width, height } = &event {
-                        writer.set_size(*width, *height);
-                        writer.request_update(false).await.map_err(|e| e.to_string())?;
-                    }
-                    if events.send(event).is_err() {
-                        break Ok(());
-                    }
+            msg = read_rx.recv() => {
+                match handle_reader_msg(msg, &mut writer, events, &mut clip, view_only).await {
+                    Ok((true, _)) => {}
+                    Ok((false, _)) => break Ok(()),
+                    Err(e) => break Err(e),
                 }
-                Some(Err(e)) => break Err(e),
-                None => break Err("VNC 连接已断开".to_string()),
             },
             Some(()) = want_rx.recv() => {
                 while want_rx.try_recv().is_ok() {}
@@ -220,13 +466,166 @@ async fn run(
                         Err(_) => break,
                     }
                 }
-                let (bytes, disconnect) = encode_commands(queued, |incremental| writer.update_request(incremental), view_only);
-                if !bytes.is_empty() {
-                    if let Err(e) = writer.send_raw(&bytes).await {
-                        break Err(e.to_string());
+                // 剪贴板相关与模拟按键/组合键命令拆出单独按序调度，避免同一批或跨批写出时剪贴板未落地先触发快捷键。
+                let mut idx = 0;
+                let mut exit_ok = false;
+                while idx < queued.len() {
+                    let mut end = idx;
+                    while end < queued.len()
+                        && !matches!(
+                            queued[end],
+                            VncCommand::Clipboard(_)
+                                | VncCommand::Paste { .. }
+                                | VncCommand::Copy { .. }
+                                | VncCommand::TypeText(_)
+                        )
+                    {
+                        end += 1;
                     }
+                    if end > idx {
+                        let slice = queued[idx..end].to_vec();
+                        let has_key_input = !view_only
+                            && slice.iter().any(|c| {
+                                matches!(c, VncCommand::Key { .. } | VncCommand::CtrlAltDel)
+                            });
+                        if has_key_input {
+                            if let Some(deadline) = clipboard_settle_until.take() {
+                                let wait_req = clipboard_waiting_request;
+                                clipboard_waiting_request = false;
+                                if tokio::time::Instant::now() < deadline {
+                                    match settle_clipboard_deadline(
+                                        &mut read_rx,
+                                        &mut writer,
+                                        events,
+                                        &mut clip,
+                                        view_only,
+                                        deadline,
+                                        wait_req,
+                                    )
+                                    .await
+                                    {
+                                        Ok(true) => {}
+                                        Ok(false) => {
+                                            exit_ok = true;
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                }
+                            }
+                        }
+                        let (bytes, disconnect) = encode_commands_with_opts(
+                            slice,
+                            |incremental| writer.update_request(incremental),
+                            view_only,
+                            apple,
+                            Some(&key_encoder),
+                        );
+                        if !bytes.is_empty() {
+                            if let Err(e) = writer.send_raw(&bytes).await {
+                                return Err(e.to_string());
+                            }
+                        }
+                        if disconnect {
+                            exit_ok = true;
+                            break;
+                        }
+                    }
+                    if end >= queued.len() {
+                        break;
+                    }
+                    match &queued[end] {
+                        VncCommand::Clipboard(text) if !view_only => {
+                            clip.local_text = Some(text.clone());
+                            let (wire, wait_for_request) = clip.encode_local(text);
+                            if let Err(e) = writer.send_raw(&wire).await {
+                                return Err(e.to_string());
+                            }
+                            let wait = if wait_for_request {
+                                Duration::from_millis(80)
+                            } else {
+                                Duration::from_millis(120)
+                            };
+                            clipboard_settle_until = Some(tokio::time::Instant::now() + wait);
+                            clipboard_waiting_request = wait_for_request;
+                        }
+                        VncCommand::Paste {
+                            text,
+                            remote_is_mac,
+                        } if !view_only => {
+                            clip.local_text = Some(text.clone());
+                            let (wire, wait_for_request) = clip.encode_local(text);
+                            if let Err(e) = writer.send_raw(&wire).await {
+                                return Err(e.to_string());
+                            }
+                            let budget = if wait_for_request {
+                                Duration::from_millis(120)
+                            } else {
+                                Duration::from_millis(150)
+                            };
+                            let deadline = tokio::time::Instant::now() + budget;
+                            match settle_clipboard_deadline(
+                                &mut read_rx,
+                                &mut writer,
+                                events,
+                                &mut clip,
+                                view_only,
+                                deadline,
+                                wait_for_request,
+                            )
+                            .await
+                            {
+                                Ok(true) => {}
+                                Ok(false) => {
+                                    exit_ok = true;
+                                    break;
+                                }
+                                Err(e) => return Err(e),
+                            }
+                            clipboard_settle_until = None;
+                            clipboard_waiting_request = false;
+                            send_key_chord_paced(
+                                &mut writer,
+                                &key_encoder,
+                                keys::paste_chord(*remote_is_mac),
+                            )
+                            .await?;
+                        }
+                        VncCommand::Copy { remote_is_mac } if !view_only => {
+                            send_key_chord_paced(
+                                &mut writer,
+                                &key_encoder,
+                                keys::copy_chord(*remote_is_mac),
+                            )
+                            .await?;
+                            if clip.apple_pasteboard {
+                                tokio::time::sleep(Duration::from_millis(80)).await;
+                                writer
+                                    .send_raw(&ard_fetch_pasteboard_message())
+                                    .await
+                                    .map_err(|e| e.to_string())?;
+                            }
+                        }
+                        VncCommand::TypeText(text) if !view_only => {
+                            for sym in keys::keysyms_for_text(text) {
+                                if let Err(e) = writer.send_raw(&key_encoder.encode(sym, true)).await
+                                {
+                                    return Err(e.to_string());
+                                }
+                                tokio::time::sleep(Duration::from_millis(6)).await;
+                                if let Err(e) =
+                                    writer.send_raw(&key_encoder.encode(sym, false)).await
+                                {
+                                    return Err(e.to_string());
+                                }
+                                tokio::time::sleep(Duration::from_millis(6)).await;
+                            }
+                        }
+                        _ => {}
+                    }
+                    idx = end + 1;
                 }
-                if disconnect {
+                if exit_ok {
                     break Ok(());
                 }
             }
@@ -235,19 +634,38 @@ async fn run(
     result
 }
 
-/// The wire bytes for a run of UI commands, and whether one of them asked to disconnect (anything after it is
-/// dropped). Consecutive pointer moves with the same buttons collapse into the last one: the remote only needs to
-/// know where the pointer ended up, and a slow link must not be left replaying every intermediate position.
+/// 按默认标准 RFB 模式序列化一批 UI 命令（供现有单元测试调用）。
+#[cfg(test)]
 pub(crate) fn encode_commands(
     commands: Vec<VncCommand>,
     update_request: impl Fn(bool) -> [u8; 10],
     view_only: bool,
 ) -> (Vec<u8>, bool) {
+    encode_commands_with_opts(commands, update_request, view_only, false, None)
+}
+
+/// The wire bytes for a run of UI commands, and whether one of them asked to disconnect (anything after it is
+/// dropped). Consecutive pointer moves with the same buttons collapse into the last one: the remote only needs to
+/// know where the pointer ended up, and a slow link must not be left replaying every intermediate position.
+fn encode_commands_with_opts(
+    commands: Vec<VncCommand>,
+    update_request: impl Fn(bool) -> [u8; 10],
+    view_only: bool,
+    apple: bool,
+    key_encoder: Option<&KeyEncoder>,
+) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut pointer: Option<(u16, u16, u8)> = None;
     let flush = |out: &mut Vec<u8>, pointer: &mut Option<(u16, u16, u8)>| {
         if let Some((x, y, buttons)) = pointer.take() {
-            out.extend_from_slice(&pointer_message(x, y, buttons));
+            out.extend_from_slice(&pointer_message_for(x, y, buttons, apple));
+        }
+    };
+    let push_key = |out: &mut Vec<u8>, keysym: u32, down: bool| {
+        if let Some(enc) = key_encoder {
+            out.extend_from_slice(&enc.encode(keysym, down));
+        } else {
+            out.extend_from_slice(&key_message(keysym, down));
         }
     };
     let mut disconnect = false;
@@ -271,17 +689,52 @@ pub(crate) fn encode_commands(
             },
             VncCommand::Key { keysym, down } => {
                 flush(&mut out, &mut pointer);
-                out.extend_from_slice(&key_message(keysym, down));
+                push_key(&mut out, keysym, down);
+            }
+            VncCommand::Paste {
+                text,
+                remote_is_mac,
+            } => {
+                flush(&mut out, &mut pointer);
+                if apple {
+                    if let Ok(frame) = encode_apple_packed_text(&text) {
+                        out.extend_from_slice(&frame);
+                    }
+                } else {
+                    out.extend_from_slice(&cut_text_message(&text));
+                }
+                for (sym, down) in keys::paste_chord(remote_is_mac) {
+                    push_key(&mut out, sym, down);
+                }
+            }
+            VncCommand::Copy { remote_is_mac } => {
+                flush(&mut out, &mut pointer);
+                for (sym, down) in keys::copy_chord(remote_is_mac) {
+                    push_key(&mut out, sym, down);
+                }
+            }
+            VncCommand::TypeText(text) => {
+                flush(&mut out, &mut pointer);
+                for sym in keys::keysyms_for_text(&text) {
+                    push_key(&mut out, sym, true);
+                    push_key(&mut out, sym, false);
+                }
             }
             VncCommand::CtrlAltDel => {
                 flush(&mut out, &mut pointer);
                 for (sym, down) in keys::ctrl_alt_del() {
-                    out.extend_from_slice(&key_message(sym, down));
+                    push_key(&mut out, sym, down);
                 }
             }
             VncCommand::Clipboard(text) => {
                 flush(&mut out, &mut pointer);
-                out.extend_from_slice(&cut_text_message(&text));
+                if apple {
+                    if let Ok(frame) = encode_apple_packed_text(&text) {
+                        out.extend_from_slice(&frame);
+                    }
+                } else {
+                    out.extend_from_slice(&cut_text_message(&text));
+                }
             }
         }
     }

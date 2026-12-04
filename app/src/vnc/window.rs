@@ -10,9 +10,11 @@ use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::spinner::Spinner;
 use gpui_kit::component::{
-    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, TitleBar,
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _,
+    TitleBar,
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
@@ -87,8 +89,13 @@ pub struct VncWindow {
     last_mods: Modifiers,
     buttons: u8,
     pointer: (u16, u16),
-    down_keys: HashMap<String, u32>,
+    down_keys: HashMap<String, (u32, Option<Modifiers>)>,
     last_clipboard: Option<String>,
+    clipboard_open: bool,
+    clipboard_input: Entity<TextareaState>,
+    clipboard_input_synced_local: Option<String>,
+    remote_clipboard: Option<String>,
+    clipboard_status: Option<String>,
     /// The remote is a Mac (ARD login or Apple's RFB version): Command stays Command. Otherwise it is sent as Ctrl.
     remote_is_mac: bool,
     /// A trackpad sends many small scroll deltas; the remote wants whole notches.
@@ -125,12 +132,23 @@ impl VncWindow {
         // Leaving the window (or the picture) must not leave keys and buttons held down on the remote machine.
         let subscriptions = vec![
             cx.on_blur(&focus, window, |this, _, _| this.release_all_input()),
-            cx.observe_window_activation(window, |this, window, _| {
-                if !window.is_window_active() {
+            cx.observe_window_activation(window, |this, window, cx| {
+                if window.is_window_active() {
+                    // 切回 VNC 窗口时立即同步本机剪贴板，并在已连接时自动聚焦画面。
+                    this.push_local_clipboard(false, cx);
+                    if this.state == VncState::Connected {
+                        window.focus(&this.focus, cx);
+                    }
+                } else {
                     this.release_all_input();
                 }
             }),
         ];
+        let clipboard_input = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(t!("vnc.clipboardInputPlaceholder"))
+                .auto_grow(3, 6)
+        });
         let mut this = Self {
             host,
             query_host_id,
@@ -148,6 +166,11 @@ impl VncWindow {
             pointer: (0, 0),
             down_keys: HashMap::new(),
             last_clipboard: None,
+            clipboard_open: false,
+            clipboard_input,
+            clipboard_input_synced_local: None,
+            remote_clipboard: None,
+            clipboard_status: None,
             remote_is_mac: false,
             wheel: WheelAccumulator::default(),
             generation: 0,
@@ -155,6 +178,7 @@ impl VncWindow {
             _subscriptions: subscriptions,
         };
         if this.host.is_some() {
+            window.focus(&this.focus, cx);
             this.connect(window, cx);
         }
         this
@@ -181,6 +205,18 @@ impl VncWindow {
     pub fn tile_images(&self) -> usize {
         self.tiles.count()
     }
+    pub fn clipboard_open(&self) -> bool {
+        self.clipboard_open
+    }
+    pub fn remote_clipboard(&self) -> Option<&str> {
+        self.remote_clipboard.as_deref()
+    }
+    pub fn clipboard_input_text(&self, cx: &App) -> String {
+        self.clipboard_input.read(cx).value().to_string()
+    }
+    pub fn clipboard_status(&self) -> Option<&str> {
+        self.clipboard_status.as_deref()
+    }
 
     // ---- connection ----
 
@@ -206,6 +242,10 @@ impl VncWindow {
         self.down_keys.clear();
         self.wheel.reset();
         self.last_clipboard = None;
+        self.clipboard_open = false;
+        self.clipboard_input_synced_local = None;
+        self.remote_clipboard = None;
+        self.clipboard_status = None;
         cx.notify();
 
         let ctx = crate::services::ctx(cx);
@@ -277,7 +317,9 @@ impl VncWindow {
                     }
                 }
                 if this
-                    .update_in(cx, |this, _, cx| this.on_events(generation, batch, cx))
+                    .update_in(cx, |this, window, cx| {
+                        this.on_events(generation, batch, window, cx)
+                    })
                     .is_err()
                 {
                     break;
@@ -299,7 +341,13 @@ impl VncWindow {
             }));
     }
 
-    pub fn on_events(&mut self, generation: u64, batch: Vec<VncEvent>, cx: &mut Context<Self>) {
+    pub fn on_events(
+        &mut self,
+        generation: u64,
+        batch: Vec<VncEvent>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.generation != generation {
             return;
         }
@@ -316,6 +364,8 @@ impl VncWindow {
                     self.surface.resize(width, height);
                     self.state = VncState::Connected;
                     self.status_message = (!name.is_empty()).then_some(name);
+                    // 会话连上后自动聚焦桌面，剪贴板同步延后到首帧画面就绪后触发（避免首帧前抢发 CutText）。
+                    window.focus(&self.focus, cx);
                 }
                 VncEvent::Frame(regions) => {
                     for (rect, bgra) in regions {
@@ -333,6 +383,8 @@ impl VncWindow {
                     self.surface.resize(width, height);
                 }
                 VncEvent::Clipboard(text) => {
+                    self.remote_clipboard = Some(text.clone());
+                    self.clipboard_status = Some(t!("vnc.clipboardStatusReceived"));
                     if is_syncable_clipboard_text(&text, self.last_clipboard.as_deref()) {
                         self.last_clipboard = Some(text.clone());
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
@@ -373,25 +425,157 @@ impl VncWindow {
         {
             return;
         }
-        self.push_local_clipboard(cx);
+        self.push_local_clipboard(false, cx);
     }
 
-    /// Sends the local clipboard text to the remote if it is new. Pasting calls this right before the key goes out,
-    /// so the remote never pastes what it had before (the poll above only runs every half second).
-    fn push_local_clipboard(&mut self, cx: &mut Context<Self>) {
-        if self.view_only {
+    /// 将本机文本剪贴板同步到远端。`force` 为 true 时（按粘贴快捷键前调用）跳过与 `last_clipboard` 的去重，保证远端一定拿到最新内容。
+    fn push_local_clipboard(&mut self, force: bool, cx: &mut Context<Self>) {
+        if self.view_only || !self.can_send() || !self.surface.has_frame() {
             return;
         }
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return;
         };
-        if !is_syncable_clipboard_text(&text, self.last_clipboard.as_deref()) {
+        let last = (!force).then_some(self.last_clipboard.as_deref()).flatten();
+        if !is_syncable_clipboard_text(&text, last) {
+            return;
+        }
+        if force && text.is_empty() {
             return;
         }
         if let Some(session) = &self.session {
             session.send(VncCommand::Clipboard(text.clone()));
             self.last_clipboard = Some(text);
         }
+    }
+
+    /// 切换右上角剪贴板浮层面板；打开时释放远端残留按键并按需自动同步最新本机剪贴板文本，关闭时恢复桌面焦点。
+    fn toggle_clipboard_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.clipboard_open = !self.clipboard_open;
+        if self.clipboard_open {
+            self.release_all_input();
+            self.clipboard_status = None;
+            if let Some(local) = Self::non_empty_local_clipboard(cx) {
+                let current = self.clipboard_input.read(cx).value().to_string();
+                let should_refresh = current.is_empty()
+                    || (self.clipboard_input_synced_local.as_deref() == Some(current.as_str())
+                        && local != current);
+                if should_refresh {
+                    self.clipboard_input
+                        .update(cx, |s, cx| s.set_value(local.clone(), window, cx));
+                    self.clipboard_input_synced_local = Some(local);
+                }
+            }
+            window.focus(&self.clipboard_input.focus_handle(cx), cx);
+        } else {
+            window.focus(&self.focus, cx);
+        }
+        cx.notify();
+    }
+
+    /// 读取本机剪贴板中的非空文本。
+    fn non_empty_local_clipboard(cx: &App) -> Option<String> {
+        cx.read_from_clipboard()
+            .and_then(|c| c.text())
+            .filter(|t| !t.is_empty())
+    }
+
+    /// 从本机系统剪贴板加载文本到浮层输入框。
+    fn load_local_clipboard_into_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(text) = Self::non_empty_local_clipboard(cx) {
+            self.clipboard_input
+                .update(cx, |s, cx| s.set_value(text.clone(), window, cx));
+            self.clipboard_input_synced_local = Some(text);
+            self.clipboard_status = Some(t!("vnc.clipboardStatusLoaded"));
+        } else {
+            self.clipboard_status = Some(t!("vnc.clipboardStatusLocalEmpty"));
+        }
+        cx.notify();
+    }
+
+    /// 优先获取浮层输入框内的文本，若为空则回退读取本机系统剪贴板。
+    fn clipboard_text_to_send(&self, cx: &App) -> Option<String> {
+        let input = self.clipboard_input.read(cx).value().to_string();
+        if !input.is_empty() {
+            Some(input)
+        } else {
+            Self::non_empty_local_clipboard(cx)
+        }
+    }
+
+    /// 将浮层/本机文本同步到远端剪贴板，并在 `trigger_paste` 为真时通过原子粘贴命令等待远端消化后再按节奏触发粘贴组合键。
+    fn send_clipboard_to_remote(
+        &mut self,
+        trigger_paste: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_send() || self.view_only {
+            return;
+        }
+        let Some(text) = self.clipboard_text_to_send(cx) else {
+            self.clipboard_status = Some(t!("vnc.clipboardStatusEmptyInput"));
+            cx.notify();
+            return;
+        };
+        if trigger_paste {
+            self.release_all_input();
+            self.clipboard_open = false;
+            window.focus(&self.focus, cx);
+            self.send(VncCommand::Paste {
+                text: text.clone(),
+                remote_is_mac: self.remote_is_mac,
+            });
+            self.last_clipboard = Some(text);
+            self.clipboard_status = Some(t!("vnc.clipboardStatusPasted"));
+        } else {
+            self.send(VncCommand::Clipboard(text.clone()));
+            self.last_clipboard = Some(text);
+            self.clipboard_status = Some(t!("vnc.clipboardStatusSent"));
+        }
+        cx.notify();
+    }
+
+    /// 将文本转为逐字符按键事件输入远端焦点处（用于 CutText 被禁用或登录框等场景兜底）。
+    fn type_clipboard_to_remote(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_send() || self.view_only {
+            return;
+        }
+        let Some(text) = self.clipboard_text_to_send(cx) else {
+            self.clipboard_status = Some(t!("vnc.clipboardStatusEmptyInput"));
+            cx.notify();
+            return;
+        };
+        self.clipboard_open = false;
+        window.focus(&self.focus, cx);
+        self.send(VncCommand::TypeText(text));
+        self.clipboard_status = Some(t!("vnc.clipboardStatusTyped"));
+        cx.notify();
+    }
+
+    /// 向远端桌面发送复制快捷键（macOS 为 Super+C，其他系统为 Ctrl+C），触发远端剪贴板回传。
+    fn trigger_remote_copy(&mut self, cx: &mut Context<Self>) {
+        if !self.can_send() || self.view_only {
+            return;
+        }
+        self.release_all_input();
+        self.last_clipboard = None;
+        self.send(VncCommand::Copy {
+            remote_is_mac: self.remote_is_mac,
+        });
+        self.clipboard_status = Some(t!("vnc.clipboardStatusPulling"));
+        cx.notify();
+    }
+
+    /// 将面板中已收到的远端剪贴板文本再次写入本机系统剪贴板。
+    fn copy_remote_to_local(&mut self, cx: &mut Context<Self>) {
+        let Some(text) = self.remote_clipboard.clone() else {
+            return;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+        self.last_clipboard = Some(text);
+        self.clipboard_status = Some(t!("vnc.clipboardStatusCopied"));
+        cx.notify();
     }
 
     // ---- input ----
@@ -497,48 +681,77 @@ impl VncWindow {
     fn key_down(&mut self, ev: &KeyDownEvent, cx: &mut Context<Self>) {
         let k = &ev.keystroke;
         let m = k.modifiers;
+        let key_lower = k.key.to_ascii_lowercase();
         let shortcut = m.control || m.alt || m.platform;
-        // With a shortcut modifier the key's own symbol is what the remote expects (Ctrl+C, not the control char).
+        // 组合快捷键以物理主键语义发送，避免 CapsLock 影响 Cmd+C/Cmd+V 或 Ctrl 产生 ASCII 控制字符。
         let shifted_letter;
         let text = if shortcut {
-            shifted_letter = (m.shift && k.key.chars().count() == 1).then(|| k.key.to_uppercase());
-            shifted_letter.as_deref().or(Some(k.key.as_str()))
+            shifted_letter = (k.key.chars().count() == 1).then(|| {
+                if m.shift {
+                    k.key.to_uppercase()
+                } else {
+                    key_lower.clone()
+                }
+            });
+            shifted_letter.as_deref().or(Some(key_lower.as_str()))
         } else {
             k.key_char.as_deref()
         };
-        let Some(sym) = keysym_for_key(&k.key, text) else {
+        let Some(sym) = keysym_for_key(&key_lower, text) else {
             return;
         };
-        let pastes = (k.key == "v" && (m.platform || m.control)) || (k.key == "insert" && m.shift);
-        if pastes && self.can_send() {
-            self.push_local_clipboard(cx);
+        let is_copy_or_cut =
+            matches!(key_lower.as_str(), "c" | "x") && (m.platform || m.control) && !m.alt;
+        let is_paste = (key_lower == "v" && (m.platform || m.control) && !m.alt)
+            || (key_lower == "insert" && m.shift && !m.alt);
+        if is_copy_or_cut {
+            // 远端即将产出剪贴板文本，清掉本地去重缓存以免相同文本回流被跳过。
+            self.last_clipboard = None;
+        }
+        if is_paste && self.can_send() {
+            self.push_local_clipboard(true, cx);
+        }
+
+        // 先补齐远端缺失的修饰键状态（避免平台/测试直接投递 KeyDown 组合键时远端只收到孤立字母）。
+        let prev_mods = self.last_mods;
+        let mods_changed = m != prev_mods;
+        if mods_changed {
+            self.apply_modifier_changes(m);
         }
         self.send(VncCommand::Key {
             keysym: sym,
             down: true,
         });
         if m.platform {
-            // macOS swallows the key-up of a key pressed with Command held: release it now, or the remote keeps it down
+            // macOS 会吞掉 Command 组合键的 key-up：立即释放主键；若修饰键属于本次临时补按，一并还原防卡键。
             self.send(VncCommand::Key {
                 keysym: sym,
                 down: false,
             });
+            if mods_changed && !prev_mods.platform {
+                self.apply_modifier_changes(prev_mods);
+            }
         } else {
-            self.down_keys.insert(k.key.clone(), sym);
+            self.down_keys
+                .insert(key_lower, (sym, mods_changed.then_some(prev_mods)));
         }
         cx.stop_propagation();
     }
 
     fn key_up(&mut self, ev: &KeyUpEvent) {
-        if let Some(sym) = self.down_keys.remove(&ev.keystroke.key) {
+        let key_lower = ev.keystroke.key.to_ascii_lowercase();
+        if let Some((sym, restore)) = self.down_keys.remove(&key_lower) {
             self.send(VncCommand::Key {
                 keysym: sym,
                 down: false,
             });
+            if let Some(prev) = restore {
+                self.apply_modifier_changes(prev);
+            }
         }
     }
 
-    fn modifiers_changed(&mut self, now: Modifiers) {
+    fn apply_modifier_changes(&mut self, now: Modifiers) {
         let cmd_as_ctrl = !self.remote_is_mac;
         let mods = |m: Modifiers| {
             Mods {
@@ -555,17 +768,25 @@ impl VncWindow {
         self.last_mods = now;
     }
 
+    fn modifiers_changed(&mut self, now: Modifiers) {
+        // 真实硬件修饰键事件到来时，接管先前 key_down 挂起的临时修饰键还原，避免互相冲突。
+        for (_, restore) in self.down_keys.values_mut() {
+            *restore = None;
+        }
+        self.apply_modifier_changes(now);
+    }
+
     /// Lets go of everything held down: keys, modifiers and mouse buttons (focus left, or the mouse button was
     /// released outside the picture, where no release event reaches it).
     pub fn release_all_input(&mut self) {
-        let keys: Vec<u32> = self.down_keys.drain().map(|(_, sym)| sym).collect();
+        let keys: Vec<u32> = self.down_keys.drain().map(|(_, (sym, _))| sym).collect();
         for sym in keys {
             self.send(VncCommand::Key {
                 keysym: sym,
                 down: false,
             });
         }
-        self.modifiers_changed(Modifiers::default());
+        self.apply_modifier_changes(Modifiers::default());
         if self.buttons != 0 {
             self.buttons = 0;
             let p = self.pointer;
@@ -692,9 +913,7 @@ impl Render for VncWindow {
             .id("vnc-stage")
             .test_support()
             .relative()
-            .flex_1()
-            .min_h_0()
-            .w_full()
+            .size_full()
             .bg(rgb(0x101417))
             .track_focus(&self.focus)
             .key_context("VncStage")
@@ -991,6 +1210,17 @@ impl Render for VncWindow {
                         })
                         .child(div().flex_1())
                         .child(
+                            Button::new("vnc-clipboard-toggle")
+                                .small()
+                                .icon(Icon::new(IconName::Copy))
+                                .label(t!("vnc.clipboard"))
+                                .selected(self.clipboard_open)
+                                .disabled(!connected)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.toggle_clipboard_panel(window, cx)
+                                })),
+                        )
+                        .child(
                             Button::new("vnc-reconnect")
                                 .small()
                                 .icon(Icon::new(IconName::RefreshCw))
@@ -1005,7 +1235,10 @@ impl Render for VncWindow {
                                 .small()
                                 .label("Ctrl Alt Del")
                                 .disabled(self.state != VncState::Connected || self.view_only)
-                                .on_click(cx.listener(|this, _, _, _| this.send_ctrl_alt_del())),
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.send_ctrl_alt_del();
+                                    window.focus(&this.focus, cx);
+                                })),
                         )
                         .child(
                             Button::new("vnc-disconnect")
@@ -1018,7 +1251,220 @@ impl Render for VncWindow {
                         ),
                 ),
             )
-            .child(stage)
+            .child(
+                div()
+                    .relative()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .child(stage)
+                    .when(connected && self.clipboard_open, |container| {
+                        let has_remote = self.remote_clipboard.is_some();
+                        let remote_preview = self
+                            .remote_clipboard
+                            .clone()
+                            .unwrap_or_else(|| t!("vnc.clipboardEmptyRemote"));
+                        container.child(
+                            v_flex()
+                                .id("vnc-clipboard-panel")
+                                .test_support()
+                                .absolute()
+                                .top(px(12.))
+                                .right(px(12.))
+                                .w(px(380.))
+                                .p_3()
+                                .gap_3()
+                                .rounded(px(12.))
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.popover)
+                                .shadow_lg()
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_mouse_down(MouseButton::Middle, |_, _, cx| {
+                                    cx.stop_propagation()
+                                })
+                                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                                .child(
+                                    h_flex()
+                                        .items_center()
+                                        .justify_between()
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .items_center()
+                                                .text_size(px(13.))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .child(Icon::new(IconName::Copy).size_3p5())
+                                                .child(t!("vnc.clipboardTitle")),
+                                        )
+                                        .child(
+                                            Button::new("vnc-clipboard-close")
+                                                .xsmall()
+                                                .ghost()
+                                                .icon(Icon::new(IconName::X))
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.toggle_clipboard_panel(window, cx)
+                                                })),
+                                        ),
+                                )
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(t!("vnc.clipboardToRemote")),
+                                                )
+                                                .child(
+                                                    Button::new("vnc-clipboard-load-local")
+                                                        .xsmall()
+                                                        .label(t!("vnc.clipboardReadLocal"))
+                                                        .on_click(cx.listener(|this, _, window, cx| {
+                                                            this.load_local_clipboard_into_input(
+                                                                window, cx,
+                                                            )
+                                                        })),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .w_full()
+                                                .font_family("Menlo")
+                                                .text_size(px(12.))
+                                                .child(Textarea::new(&self.clipboard_input)),
+                                        )
+                                        .child(
+                                            h_flex()
+                                                .gap_1p5()
+                                                .flex_wrap()
+                                                .child(
+                                                    Button::new("vnc-clipboard-paste")
+                                                        .small()
+                                                        .primary()
+                                                        .label(t!("vnc.clipboardPasteAction"))
+                                                        .disabled(self.view_only)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.send_clipboard_to_remote(
+                                                                    true, window, cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("vnc-clipboard-send")
+                                                        .small()
+                                                        .label(t!("vnc.clipboardSendOnly"))
+                                                        .disabled(self.view_only)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.send_clipboard_to_remote(
+                                                                    false, window, cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                )
+                                                .child(
+                                                    Button::new("vnc-clipboard-type")
+                                                        .small()
+                                                        .label(t!("vnc.clipboardTypeText"))
+                                                        .disabled(self.view_only)
+                                                        .on_click(cx.listener(
+                                                            |this, _, window, cx| {
+                                                                this.type_clipboard_to_remote(
+                                                                    window, cx,
+                                                                )
+                                                            },
+                                                        )),
+                                                ),
+                                        ),
+                                )
+                                .child(div().h(px(1.)).w_full().bg(theme.border))
+                                .child(
+                                    v_flex()
+                                        .gap_2()
+                                        .child(
+                                            h_flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(theme.muted_foreground)
+                                                        .child(t!("vnc.clipboardFromRemote")),
+                                                )
+                                                .child(
+                                                    Button::new("vnc-clipboard-pull")
+                                                        .xsmall()
+                                                        .label(t!("vnc.clipboardPullAction"))
+                                                        .disabled(self.view_only)
+                                                        .on_click(cx.listener(
+                                                            |this, _, _, cx| {
+                                                                this.trigger_remote_copy(cx)
+                                                            },
+                                                        )),
+                                                ),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("vnc-clipboard-remote-text")
+                                                .test_support()
+                                                .w_full()
+                                                .min_h(px(56.))
+                                                .max_h(px(110.))
+                                                .overflow_y_scroll()
+                                                .p_2()
+                                                .rounded(px(6.))
+                                                .border_1()
+                                                .border_color(theme.border)
+                                                .bg(theme.muted)
+                                                .font_family("Menlo")
+                                                .text_size(px(11.))
+                                                .text_color(if has_remote {
+                                                    theme.foreground
+                                                } else {
+                                                    theme.muted_foreground
+                                                })
+                                                .child(remote_preview),
+                                        )
+                                        .child(
+                                            h_flex().justify_end().child(
+                                                Button::new("vnc-clipboard-copy-local")
+                                                    .small()
+                                                    .icon(Icon::new(IconName::Copy))
+                                                    .label(t!("vnc.clipboardCopyLocal"))
+                                                    .disabled(!has_remote)
+                                                    .on_click(cx.listener(|this, _, _, cx| {
+                                                        this.copy_remote_to_local(cx)
+                                                    })),
+                                            ),
+                                        ),
+                                )
+                                .when_some(self.clipboard_status.clone(), |panel, status| {
+                                    panel.child(
+                                        div()
+                                            .id("vnc-clipboard-status")
+                                            .test_support()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(status),
+                                    )
+                                }),
+                        )
+                    }),
+            )
             .into_any_element()
     }
 }

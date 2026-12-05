@@ -50,5 +50,5 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png"]
 
 [dev-dependencies]
 rusqlite = { version = "0.31", features = ["bundled"] }
-sha2 = "0.10"
+sha2 = "0.11"
 gpui-kit = { workspace = true, features = ["test-support", "syntect"] }

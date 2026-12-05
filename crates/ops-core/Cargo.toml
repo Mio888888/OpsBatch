@@ -27,7 +27,7 @@ r2d2 = "0.8.10"
 r2d2_sqlite = "0.24"
 dashmap = "6"
 regex = "1"
-sha2 = "0.10"
+sha2 = "0.11"
 hmac = "0.12"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
 arboard = { version = "3.6", default-features = false }

@@ -63,13 +63,13 @@ pub fn init(cx: &mut App, show_main: fn(&mut App)) {
     // 使用事件回调驱动通道通知，彻底消除空闲态定时轮询唤醒主线程
     let (tx, rx) = flume::unbounded::<TraySignal>();
     let menu_tx = tx.clone();
-    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+    MenuEvent::set_event_handler(Some(std::sync::Arc::new(move |ev: MenuEvent| {
         if ev.id == show_id {
             let _ = menu_tx.send(TraySignal::Show);
         } else if ev.id == quit_id {
             let _ = menu_tx.send(TraySignal::Quit);
         }
-    }));
+    })));
     TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
         let left_up = matches!(
             ev,

@@ -1,5 +1,5 @@
-use aes_gcm::aead::{rand_core::RngCore, Aead, OsRng, Payload};
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, Generate, Nonce, Payload};
+use aes_gcm::{Aes256Gcm, KeyInit};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 #[cfg(any(not(target_os = "macos"), not(test)))]
 use keyring::{Entry, Error as KeyringError};
@@ -235,10 +235,10 @@ impl LocalSecretVault {
         let cipher =
             Aes256Gcm::new_from_slice(key).map_err(|e| format!("本地加密存储初始化失败: {}", e))?;
         let nonce_bytes = new_nonce();
-        let nonce = Nonce::from_slice(&nonce_bytes);
+        let nonce = Nonce::<Aes256Gcm>::from(nonce_bytes);
         let ciphertext = cipher
             .encrypt(
-                nonce,
+                &nonce,
                 Payload {
                     msg: value.as_bytes(),
                     aad: account.as_bytes(),
@@ -569,10 +569,11 @@ fn decrypt_with_key(account: &str, encrypted: &str, key: &[u8; 32]) -> Result<St
     }
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| SecretError::Backend(format!("本地加密存储初始化失败: {}", e)))?;
-    let nonce = Nonce::from_slice(&data[..12]);
+    let nonce = Nonce::<Aes256Gcm>::try_from(&data[..12])
+        .map_err(|_| SecretError::Backend("本地加密存储 nonce 长度无效".to_string()))?;
     let plaintext = cipher
         .decrypt(
-            nonce,
+            &nonce,
             Payload {
                 msg: &data[12..],
                 aad: account.as_bytes(),
@@ -804,9 +805,7 @@ fn mock_system_keyring_read_count_for_tests() -> usize {
 }
 
 fn new_nonce() -> [u8; 12] {
-    let mut bytes = [0u8; 12];
-    OsRng.fill_bytes(&mut bytes);
-    bytes
+    Nonce::<Aes256Gcm>::generate().into()
 }
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -1527,8 +1526,8 @@ pub mod verification {
     /// Overwrites the system master-key item with a random key, which no longer opens the vault ("stale" key).
     pub fn replace_system_master_key_with_random() -> Result<(), String> {
         guard()?;
-        let mut key = Zeroizing::new([0u8; 32]);
-        OsRng.fill_bytes(&mut *key);
+        let key: Zeroizing<[u8; 32]> =
+            Zeroizing::new(aes_gcm::aead::Key::<Aes256Gcm>::generate().into());
         write_system_vault_master_key(&key)
     }
 

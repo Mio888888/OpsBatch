@@ -1,4 +1,4 @@
-use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::aead::{rand_core::RngCore, Aead, OsRng, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine};
 #[cfg(any(not(target_os = "macos"), not(test)))]
@@ -12,12 +12,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(test)]
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
+use zeroize::{Zeroize, Zeroizing};
 
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
-#[cfg(test)]
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SERVICE_NAME: &str = "com.opsbatch.app";
 /// Setting this to another name points every system-keychain item at that service instead. The master-key item of
@@ -39,8 +41,9 @@ const SYSTEM_VAULT_MASTER_KEY_PREFIX: &str = "opsbatch-vault-master-key-v1:";
 /// or locked keychain): the startup password still opens the vault, it just is not remembered this time.
 pub const KEYCHAIN_UNAVAILABLE: &str = "系统钥匙串不可用";
 
-static LOCAL_VAULT_DIR: OnceLock<PathBuf> = OnceLock::new();
+static LOCAL_VAULT_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 static SERVICE_NAME_RESOLVED: OnceLock<String> = OnceLock::new();
+static TEMP_FILE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// The keychain service every item lives under (`com.opsbatch.app` unless overridden for a verification run).
 pub fn system_keychain_service() -> &'static str {
@@ -53,6 +56,7 @@ pub fn system_keychain_service() -> &'static str {
     })
 }
 static VAULT_FILE_LOCK: Mutex<()> = Mutex::new(());
+static VAULT_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static VAULT_MASTER_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_SYSTEM_KEYRING_VALUE: Mutex<Option<String>> = Mutex::new(None);
@@ -115,6 +119,7 @@ impl From<SecretError> for String {
     }
 }
 
+/// On-disk encrypted secret vault format (version 1). Must stay readable by Tauri 0.x builds.
 #[derive(Debug, Serialize, Deserialize)]
 struct VaultFile {
     version: u8,
@@ -152,15 +157,24 @@ impl LocalSecretVault {
         let _guard = VAULT_FILE_LOCK
             .lock()
             .map_err(|_| "本地加密存储锁已损坏".to_string())?;
-        let key = self.read_or_create_key().map_err(String::from)?;
+        let key = Zeroizing::new(self.read_or_create_key().map_err(String::from)?);
         let account = secret_account(kind, id);
         let mut vault = self.read_vault_locked().map_err(String::from)?;
-        vault.entries.insert(
-            account.clone(),
-            VaultEntry {
-                encrypted: self.encrypt_value(&account, value, &key)?,
+        let encrypted = self.encrypt_value(&account, value, &key)?;
+        let verified = Zeroizing::new(decrypt_with_key(&account, &encrypted, &key).map_err(
+            |error| {
+                format!(
+                    "本地加密存储写入前校验失败 account={} error={}",
+                    account, error
+                )
             },
-        );
+        )?);
+        if *verified != value {
+            return Err("本地加密存储写入前校验失败：校验内容不匹配".to_string());
+        }
+        vault
+            .entries
+            .insert(account.clone(), VaultEntry { encrypted });
         vault.deleted.remove(&account);
         self.write_vault_locked(&vault)
     }
@@ -169,7 +183,7 @@ impl LocalSecretVault {
         let _guard = VAULT_FILE_LOCK
             .lock()
             .map_err(|_| SecretError::Backend("本地加密存储锁已损坏".to_string()))?;
-        let key = self.read_or_create_key()?;
+        let key = Zeroizing::new(self.read_or_create_key()?);
         let account = secret_account(kind, id);
         let vault = self.read_vault_locked()?;
         let entry = vault.entries.get(&account).ok_or(SecretError::Missing)?;
@@ -254,21 +268,28 @@ impl LegacySecretBackend for OsLegacySecretBackend {
     }
 }
 
+fn clear_cached_vault_master_key() {
+    let mut cached = VAULT_MASTER_KEY.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(mut key) = cached.take() {
+        key.zeroize();
+    }
+}
+
 pub(crate) fn init_local_vault_dir(app_data_dir: PathBuf) -> Result<(), String> {
     fs::create_dir_all(&app_data_dir).map_err(|e| format!("本地加密存储目录创建失败: {}", e))?;
-    if let Some(existing) = LOCAL_VAULT_DIR.get() {
-        if existing == &app_data_dir {
-            return Ok(());
-        }
-        return Err(format!(
-            "本地加密存储目录已初始化为 {}，不能切换到 {}",
-            existing.display(),
-            app_data_dir.display()
-        ));
-    }
-    LOCAL_VAULT_DIR
-        .set(app_data_dir)
-        .map_err(|_| "本地加密存储目录初始化失败".to_string())
+    let _life = VAULT_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    let mut dir = LOCAL_VAULT_DIR.lock().unwrap_or_else(|e| e.into_inner());
+    *dir = Some(app_data_dir);
+    Ok(())
+}
+
+pub fn lock_local_vault() {
+    let _life = VAULT_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    clear_cached_vault_master_key();
 }
 
 pub fn is_local_vault_unlocked() -> bool {
@@ -287,29 +308,43 @@ pub fn is_local_vault_unlocked_command() -> bool {
 }
 
 pub fn unlock_local_vault(master_key: Option<String>) -> Result<(), String> {
+    let master_key = master_key.map(Zeroizing::new);
+    let _life = VAULT_LIFECYCLE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if is_local_vault_unlocked() {
         return Ok(());
     }
 
     match read_system_vault_master_key() {
-        Ok(Some(system_key)) if !system_key.needs_user_setup => {
-            unlock_with_existing_or_provided_key(system_key.key, master_key.as_deref())
+        Ok(Some(mut system_key)) if !system_key.needs_user_setup => {
+            let res = unlock_with_existing_or_provided_key(
+                &system_key.key,
+                master_key.as_deref().map(String::as_str),
+            );
+            system_key.key.zeroize();
+            res
         }
-        Ok(Some(system_key)) => {
-            unlock_with_setup_required_key(system_key.key, master_key.as_deref())
+        Ok(Some(mut system_key)) => {
+            let res = unlock_with_setup_required_key(
+                &system_key.key,
+                master_key.as_deref().map(String::as_str),
+            );
+            system_key.key.zeroize();
+            res
         }
         Ok(None) => unlock_with_passphrase(
-            master_key.as_deref(),
+            master_key.as_deref().map(String::as_str),
             "本地加密密钥不存在，请输入新的解锁密钥。",
         ),
         Err(KeyringProblem::Unavailable(detail)) => unlock_with_passphrase(
-            master_key.as_deref(),
+            master_key.as_deref().map(String::as_str),
             &format!(
                 "{KEYCHAIN_UNAVAILABLE}，请输入启动密钥解锁，本次不会保存到钥匙串。详情: {detail}"
             ),
         ),
         Err(KeyringProblem::BadItem(detail)) => unlock_with_passphrase(
-            master_key.as_deref(),
+            master_key.as_deref().map(String::as_str),
             &format!(
                 "系统钥匙串中的本地加密密钥无法解开现有 vault，请输入启动密钥。详情: {detail}"
             ),
@@ -325,35 +360,32 @@ fn unlock_with_passphrase(passphrase: Option<&str>, ask: &str) -> Result<(), Str
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| ask.to_string())?;
-    let key = derive_master_key_from_passphrase(provided);
+    let key = Zeroizing::new(derive_master_key_from_passphrase(provided));
     validate_vault_key(&key)?;
     remember_system_vault_master_key(&key);
-    cache_vault_master_key(key)
+    cache_vault_master_key(&key)
 }
 
 fn unlock_with_setup_required_key(
-    setup_key: [u8; 32],
+    setup_key: &[u8; 32],
     master_key: Option<&str>,
 ) -> Result<(), String> {
     let provided = master_key
         .map(str::trim)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| "本地加密密钥不存在，请输入新的解锁密钥。".to_string())?;
-    let key = derive_master_key_from_passphrase(provided);
-    match validate_vault_key(&setup_key) {
-        Ok(()) => reencrypt_vault(&setup_key, &key)?,
-        Err(_) => validate_vault_key(&key)?,
-    }
+    let key = Zeroizing::new(derive_master_key_from_passphrase(provided));
+    validate_and_reencrypt_vault_locked(setup_key, &key)?;
     remember_system_vault_master_key(&key);
     delete_legacy_vault_key_file()?;
-    cache_vault_master_key(key)
+    cache_vault_master_key(&key)
 }
 
 fn unlock_with_existing_or_provided_key(
-    existing_key: [u8; 32],
+    existing_key: &[u8; 32],
     master_key: Option<&str>,
 ) -> Result<(), String> {
-    match validate_vault_key(&existing_key) {
+    match validate_vault_key(existing_key) {
         Ok(()) => cache_vault_master_key(existing_key),
         Err(_) => unlock_with_passphrase(
             master_key,
@@ -363,17 +395,7 @@ fn unlock_with_existing_or_provided_key(
 }
 
 fn store_secret(kind: &str, id: &str, value: &str) -> Result<(), String> {
-    let vault = default_vault();
-    vault.store(kind, id, value)?;
-    match vault.get(kind, id) {
-        Ok(stored) if stored == value => Ok(()),
-        Ok(_) => Err("本地加密存储写入后校验失败：读回内容不匹配".to_string()),
-        Err(error) => Err(format!(
-            "本地加密存储写入后校验失败 account={} error={}",
-            secret_account(kind, id),
-            error
-        )),
-    }
+    default_vault().store(kind, id, value)
 }
 
 fn get_secret(kind: &str, id: &str) -> Result<String, SecretError> {
@@ -433,44 +455,20 @@ fn default_vault_dir() -> PathBuf {
             }
         }
     }
-    if let Some(path) = LOCAL_VAULT_DIR.get() {
+    if let Some(path) = LOCAL_VAULT_DIR
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+    {
         return path.clone();
     }
     if let Ok(path) = std::env::var("OPSBATCH_APP_DATA_DIR") {
-        return PathBuf::from(path);
-    }
-    fallback_app_data_dir()
-}
-
-fn fallback_app_data_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
-    {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join("Library")
-                .join("Application Support")
-                .join("OpsBatch");
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
         }
     }
-    #[cfg(target_os = "windows")]
-    {
-        if let Ok(app_data) = std::env::var("APPDATA") {
-            return PathBuf::from(app_data).join("OpsBatch");
-        }
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        if let Ok(xdg_data_home) = std::env::var("XDG_DATA_HOME") {
-            return PathBuf::from(xdg_data_home).join("opsbatch");
-        }
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home)
-                .join(".local")
-                .join("share")
-                .join("opsbatch");
-        }
-    }
-    PathBuf::from(".opsbatch")
+    crate::paths::run_data_dir()
 }
 
 fn current_vault_master_key() -> Result<[u8; 32], SecretError> {
@@ -480,14 +478,18 @@ fn current_vault_master_key() -> Result<[u8; 32], SecretError> {
         .ok_or(SecretError::Locked)
 }
 
-fn cache_vault_master_key(key: [u8; 32]) -> Result<(), String> {
+fn cache_vault_master_key(key: &[u8; 32]) -> Result<(), String> {
     let mut cached = VAULT_MASTER_KEY
         .lock()
         .map_err(|_| "本地加密密钥缓存锁已损坏".to_string())?;
-    *cached = Some(key);
+    if let Some(mut old) = cached.replace(*key) {
+        old.zeroize();
+    }
     Ok(())
 }
 
+// Key derivation matches Tauri 0.x (`opsbatch-local-vault-master-key-v1` + SHA-256) so
+// vaults remain interchangeable across both builds.
 fn derive_master_key_from_passphrase(passphrase: &str) -> [u8; 32] {
     use sha2::{Digest, Sha256};
 
@@ -497,7 +499,7 @@ fn derive_master_key_from_passphrase(passphrase: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
-fn validate_vault_key(key: &[u8; 32]) -> Result<(), String> {
+fn validate_vault_key_with_guard(key: &[u8; 32]) -> Result<(), String> {
     let vault_path = default_vault_path();
     if !vault_path.exists() {
         return Ok(());
@@ -516,31 +518,46 @@ fn validate_vault_key(key: &[u8; 32]) -> Result<(), String> {
     };
 
     decrypt_with_key(account, &entry.encrypted, key)
-        .map(|_| ())
+        .map(|mut plaintext| plaintext.zeroize())
         .map_err(|_| "本地加密密钥无法解开现有 vault，请检查输入或系统钥匙串记录。".to_string())
 }
 
-fn reencrypt_vault(old_key: &[u8; 32], new_key: &[u8; 32]) -> Result<(), String> {
-    if old_key == new_key {
-        return Ok(());
-    }
-
-    let vault = default_vault();
+fn validate_vault_key(key: &[u8; 32]) -> Result<(), String> {
     let _guard = VAULT_FILE_LOCK
         .lock()
         .map_err(|_| "本地加密存储锁已损坏".to_string())?;
-    let mut vault_file = vault.read_vault_locked().map_err(String::from)?;
-    if vault_file.entries.is_empty() {
-        return Ok(());
-    }
+    validate_vault_key_with_guard(key)
+}
 
-    for (account, entry) in vault_file.entries.iter_mut() {
-        let plaintext = decrypt_with_key(account, &entry.encrypted, old_key).map_err(|_| {
-            "旧本地加密密钥无法解开现有 vault，请检查输入或系统钥匙串记录。".to_string()
-        })?;
-        entry.encrypted = vault.encrypt_value(account, &plaintext, new_key)?;
+/// 在单次 `VAULT_FILE_LOCK` 临界区内完成旧密钥校验与全量重加密，避免拆锁窗口下的并发写竞态。
+fn validate_and_reencrypt_vault_locked(
+    setup_key: &[u8; 32],
+    new_key: &[u8; 32],
+) -> Result<(), String> {
+    let _guard = VAULT_FILE_LOCK
+        .lock()
+        .map_err(|_| "本地加密存储锁已损坏".to_string())?;
+    if validate_vault_key_with_guard(setup_key).is_ok() {
+        if setup_key == new_key {
+            return Ok(());
+        }
+        let vault = default_vault();
+        let mut vault_file = vault.read_vault_locked().map_err(String::from)?;
+        if vault_file.entries.is_empty() {
+            return Ok(());
+        }
+        for (account, entry) in vault_file.entries.iter_mut() {
+            let plaintext = Zeroizing::new(
+                decrypt_with_key(account, &entry.encrypted, setup_key).map_err(|_| {
+                    "旧本地加密密钥无法解开现有 vault，请检查输入或系统钥匙串记录。".to_string()
+                })?,
+            );
+            entry.encrypted = vault.encrypt_value(account, &plaintext, new_key)?;
+        }
+        vault.write_vault_locked(&vault_file)
+    } else {
+        validate_vault_key_with_guard(new_key)
     }
-    vault.write_vault_locked(&vault_file)
 }
 
 fn decrypt_with_key(account: &str, encrypted: &str, key: &[u8; 32]) -> Result<String, SecretError> {
@@ -611,24 +628,30 @@ fn write_system_vault_master_key(key: &[u8; 32]) -> Result<(), String> {
 /// Puts the key into the system keychain so the next start unlocks by itself. Unlocking does not depend on it: a
 /// keychain that refuses the write only means the startup password is asked again.
 fn remember_system_vault_master_key(key: &[u8; 32]) {
-    let _ = write_system_vault_master_key(key);
+    if let Err(err) = write_system_vault_master_key(key) {
+        log::warn!("remember system vault master key failed: {err}");
+    }
 }
 
 fn read_legacy_system_vault_master_key() -> Result<Option<SystemVaultMasterKey>, String> {
     if !legacy_vault_key_path().exists() {
         return Ok(None);
     }
-    read_legacy_vault_key().map(|key| {
-        Some(SystemVaultMasterKey {
-            key,
+    read_legacy_vault_key().map(|mut key| {
+        let out = Some(SystemVaultMasterKey {
+            key: *key,
             needs_user_setup: true,
-        })
+        });
+        key.zeroize();
+        out
     })
 }
 
-fn read_legacy_vault_key() -> Result<[u8; 32], String> {
-    let encoded = fs::read_to_string(legacy_vault_key_path())
-        .map_err(|e| format!("旧本地加密密钥读取失败: {}", e))?;
+fn read_legacy_vault_key() -> Result<Zeroizing<[u8; 32]>, String> {
+    let encoded = Zeroizing::new(
+        fs::read_to_string(legacy_vault_key_path())
+            .map_err(|e| format!("旧本地加密密钥读取失败: {}", e))?,
+    );
     decode_master_key(&encoded)
 }
 
@@ -641,8 +664,12 @@ fn delete_legacy_vault_key_file() -> Result<(), String> {
     }
 }
 
-fn encode_system_vault_master_key(key: &[u8; 32]) -> String {
-    format!("{}{}", SYSTEM_VAULT_MASTER_KEY_PREFIX, BASE64.encode(key))
+fn encode_system_vault_master_key(key: &[u8; 32]) -> Zeroizing<String> {
+    Zeroizing::new(format!(
+        "{}{}",
+        SYSTEM_VAULT_MASTER_KEY_PREFIX,
+        BASE64.encode(key)
+    ))
 }
 
 fn decode_system_vault_master_key(encoded: &str) -> Result<SystemVaultMasterKey, String> {
@@ -654,19 +681,27 @@ fn decode_system_vault_master_key(encoded: &str) -> Result<SystemVaultMasterKey,
 }
 
 fn decode_system_keyring_master_key(encoded: &str) -> Result<SystemVaultMasterKey, String> {
-    decode_master_key(encoded).map(|key| SystemVaultMasterKey {
-        key,
-        needs_user_setup: false,
+    decode_master_key(encoded).map(|mut key| {
+        let out = SystemVaultMasterKey {
+            key: *key,
+            needs_user_setup: false,
+        };
+        key.zeroize();
+        out
     })
 }
 
-fn decode_master_key(encoded: &str) -> Result<[u8; 32], String> {
-    let bytes = BASE64
-        .decode(encoded.trim())
-        .map_err(|e| format!("系统钥匙串密钥格式无效: {}", e))?;
-    bytes
+fn decode_master_key(encoded: &str) -> Result<Zeroizing<[u8; 32]>, String> {
+    let bytes = Zeroizing::new(
+        BASE64
+            .decode(encoded.trim())
+            .map_err(|e| format!("系统钥匙串密钥格式无效: {}", e))?,
+    );
+    let arr: [u8; 32] = bytes
+        .as_slice()
         .try_into()
-        .map_err(|_| "系统钥匙串密钥长度无效".to_string())
+        .map_err(|_| "系统钥匙串密钥长度无效".to_string())?;
+    Ok(Zeroizing::new(arr))
 }
 
 #[cfg(test)]
@@ -725,7 +760,9 @@ fn test_system_keyring_set(encoded: &str) -> Result<(), String> {
 #[cfg(test)]
 fn clear_cached_vault_key_for_tests() {
     if let Ok(mut key) = VAULT_MASTER_KEY.lock() {
-        *key = None;
+        if let Some(mut old) = key.take() {
+            old.zeroize();
+        }
     }
     if let Ok(mut value) = TEST_SYSTEM_KEYRING_VALUE.lock() {
         *value = None;
@@ -743,7 +780,7 @@ fn set_test_vault_dir_for_tests(path: Option<PathBuf>) {
 
 #[cfg(test)]
 fn unlock_local_vault_for_tests(key: [u8; 32]) {
-    cache_vault_master_key(key).expect("cache test vault key");
+    cache_vault_master_key(&key).expect("cache test vault key");
 }
 
 #[cfg(test)]
@@ -767,9 +804,8 @@ fn mock_system_keyring_read_count_for_tests() -> usize {
 }
 
 fn new_nonce() -> [u8; 12] {
-    let nonce = uuid::Uuid::new_v4();
     let mut bytes = [0u8; 12];
-    bytes.copy_from_slice(&nonce.as_bytes()[..12]);
+    OsRng.fill_bytes(&mut bytes);
     bytes
 }
 
@@ -778,13 +814,15 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
         fs::create_dir_all(parent).map_err(|e| format!("目录创建失败: {}", e))?;
     }
 
-    let temp_path = path.with_extension("tmp");
+    let seq = TEMP_FILE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or("vault");
+    let temp_path = path.with_file_name(format!("{file_name}.tmp.{}.{seq}", std::process::id()));
     let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
+    options.create_new(true).write(true);
     #[cfg(unix)]
     options.mode(0o600);
 
-    {
+    let write_res = (|| -> Result<(), String> {
         let mut file = options
             .open(&temp_path)
             .map_err(|e| format!("文件写入失败: {}", e))?;
@@ -792,9 +830,18 @@ fn write_private_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
             .map_err(|e| format!("文件写入失败: {}", e))?;
         file.sync_all()
             .map_err(|e| format!("文件同步失败: {}", e))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&temp_path);
+        return Err(err);
     }
 
-    fs::rename(&temp_path, path).map_err(|e| format!("文件替换失败: {}", e))
+    if let Err(err) = fs::rename(&temp_path, path) {
+        let _ = fs::remove_file(&temp_path);
+        return Err(format!("文件替换失败: {}", err));
+    }
+    Ok(())
 }
 
 fn legacy_get_secret(account: &str) -> Result<String, SecretError> {
@@ -927,6 +974,10 @@ pub fn store_ssh_host_key(host_id: &str, fingerprint: &str) -> Result<(), String
 
 pub fn get_ssh_host_key(host_id: &str) -> Result<String, SecretError> {
     get_secret(KEY_SSH_HOST_KEY, host_id)
+}
+
+pub fn delete_ssh_host_key(host_id: &str) -> Result<(), String> {
+    delete_secret(KEY_SSH_HOST_KEY, host_id)
 }
 
 #[cfg(test)]
@@ -1476,11 +1527,8 @@ pub mod verification {
     /// Overwrites the system master-key item with a random key, which no longer opens the vault ("stale" key).
     pub fn replace_system_master_key_with_random() -> Result<(), String> {
         guard()?;
-        let mut key = [0u8; 32];
-        key.iter_mut()
-            .zip(new_nonce().iter().cycle())
-            .for_each(|(k, n)| *k = *n);
-        key[31] ^= 0x5a;
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(&mut *key);
         write_system_vault_master_key(&key)
     }
 

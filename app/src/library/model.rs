@@ -340,15 +340,174 @@ impl QuickActionEntry {
 
 // ---- filtering ----
 
-/// Category -> number of entries (blank categories are not listed).
+fn lookup_category_key(raw: &str) -> Option<&'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    match trimmed {
+        "清理" => return Some("cleanup"),
+        "编排" => return Some("compose"),
+        "容器" => return Some("containers"),
+        "部署" => return Some("deployment"),
+        "诊断" => return Some("diagnostics"),
+        "磁盘" => return Some("disk"),
+        "镜像" => return Some("images"),
+        "巡检" => return Some("inspection"),
+        "日志" => return Some("log"),
+        "维护" => return Some("maintenance"),
+        "内存" => return Some("memory"),
+        "监控" => return Some("monitoring"),
+        "网络" => return Some("network"),
+        "其他" => return Some("other"),
+        "概览" | "总览" => return Some("overview"),
+        "软件包管理" | "软件包" | "包管理" => return Some("packageManagement"),
+        "进程" => return Some("process"),
+        "镜像仓库" => return Some("registry"),
+        "资源" => return Some("resources"),
+        "安全" => return Some("security"),
+        "服务" => return Some("service"),
+        "存储" => return Some("storage"),
+        "系统" => return Some("system"),
+        "系统信息" => return Some("systemInfo"),
+        "故障排查" => return Some("troubleshooting"),
+        "用户" => return Some("user"),
+        "数据卷" => return Some("volumes"),
+        _ => {}
+    }
+    match trimmed.to_ascii_lowercase().as_str() {
+        "cleanup" => Some("cleanup"),
+        "compose" => Some("compose"),
+        "container" | "containers" => Some("containers"),
+        "cpu" => Some("cpu"),
+        "deploy" | "deployment" => Some("deployment"),
+        "diagnostic" | "diagnostics" => Some("diagnostics"),
+        "disk" => Some("disk"),
+        "image" | "images" => Some("images"),
+        "inspection" => Some("inspection"),
+        "log" | "logs" | "logging" => Some("log"),
+        "maintenance" => Some("maintenance"),
+        "memory" => Some("memory"),
+        "monitor" | "monitoring" => Some("monitoring"),
+        "network" | "networks" => Some("network"),
+        "other" | "others" => Some("other"),
+        "overview" => Some("overview"),
+        "package" | "packages" | "package-management" | "package_management"
+        | "packagemanagement" | "package management" | "package mgmt" | "package-mgmt"
+        | "packagemgmt" => Some("packageManagement"),
+        "process" | "processes" => Some("process"),
+        "registry" => Some("registry"),
+        "resource" | "resources" => Some("resources"),
+        "security" => Some("security"),
+        "service" | "services" => Some("service"),
+        "shell" => Some("shell"),
+        "storage" => Some("storage"),
+        "system" => Some("system"),
+        "systeminfo" | "system-info" | "system_info" | "system info" => Some("systemInfo"),
+        "troubleshooting" => Some("troubleshooting"),
+        "user" | "users" => Some("user"),
+        "volume" | "volumes" => Some("volumes"),
+        _ => None,
+    }
+}
+
+/// Canonical identifier for a category: maps known English/Chinese category names
+/// and variants to a single key while leaving custom categories unchanged.
+pub fn canonical_category(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match lookup_category_key(trimmed) {
+        Some(key) => key.to_string(),
+        None => trimmed.to_string(),
+    }
+}
+
+/// Translation key for a known built-in/synced category, if any.
+pub fn category_label_key(raw: &str) -> Option<&'static str> {
+    match lookup_category_key(raw)? {
+        "cleanup" => Some("library.category.cleanup"),
+        "compose" => Some("library.category.compose"),
+        "containers" => Some("library.category.containers"),
+        "cpu" => Some("library.category.cpu"),
+        "deployment" => Some("library.category.deployment"),
+        "diagnostics" => Some("library.category.diagnostics"),
+        "disk" => Some("library.category.disk"),
+        "images" => Some("library.category.images"),
+        "inspection" => Some("library.category.inspection"),
+        "log" => Some("library.category.log"),
+        "maintenance" => Some("library.category.maintenance"),
+        "memory" => Some("library.category.memory"),
+        "monitoring" => Some("library.category.monitoring"),
+        "network" => Some("library.category.network"),
+        "other" => Some("library.category.other"),
+        "overview" => Some("library.category.overview"),
+        "packageManagement" => Some("library.category.packageManagement"),
+        "process" => Some("library.category.process"),
+        "registry" => Some("library.category.registry"),
+        "resources" => Some("library.category.resources"),
+        "security" => Some("library.category.security"),
+        "service" => Some("library.category.service"),
+        "shell" => Some("library.category.shell"),
+        "storage" => Some("library.category.storage"),
+        "system" => Some("library.category.system"),
+        "systemInfo" => Some("library.category.systemInfo"),
+        "troubleshooting" => Some("library.category.troubleshooting"),
+        "user" => Some("library.category.user"),
+        "volumes" => Some("library.category.volumes"),
+        _ => None,
+    }
+}
+
+/// Localized display label for a category; falls back to the trimmed raw string for custom ones.
+pub fn category_label(raw: &str) -> String {
+    let trimmed = raw.trim();
+    match lookup_category_key(trimmed) {
+        Some("cleanup") => ops_i18n::t!("library.category.cleanup"),
+        Some("compose") => ops_i18n::t!("library.category.compose"),
+        Some("containers") => ops_i18n::t!("library.category.containers"),
+        Some("cpu") => ops_i18n::t!("library.category.cpu"),
+        Some("deployment") => ops_i18n::t!("library.category.deployment"),
+        Some("diagnostics") => ops_i18n::t!("library.category.diagnostics"),
+        Some("disk") => ops_i18n::t!("library.category.disk"),
+        Some("images") => ops_i18n::t!("library.category.images"),
+        Some("inspection") => ops_i18n::t!("library.category.inspection"),
+        Some("log") => ops_i18n::t!("library.category.log"),
+        Some("maintenance") => ops_i18n::t!("library.category.maintenance"),
+        Some("memory") => ops_i18n::t!("library.category.memory"),
+        Some("monitoring") => ops_i18n::t!("library.category.monitoring"),
+        Some("network") => ops_i18n::t!("library.category.network"),
+        Some("other") => ops_i18n::t!("library.category.other"),
+        Some("overview") => ops_i18n::t!("library.category.overview"),
+        Some("packageManagement") => ops_i18n::t!("library.category.packageManagement"),
+        Some("process") => ops_i18n::t!("library.category.process"),
+        Some("registry") => ops_i18n::t!("library.category.registry"),
+        Some("resources") => ops_i18n::t!("library.category.resources"),
+        Some("security") => ops_i18n::t!("library.category.security"),
+        Some("service") => ops_i18n::t!("library.category.service"),
+        Some("shell") => ops_i18n::t!("library.category.shell"),
+        Some("storage") => ops_i18n::t!("library.category.storage"),
+        Some("system") => ops_i18n::t!("library.category.system"),
+        Some("systemInfo") => ops_i18n::t!("library.category.systemInfo"),
+        Some("troubleshooting") => ops_i18n::t!("library.category.troubleshooting"),
+        Some("user") => ops_i18n::t!("library.category.user"),
+        Some("volumes") => ops_i18n::t!("library.category.volumes"),
+        _ => trimmed.to_string(),
+    }
+}
+
+/// Whether an entry category matches the selected filter category.
+pub fn category_matches(entry_category: &str, selected: &str) -> bool {
+    canonical_category(entry_category) == canonical_category(selected)
+}
+
+/// Category -> number of entries grouped by canonical category (blank categories are not listed).
 pub fn category_counts<'a>(
     categories: impl IntoIterator<Item = &'a str>,
 ) -> BTreeMap<String, usize> {
     let mut m = BTreeMap::new();
     for c in categories {
-        let c = c.trim();
-        if !c.is_empty() {
-            *m.entry(c.to_string()).or_insert(0) += 1;
+        let key = canonical_category(c);
+        if !key.is_empty() {
+            *m.entry(key).or_insert(0) += 1;
         }
     }
     m
@@ -368,7 +527,7 @@ pub fn filter_commands<'a>(
     let q = query.trim().to_lowercase();
     all.iter()
         .filter(|c| docker_only == (c.kind == Kind::Docker))
-        .filter(|c| category.is_none_or(|cat| c.category == cat))
+        .filter(|c| category.is_none_or(|cat| category_matches(&c.category, cat)))
         .filter(|c| {
             q.is_empty()
                 || contains_ci(&c.name, &q)
@@ -387,7 +546,7 @@ pub fn filter_scripts<'a>(
 ) -> Vec<&'a ScriptEntry> {
     let q = query.trim().to_lowercase();
     all.iter()
-        .filter(|s| category.is_none_or(|cat| s.category == cat))
+        .filter(|s| category.is_none_or(|cat| category_matches(&s.category, cat)))
         .filter(|s| {
             q.is_empty()
                 || contains_ci(&s.name, &q)
@@ -405,7 +564,7 @@ pub fn filter_actions<'a>(
 ) -> Vec<&'a QuickActionEntry> {
     let q = query.trim().to_lowercase();
     all.iter()
-        .filter(|a| category.is_none_or(|cat| a.category == cat))
+        .filter(|a| category.is_none_or(|cat| category_matches(&a.category, cat)))
         .filter(|a| {
             q.is_empty()
                 || contains_ci(&a.name, &q)
@@ -415,15 +574,22 @@ pub fn filter_actions<'a>(
         .collect()
 }
 
-/// Categories offered when creating something: the presets first, then any extra existing ones.
+/// Categories offered when creating something: canonical keys with presets first, then extra existing ones.
 pub fn category_options(
     presets: &[&str],
     existing: impl IntoIterator<Item = String>,
 ) -> Vec<String> {
-    let mut out: Vec<String> = presets.iter().map(|s| s.to_string()).collect();
+    let mut out: Vec<String> = Vec::new();
+    for s in presets.iter().copied() {
+        let key = canonical_category(s);
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
+        }
+    }
     for c in existing {
-        if !out.contains(&c) {
-            out.push(c);
+        let key = canonical_category(&c);
+        if !key.is_empty() && !out.contains(&key) {
+            out.push(key);
         }
     }
     out

@@ -248,8 +248,9 @@ impl ExternalMcpCard {
     }
 
     pub fn set_permission_mode(&mut self, mode: PermissionMode, cx: &mut Context<Self>) {
-        self.store
-            .update(cx, |s, cx| s.update(cx, |p| p.global_permission_mode = mode));
+        self.store.update(cx, |s, cx| {
+            s.update(cx, |p| p.global_permission_mode = mode)
+        });
     }
 
     fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -504,7 +505,13 @@ impl Render for ExternalMcpCard {
                             .gap(px(8.))
                             .items_center()
                             .flex_wrap()
-                            .child(div().size(px(7.)).flex_none().rounded_full().bg(ui::green()))
+                            .child(
+                                div()
+                                    .size(px(7.))
+                                    .flex_none()
+                                    .rounded_full()
+                                    .bg(ui::green()),
+                            )
                             .child(ui::colored_text(summary, ui::green()))
                             .child(ui::pill(
                                 t!(
@@ -592,15 +599,11 @@ impl Render for ExternalMcpCard {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(
-                                Icon::new(IconName::Bot)
-                                    .size_4()
-                                    .text_color(if s.enabled {
-                                        ui_colors.primary
-                                    } else {
-                                        ui_colors.text_muted
-                                    }),
-                            )
+                            .child(Icon::new(IconName::Bot).size_4().text_color(if s.enabled {
+                                ui_colors.primary
+                            } else {
+                                ui_colors.text_muted
+                            }))
                             .child(
                                 div()
                                     .text_size(px(13.))
@@ -662,15 +665,12 @@ impl Render for ExternalMcpCard {
             self.prompt.clone().into_any_element()
         };
 
-        let install_card = div()
-            .id("ai-mcp-install-prompt")
-            .test_support()
-            .child(
-                ui::list_card(s.enabled, cx)
-                    .gap(px(10.))
-                    .child(prompt_header)
-                    .child(prompt_body),
-            );
+        let install_card = div().id("ai-mcp-install-prompt").test_support().child(
+            ui::list_card(s.enabled, cx)
+                .gap(px(10.))
+                .child(prompt_header)
+                .child(prompt_body),
+        );
 
         if !s.enabled {
             return v_flex()
@@ -701,7 +701,11 @@ impl Render for ExternalMcpCard {
             )
         } else {
             (
-                format!("{} · {}", t!("ncai.externalMcp.mode.persistent"), alert_label),
+                format!(
+                    "{} · {}",
+                    t!("ncai.externalMcp.mode.persistent"),
+                    alert_label
+                ),
                 ui_colors.text_muted,
             )
         };
@@ -863,11 +867,8 @@ impl Render for ExternalMcpCard {
                         ));
                         if self.http_errors.contains(&"port") {
                             http_rows.push(
-                                ui::colored_text(
-                                    t!("ncai.externalMcp.http.invalidPort"),
-                                    danger,
-                                )
-                                .into_any_element(),
+                                ui::colored_text(t!("ncai.externalMcp.http.invalidPort"), danger)
+                                    .into_any_element(),
                             );
                         }
                     }
@@ -973,9 +974,8 @@ impl Render for ExternalMcpCard {
                                 ("clientHost", "ncai.externalMcp.http.invalidClientHost"),
                             ] {
                                 if self.http_errors.contains(&k) {
-                                    bind_rows.push(
-                                        ui::colored_text(t!(key), danger).into_any_element(),
-                                    );
+                                    bind_rows
+                                        .push(ui::colored_text(t!(key), danger).into_any_element());
                                 }
                             }
                             manual_body.push(ui::card(bind_rows, true, cx).into_any_element());

@@ -4,7 +4,9 @@
 //! `scripts/export-locales.mjs`; keys are identical so pages can be ported with their original `t('a.b')` calls.
 
 use std::collections::HashMap;
-use std::sync::{OnceLock, RwLock};
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::OnceLock;
 
 static ZH_CN: &str = include_str!("../../../locales/zh-CN.json");
 static EN_US: &str = include_str!("../../../locales/en-US.json");
@@ -98,6 +100,11 @@ fn dictionary(lang: Language) -> &'static HashMap<String, String> {
     }
 }
 
+/// Whether `key` is defined directly in `lang`'s dictionary (without falling back to `zh-CN`).
+pub fn has_key(lang: Language, key: &str) -> bool {
+    dictionary(lang).contains_key(key)
+}
+
 /// Raw template: requested language, then zh-CN, then the key itself.
 pub fn template(lang: Language, key: &str) -> &str {
     dictionary(lang)
@@ -121,7 +128,9 @@ pub fn interpolate(template: &str, values: &[(&str, &dyn std::fmt::Display)]) ->
             Some(end) if is_ident(&after[..end]) => {
                 let name = &after[..end];
                 match values.iter().find(|(k, _)| *k == name) {
-                    Some((_, v)) => out.push_str(&v.to_string()),
+                    Some((_, v)) => {
+                        let _ = write!(out, "{v}");
+                    }
                     None => {
                         out.push('{');
                         out.push_str(name);
@@ -150,17 +159,48 @@ pub fn translate(lang: Language, key: &str, values: &[(&str, &dyn std::fmt::Disp
 
 // ---- process-wide current language ----
 
-fn current_cell() -> &'static RwLock<Language> {
-    static CUR: OnceLock<RwLock<Language>> = OnceLock::new();
-    CUR.get_or_init(|| RwLock::new(resolve_system_language()))
+const LANG_UNSET: u8 = 0;
+const LANG_ZH_CN: u8 = 1;
+const LANG_EN_US: u8 = 2;
+
+static CURRENT_LANG: AtomicU8 = AtomicU8::new(LANG_UNSET);
+
+#[inline]
+fn encode_language(lang: Language) -> u8 {
+    match lang {
+        Language::ZhCn => LANG_ZH_CN,
+        Language::EnUs => LANG_EN_US,
+    }
+}
+
+#[inline]
+fn decode_language(raw: u8) -> Option<Language> {
+    match raw {
+        LANG_ZH_CN => Some(Language::ZhCn),
+        LANG_EN_US => Some(Language::EnUs),
+        _ => None,
+    }
 }
 
 pub fn current_language() -> Language {
-    *current_cell().read().unwrap()
+    if let Some(lang) = decode_language(CURRENT_LANG.load(Ordering::Relaxed)) {
+        return lang;
+    }
+    let resolved = resolve_system_language();
+    let encoded = encode_language(resolved);
+    match CURRENT_LANG.compare_exchange(
+        LANG_UNSET,
+        encoded,
+        Ordering::Relaxed,
+        Ordering::Relaxed,
+    ) {
+        Ok(_) => resolved,
+        Err(actual) => decode_language(actual).unwrap_or(resolved),
+    }
 }
 
 pub fn set_current_language(lang: Language) {
-    *current_cell().write().unwrap() = lang;
+    CURRENT_LANG.store(encode_language(lang), Ordering::Relaxed);
 }
 
 /// `t!("common.save")`, `t!("common.totalItems", count = 3)`.
@@ -219,6 +259,27 @@ mod tests {
             .map(|(k, _)| k)
             .collect();
         assert!(bad.is_empty(), "placeholder mismatch: {bad:?}");
+    }
+
+    #[test]
+    fn translations_do_not_use_double_brace_placeholders() {
+        let allowed_template_examples = [
+            "nodeEdit.conditionPlaceholder",
+            "nodeEdit.expressionPlaceholder",
+        ];
+        for lang in [Language::ZhCn, Language::EnUs] {
+            let bad: Vec<_> = dictionary(lang)
+                .iter()
+                .filter(|(k, v)| {
+                    !allowed_template_examples.contains(&k.as_str()) && v.contains("{{")
+                })
+                .map(|(k, _)| k.clone())
+                .collect();
+            assert!(
+                bad.is_empty(),
+                "{lang:?} has unexpected Handlebars double-brace placeholders: {bad:?}"
+            );
+        }
     }
 
     #[test]

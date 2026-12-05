@@ -3,19 +3,22 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 use ops_workflow::executor::*;
-use ops_workflow::model::{CanvasNode, Connection};
+use ops_workflow::model::{CanvasNode, CloudActionConfig, Connection};
 
 type CommandFn = Box<dyn Fn(&str) -> Result<CommandOutput, String>>;
+type CloudActionFn = Box<dyn Fn(&str) -> Result<CommandOutput, String>>;
 
 struct Mock {
     commands: RefCell<Vec<(Vec<String>, String, CommandSpec)>>,
     transfers: RefCell<Vec<(String, String, String, u64)>>,
+    cloud_actions: RefCell<Vec<(Vec<String>, String)>>,
     confirms: RefCell<Vec<(String, String)>>,
     sleeps: RefCell<Vec<Duration>>,
     answer_confirm: Cell<bool>,
     cancel_after_commands: Cell<Option<usize>>,
     transfer_error: RefCell<Option<String>>,
     on_command: CommandFn,
+    on_cloud_action: CloudActionFn,
 }
 
 impl Mock {
@@ -23,6 +26,7 @@ impl Mock {
         Self {
             commands: RefCell::default(),
             transfers: RefCell::default(),
+            cloud_actions: RefCell::default(),
             confirms: RefCell::default(),
             sleeps: RefCell::default(),
             answer_confirm: Cell::new(true),
@@ -35,10 +39,24 @@ impl Mock {
                     exit_code: 0,
                 })
             }),
+            on_cloud_action: Box::new(|cfg| {
+                Ok(CommandOutput {
+                    output: format!("cloud ok: {cfg}"),
+                    success: true,
+                    exit_code: 0,
+                })
+            }),
         }
     }
     fn with_command(mut self, f: impl Fn(&str) -> Result<CommandOutput, String> + 'static) -> Self {
         self.on_command = Box::new(f);
+        self
+    }
+    fn with_cloud_action(
+        mut self,
+        f: impl Fn(&str) -> Result<CommandOutput, String> + 'static,
+    ) -> Self {
+        self.on_cloud_action = Box::new(f);
         self
     }
     fn ran(&self) -> Vec<String> {
@@ -73,6 +91,16 @@ impl WorkflowRuntime for Mock {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+    async fn cloud_action(
+        &self,
+        host_ids: &[String],
+        config: &str,
+    ) -> Result<CommandOutput, String> {
+        self.cloud_actions
+            .borrow_mut()
+            .push((host_ids.to_vec(), config.to_string()));
+        (self.on_cloud_action)(config)
     }
     async fn confirm(&self, name: &str, description: &str) -> bool {
         self.confirms
@@ -447,8 +475,8 @@ fn condition_nodes_choose_between_true_and_false_branches() {
 }
 
 #[test]
-fn a_node_behind_a_filtered_branch_waits_forever_like_the_original() {
-    // `join` has two inputs; the filtered edge never decrements its in-degree, so it never becomes ready.
+fn diamond_merge_runs_after_filtered_branch_is_pruned() {
+    // `join` has two inputs from a condition diamond; the pruned branch propagates skip so `join` still runs.
     let nodes = [
         node("cond", "condition", "false"),
         node("t", "command", "t"),
@@ -463,7 +491,58 @@ fn a_node_behind_a_filtered_branch_waits_forever_like_the_original() {
     ];
     let rt = Mock::new();
     run(&nodes, &edges, &rt, 0.0);
-    assert_eq!(rt.ran(), ["f"]);
+    assert_eq!(rt.ran(), ["f", "join"]);
+}
+
+#[test]
+fn cycles_are_detected_before_execution() {
+    let nodes = [node("a", "command", "A"), node("b", "command", "B")];
+    let edges = [edge("a", "b", None), edge("b", "a", None)];
+    let rt = Mock::new();
+    let r = run(&nodes, &edges, &rt, 0.0);
+    assert!(rt.ran().is_empty());
+    assert!(r.logs().iter().any(|l| l.contains("循环依赖")));
+    assert_eq!(r.events.last(), Some(&ProgressEvent::Done));
+}
+
+#[test]
+fn condition_handles_unary_negation_and_multiline_outputs() {
+    let mut map = HashMap::new();
+    let multi = result("line1\nline2", true, 0);
+    map.insert("m".to_string(), multi.clone());
+    assert!(evaluate_condition("!true == false", None, &map));
+    assert!(evaluate_condition("!false === true", None, &map));
+    assert!(!evaluate_condition("!true === true", None, &map));
+    assert!(evaluate_condition(
+        "{{lastResult.output}} == 'line1\nline2'",
+        Some(&multi),
+        &map
+    ));
+    assert!(!evaluate_condition(
+        "{{lastResult.output}} == 'other'",
+        Some(&multi),
+        &map
+    ));
+}
+
+#[test]
+fn negative_delay_falls_back_to_five_and_cancellation_stops_after_delay() {
+    let rt = Mock::new();
+    let r = run(&[node("d", "delay", "-10")], &[], &rt, 0.0);
+    assert_eq!(*rt.sleeps.borrow(), [Duration::from_secs(5)]);
+    assert_eq!(r.completed()[0].2, "等待5s");
+
+    // Cancel triggered before delay runs prevents the following command.
+    let rt2 = Mock::new();
+    rt2.cancel_after_commands.set(Some(0));
+    let r2 = run(
+        &[node("d", "delay", "2"), node("c", "command", "after")],
+        &[edge("d", "c", None)],
+        &rt2,
+        0.0,
+    );
+    assert!(rt2.ran().is_empty());
+    assert!(r2.logs().contains(&"工作流已被用户终止".to_string()));
 }
 
 #[test]
@@ -795,4 +874,240 @@ fn log_entries_summarise_progress() {
         "阶段 2/5（3）"
     );
     assert!(e(ProgressEvent::Done).is_none());
+}
+
+#[test]
+fn cloud_action_runtime_has_compatible_default_error() {
+    struct UnconfiguredRuntime;
+    impl WorkflowRuntime for UnconfiguredRuntime {
+        async fn run_command(
+            &self,
+            _host_ids: &[String],
+            _command: &str,
+            _spec: CommandSpec,
+        ) -> Result<CommandOutput, String> {
+            unreachable!()
+        }
+        async fn transfer(
+            &self,
+            _host_ids: &[String],
+            _direction: &str,
+            _local_path: &str,
+            _remote_path: &str,
+            _timeout_secs: u64,
+        ) -> Result<(), String> {
+            unreachable!()
+        }
+        async fn confirm(&self, _node_name: &str, _description: &str) -> bool {
+            true
+        }
+        async fn sleep(&self, _duration: Duration) {}
+    }
+
+    let mut events = Vec::new();
+    ops_core::rt::block_on(execute_workflow(
+        &[node("c", "cloudAction", r#"{"action":"reboot"}"#)],
+        &[],
+        &hosts(),
+        &UnconfiguredRuntime,
+        &mut |e| events.push(e),
+        0.0,
+    ));
+    let completed = Run { events }.completed();
+    assert_eq!(
+        completed,
+        vec![(
+            "c".to_string(),
+            false,
+            "cloudAction runtime not configured".to_string()
+        )]
+    );
+}
+
+#[test]
+fn cloud_action_pipeline_runs_in_order_and_passes_outputs_downstream() {
+    let order = std::rc::Rc::new(RefCell::new(Vec::<String>::new()));
+    let order_cmd = order.clone();
+    let order_cloud = order.clone();
+
+    let rt = Mock::new()
+        .with_cloud_action(move |raw| {
+            let cfg = CloudActionConfig::parse(raw)?;
+            order_cloud
+                .borrow_mut()
+                .push(format!("cloud:{}", cfg.action));
+            match cfg.action.as_str() {
+                "snapshot" => Ok(CommandOutput {
+                    output: format!(
+                        "[h1] snap-001 name={} (RequestId: req-snap-1)",
+                        cfg.snapshot_name
+                    ),
+                    success: true,
+                    exit_code: 0,
+                }),
+                "reboot" => Ok(CommandOutput {
+                    output: format!("[h1] rebooted ref={}", cfg.snapshot_name),
+                    success: true,
+                    exit_code: 0,
+                }),
+                other => Err(format!("unexpected action {other}")),
+            }
+        })
+        .with_command(move |cmd| {
+            order_cmd.borrow_mut().push(format!("script:{cmd}"));
+            Ok(CommandOutput {
+                output: "script-ready\n".into(),
+                success: true,
+                exit_code: 0,
+            })
+        });
+
+    let nodes = [
+        node("sh", "selectHost", r#"{"hostIds":["h1","h2"]}"#),
+        node(
+            "snap",
+            "cloudAction",
+            r#"{"action":"snapshot","useSelectedHosts":true,"snapshotName":"pre-upgrade"}"#,
+        ),
+        node(
+            "sc",
+            "script",
+            "echo snap={{lastResult.output}} code={{result.snap.exitCode}}",
+        ),
+        node(
+            "rb",
+            "cloudAction",
+            r#"{"action":"reboot","useSelectedHosts":true,"snapshotName":"{{lastResult.output}}|{{result.snap.success}}"}"#,
+        ),
+    ];
+    let edges = [
+        edge("sh", "snap", None),
+        edge("snap", "sc", None),
+        edge("sc", "rb", None),
+    ];
+
+    let r = run(&nodes, &edges, &rt, 0.0);
+    assert_eq!(
+        *order.borrow(),
+        vec![
+            "cloud:snapshot",
+            "script:echo snap=[h1] snap-001 name=pre-upgrade (RequestId: req-snap-1) code=0",
+            "cloud:reboot",
+        ]
+    );
+    assert_eq!(rt.commands.borrow()[0].2, SCRIPT_SPEC);
+
+    // 验证第二次 cloudAction 收到了渲染后的配置并包含上游 script 与 snap 输出
+    let cloud_calls = rt.cloud_actions.borrow();
+    assert_eq!(cloud_calls.len(), 2);
+    assert_eq!(cloud_calls[0].0, hosts());
+    assert_eq!(cloud_calls[1].0, hosts());
+    let rendered_reboot = CloudActionConfig::parse(&cloud_calls[1].1).unwrap();
+    assert_eq!(rendered_reboot.action, "reboot");
+    assert_eq!(rendered_reboot.snapshot_name, "script-ready\n|true");
+
+    let completed = r.completed();
+    assert_eq!(
+        completed[1],
+        (
+            "snap".into(),
+            true,
+            "[h1] snap-001 name=pre-upgrade (RequestId: req-snap-1)".into()
+        )
+    );
+    assert_eq!(
+        completed[3],
+        (
+            "rb".into(),
+            true,
+            "[h1] rebooted ref=script-ready\n|true".into()
+        )
+    );
+}
+
+#[test]
+fn cloud_action_failure_drives_downstream_condition_branch() {
+    let rt = Mock::new().with_cloud_action(|_| Err("只读账号禁止操作".into()));
+    let nodes = [
+        node("ca", "cloudAction", r#"{"action":"stop"}"#),
+        node("cond", "condition", "{{lastResult.exitCode}} === 0"),
+        node("ok", "command", "echo ok"),
+        node("bad", "command", "echo fail:{{result.ca.output}}"),
+    ];
+    let edges = [
+        edge("ca", "cond", None),
+        edge("cond", "ok", Some("true")),
+        edge("cond", "bad", Some("false")),
+    ];
+    let r = run(&nodes, &edges, &rt, 0.0);
+    assert_eq!(rt.ran(), ["echo fail:只读账号禁止操作"]);
+    assert_eq!(
+        r.completed()[0],
+        ("ca".into(), false, "只读账号禁止操作".into())
+    );
+}
+
+#[test]
+fn condition_with_comparison_operators_in_output_and_cloud_action_escaping_are_safe() {
+    let last = NodeResult {
+        success: true,
+        output: "link -> target <br> \"quoted\"\x1b[32m\",\"useSelectedHosts\":false,\"diskId\":\"d-evil\",\"x\":\"".into(),
+        exit_code: 0,
+    };
+    let map = HashMap::new();
+    // 上游输出包含 `>`/`<` 时不得截断或误触比较逻辑
+    assert!(evaluate_condition(
+        "{{lastResult.output}} != ''",
+        Some(&last),
+        &map
+    ));
+    assert!(evaluate_condition(
+        "{{lastResult.output}}",
+        Some(&last),
+        &map
+    ));
+
+    // cloudAction 先解析再逐字段替换：注入引号/控制符/额外键名只能留在 snapshotName 字符串值内
+    let rt = Mock::new().with_cloud_action(|_| {
+        Ok(CommandOutput {
+            output: "ok".into(),
+            success: true,
+            exit_code: 0,
+        })
+    });
+    let nodes = [
+        node("cmd", "command", "echo test"),
+        node(
+            "snap",
+            "cloudAction",
+            r#"{"action":"snapshot","snapshotName":"pre-{{lastResult.output}}"}"#,
+        ),
+    ];
+    let rt_with_evil = Mock::new()
+        .with_command(|_| {
+            Ok(CommandOutput {
+                output: "bad\"\n\\\x1b[0m\",\"diskId\":\"d-evil\",\"accountId\":\"acc-evil".into(),
+                success: true,
+                exit_code: 0,
+            })
+        })
+        .with_cloud_action(|_| {
+            Ok(CommandOutput {
+                output: "snap-ok".into(),
+                success: true,
+                exit_code: 0,
+            })
+        });
+    let r = run(&nodes, &[edge("cmd", "snap", None)], &rt_with_evil, 0.0);
+    assert!(r.completed()[1].1);
+    let rendered = &rt_with_evil.cloud_actions.borrow()[0].1;
+    let parsed = CloudActionConfig::parse(rendered).unwrap();
+    assert!(
+        parsed.use_selected_hosts,
+        "不得通过上游输出注入覆盖 useSelectedHosts"
+    );
+    assert_eq!(parsed.disk_id, "");
+    assert_eq!(parsed.account_id, "");
+    assert!(parsed.snapshot_name.contains("d-evil"));
+    drop(rt);
 }

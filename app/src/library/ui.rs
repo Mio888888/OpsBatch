@@ -81,15 +81,26 @@ pub fn category_rail(
             selected.is_none(),
             None,
         ))
-        .children(counts.iter().enumerate().map(|(i, (cat, n))| {
-            row(
-                i + 1,
-                cat.clone(),
-                *n,
-                selected == Some(cat.as_str()),
-                Some(cat.clone()),
-            )
-        }))
+        .children({
+            let mut items: Vec<(&String, usize, String)> = counts
+                .iter()
+                .map(|(cat, n)| (cat, *n, crate::library::model::category_label(cat)))
+                .collect();
+            items.sort_by(|a, b| {
+                a.2.to_lowercase()
+                    .cmp(&b.2.to_lowercase())
+                    .then_with(|| a.0.cmp(b.0))
+            });
+            items.into_iter().enumerate().map(|(i, (cat, n, label))| {
+                row(
+                    i + 1,
+                    label,
+                    n,
+                    selected.is_some_and(|sel| crate::library::model::category_matches(cat, sel)),
+                    Some(cat.clone()),
+                )
+            })
+        })
 }
 
 /// `.clib-risk`: 6px dot + 11px label, red text for high / critical.

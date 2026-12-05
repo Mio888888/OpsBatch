@@ -439,11 +439,12 @@ impl Engine {
         let top = self.term.topmost_line();
         let bottom = self.term.bottommost_line();
         let history = grid.history_size() as i32;
-        let mut rows = Vec::new();
+        let line_count = (bottom.0 - top.0 + 1).max(0) as usize;
+        let mut rows = Vec::with_capacity(line_count);
         let mut line = top;
         while line <= bottom {
-            let mut text = String::new();
-            let mut columns = Vec::new();
+            let mut text = String::with_capacity(self.cols);
+            let mut columns = Vec::with_capacity(self.cols);
             for c in 0..self.cols {
                 let cell = &grid[Point::new(line, Column(c))];
                 if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
@@ -453,10 +454,11 @@ impl Engine {
                 text.push(ch);
                 columns.push(c);
             }
-            // translateToString(true): trailing blanks are not searchable.
-            let trimmed = text.trim_end_matches(' ').chars().count();
-            text = text.chars().take(trimmed).collect();
-            columns.truncate(trimmed);
+            // translateToString(true): 尾随 ASCII 空格按字节就地截断，避免每行二次全串重建。
+            let trimmed_bytes = text.trim_end_matches(' ').len();
+            let removed_spaces = text.len() - trimmed_bytes;
+            text.truncate(trimmed_bytes);
+            columns.truncate(columns.len().saturating_sub(removed_spaces));
             rows.push(SearchRow {
                 row: (line.0 + history) as usize,
                 text,

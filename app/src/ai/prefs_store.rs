@@ -54,9 +54,9 @@ impl PrefsStore {
     }
 
     fn load(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let result = ops_core::rt::run(async move { prefs::load_prefs(&ctx.db) })
+            let result = ops_core::rt::run(async move { prefs::load_prefs(&core.db) })
                 .await
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
@@ -106,9 +106,9 @@ impl PrefsStore {
         }
         self.saving = true;
         let snapshot = self.prefs.clone();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let result = ops_core::rt::run(async move { prefs::save_prefs(&ctx.db, &snapshot) })
+            let result = ops_core::rt::run(async move { prefs::save_prefs(&core.db, &snapshot) })
                 .await
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {

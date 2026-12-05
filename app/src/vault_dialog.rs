@@ -102,12 +102,12 @@ impl VaultDialog {
         self.error.clear();
         cx.notify();
         let backend = crate::vault::backend(cx);
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let result = ops_core::rt::run(async move {
                 tokio::task::spawn_blocking(move || {
                     backend.unlock(key)?;
-                    backend.after_unlock(&ctx.db)
+                    backend.after_unlock(&core.db)
                 })
                 .await
                 .map_err(|e| e.to_string())?

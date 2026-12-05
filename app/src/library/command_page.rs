@@ -25,6 +25,7 @@ pub struct CommandLibPage {
     docker_only: bool,
     search: Entity<InputState>,
     category: Option<String>,
+    scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -47,6 +48,7 @@ impl CommandLibPage {
             docker_only,
             search,
             category: None,
+            scroll: UniformListScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -136,8 +138,6 @@ impl CommandLibPage {
 
 impl Render for CommandLibPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let _ = ();
-        let ui = crate::theme::ui(cx);
         let query = self.search.read(cx).value().to_string();
         let (rows, total, counts): (Vec<CommandEntry>, usize, _) = {
             let all = &self.store.read(cx).commands;
@@ -154,8 +154,8 @@ impl Render for CommandLibPage {
             )
         };
         let docker_only = self.docker_only;
-        let weak = cx.entity().downgrade();
-        let rail_weak = weak.clone();
+        let rail_weak = cx.entity().downgrade();
+        let filtered = rows.len();
 
         let list = if rows.is_empty() {
             empty_state(
@@ -168,153 +168,193 @@ impl Render for CommandLibPage {
             )
             .into_any_element()
         } else {
+            let rows = std::sync::Arc::new(rows);
             v_flex()
                 .id("clib-list")
                 .test_support()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scroll()
                 .p(px(4.))
-                .gap(px(2.))
-                .children(rows.into_iter().enumerate().map(|(ix, cmd)| {
-                    let shown = cmd.display_command();
-                    let (copy_text, c1, c2, id) =
-                        (shown.clone(), cmd.clone(), cmd.clone(), cmd.id.clone());
-                    let (w1, w2) = (weak.clone(), weak.clone());
-                    // `.clib-row`: 7px 10px, 12px gap, 8px corners; hairline + soft fill on hover, actions fade in
-                    h_flex()
-                        .id(("clib-row", ix))
-                        .test_support()
-                        .group("clib-row")
-                        .h(px(53.))
-                        .gap(px(12.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .hover(move |d| {
-                            d.bg(ui.text_muted.opacity(0.04))
-                                .border_color(ui.border.opacity(0.7))
-                        })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .line_height(relative(1.3))
-                                .gap(px(2.))
-                                .child(
-                                    h_flex()
-                                        .gap(px(6.))
-                                        .items_center()
-                                        .child(
-                                            Icon::new(IconName::Code)
-                                                .size_4()
-                                                .text_color(ui.text_muted)
-                                                .opacity(0.7),
-                                        )
-                                        .child(
-                                            div()
-                                                .max_w(px(240.))
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(13.))
-                                                .text_color(ui.text)
-                                                .child(cmd.name.clone()),
-                                        )
-                                        .when(cmd.kind == Kind::Docker && !docker_only, |d| {
-                                            d.child(tag_chip_color("Docker", 0x1677ff))
-                                        })
-                                        .when(!cmd.url.is_empty(), |d| {
-                                            d.child(tag_chip_color(t!("library.remote"), 0x13c2c2))
-                                        })
-                                        .when(!cmd.parameters.is_empty(), |d| {
-                                            d.child(tag_chip(t!("library.parameters"), cx))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family("Menlo")
-                                        .text_size(px(11.))
-                                        .text_color(ui.text_secondary)
-                                        .child(shown),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(risk_chip(cmd.risk, cx))
-                                .when(cmd.platform != Platform::Linux, |d| {
-                                    d.child(tag_chip(
-                                        t!(&format!(
-                                            "library.platformShort.{}",
-                                            cmd.platform.as_str()
-                                        )),
-                                        cx,
-                                    ))
+                .child(
+                    uniform_list(
+                        "clib-scroll-list",
+                        filtered,
+                        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                            let ui = crate::theme::ui(cx);
+                            let weak = cx.entity().downgrade();
+                            range
+                                .map(|ix| {
+                                    let cmd = &rows[ix];
+                                    let shown = cmd.display_command();
+                                    let (copy_text, c1, c2, id) =
+                                        (shown.clone(), cmd.clone(), cmd.clone(), cmd.id.clone());
+                                    let (w1, w2) = (weak.clone(), weak.clone());
+                                    // `.clib-row`: 7px 10px, 12px gap, 8px corners; hairline + soft fill on hover, actions fade in
+                                    div().pb(px(2.)).child(
+                                        h_flex()
+                                            .id(("clib-row", ix))
+                                            .test_support()
+                                            .group("clib-row")
+                                            .h(px(53.))
+                                            .gap(px(12.))
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .items_center()
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(gpui_kit::transparent_black())
+                                            .hover(move |d| {
+                                                d.bg(ui.text_muted.opacity(0.04))
+                                                    .border_color(ui.border.opacity(0.7))
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .line_height(relative(1.3))
+                                                    .gap(px(2.))
+                                                    .child(
+                                                        h_flex()
+                                                            .gap(px(6.))
+                                                            .items_center()
+                                                            .child(
+                                                                Icon::new(IconName::Code)
+                                                                    .size_4()
+                                                                    .text_color(ui.text_muted)
+                                                                    .opacity(0.7),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(240.))
+                                                                    .truncate()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_size(px(13.))
+                                                                    .text_color(ui.text)
+                                                                    .child(cmd.name.clone()),
+                                                            )
+                                                            .when(
+                                                                cmd.kind == Kind::Docker
+                                                                    && !docker_only,
+                                                                |d| {
+                                                                    d.child(tag_chip_color(
+                                                                        "Docker", 0x1677ff,
+                                                                    ))
+                                                                },
+                                                            )
+                                                            .when(!cmd.url.is_empty(), |d| {
+                                                                d.child(tag_chip_color(
+                                                                    t!("library.remote"),
+                                                                    0x13c2c2,
+                                                                ))
+                                                            })
+                                                            .when(
+                                                                !cmd.parameters.is_empty(),
+                                                                |d| {
+                                                                    d.child(tag_chip(
+                                                                        t!("library.parameters"),
+                                                                        cx,
+                                                                    ))
+                                                                },
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(crate::theme::mono_font())
+                                                            .text_size(px(11.))
+                                                            .text_color(ui.text_secondary)
+                                                            .child(shown),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(risk_chip(cmd.risk, cx))
+                                                    .when(cmd.platform != Platform::Linux, |d| {
+                                                        d.child(tag_chip(
+                                                            t!(&format!(
+                                                                "library.platformShort.{}",
+                                                                cmd.platform.as_str()
+                                                            )),
+                                                            cx,
+                                                        ))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .text_right()
+                                                            .text_size(px(11.))
+                                                            .text_color(ui.text_muted)
+                                                            .child(crate::library::model::category_label(&cmd.category)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(2.))
+                                                    .text_color(ui.text_muted)
+                                                    .opacity(0.4)
+                                                    .group_hover("clib-row", |d| d.opacity(1.))
+                                                    .child(act_button(
+                                                        ("clib-copy", ix),
+                                                        IconName::Copy,
+                                                        t!("commandLib.copyCommand"),
+                                                        move |_, window, cx| {
+                                                            copy_to_clipboard(
+                                                                copy_text.clone(),
+                                                                cx,
+                                                            );
+                                                            toast::success(
+                                                                window,
+                                                                cx,
+                                                                t!("commandLib.copied"),
+                                                            );
+                                                        },
+                                                    ))
+                                                    .child(act_button(
+                                                        ("clib-quick", ix),
+                                                        IconName::Zap,
+                                                        t!("library.addToQuickActions"),
+                                                        move |_, window, cx| {
+                                                            let c = c1.clone();
+                                                            let _ = w1.update(cx, |this, cx| {
+                                                                this.add_to_quick_actions(
+                                                                    &c, window, cx,
+                                                                )
+                                                            });
+                                                        },
+                                                    ))
+                                                    .when(!c2.is_builtin, |d| {
+                                                        d.child(act_button_danger(
+                                                            ("clib-delete", ix),
+                                                            IconName::Trash,
+                                                            t!("common.delete"),
+                                                            move |_, window, cx| {
+                                                                let id = id.clone();
+                                                                let _ =
+                                                                    w2.update(cx, |this, cx| {
+                                                                        this.delete(id, window, cx)
+                                                                    });
+                                                            },
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
                                 })
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_right()
-                                        .text_size(px(11.))
-                                        .text_color(ui.text_muted)
-                                        .child(cmd.category.clone()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .text_color(ui.text_muted)
-                                .opacity(0.4)
-                                .group_hover("clib-row", |d| d.opacity(1.))
-                                .child(act_button(
-                                    ("clib-copy", ix),
-                                    IconName::Copy,
-                                    t!("commandLib.copyCommand"),
-                                    move |_, window, cx| {
-                                        copy_to_clipboard(copy_text.clone(), cx);
-                                        toast::success(window, cx, t!("commandLib.copied"));
-                                    },
-                                ))
-                                .child(act_button(
-                                    ("clib-quick", ix),
-                                    IconName::Zap,
-                                    t!("library.addToQuickActions"),
-                                    move |_, window, cx| {
-                                        let c = c1.clone();
-                                        let _ = w1.update(cx, |this, cx| {
-                                            this.add_to_quick_actions(&c, window, cx)
-                                        });
-                                    },
-                                ))
-                                .when(!c2.is_builtin, |d| {
-                                    d.child(act_button_danger(
-                                        ("clib-delete", ix),
-                                        IconName::Trash,
-                                        t!("common.delete"),
-                                        move |_, window, cx| {
-                                            let id = id.clone();
-                                            let _ = w2
-                                                .update(cx, |this, cx| this.delete(id, window, cx));
-                                        },
-                                    ))
-                                }),
-                        )
-                }))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .size_full(),
+                )
                 .into_any_element()
         };
 
-        let count = t!(
-            "commandLib.count",
-            filtered = self.visible_count(cx),
-            total = total
-        );
+        let count = t!("commandLib.count", filtered = filtered, total = total);
         let add = Button::new("clib-add")
             .primary()
             .icon(Icon::new(IconName::Plus))
@@ -353,19 +393,6 @@ impl Render for CommandLibPage {
     }
 }
 
-impl CommandLibPage {
-    fn visible_count(&self, cx: &App) -> usize {
-        let q = self.search.read(cx).value().to_string();
-        filter_commands(
-            &self.store.read(cx).commands,
-            self.docker_only,
-            self.category.as_deref(),
-            &q,
-        )
-        .len()
-    }
-}
-
 /// "Add custom command" dialog.
 pub struct CommandAddDialog {
     store: Entity<LibraryStore>,
@@ -396,24 +423,26 @@ impl CommandAddDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let presets = [
-            t!("commandLib.category.cpu"),
-            t!("commandLib.category.disk"),
-            t!("commandLib.category.log"),
-            t!("commandLib.category.memory"),
-            t!("commandLib.category.network"),
-            t!("commandLib.category.package"),
-            t!("commandLib.category.process"),
-            t!("commandLib.category.security"),
-            t!("commandLib.category.systemInfo"),
-            t!("commandLib.category.user"),
+            "cpu",
+            "disk",
+            "log",
+            "memory",
+            "network",
+            "packageManagement",
+            "process",
+            "security",
+            "service",
+            "system",
+            "systemInfo",
+            "troubleshooting",
+            "user",
         ];
-        let preset_refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-        let categories = category_options(&preset_refs, existing);
+        let categories = category_options(&presets, existing);
         let category = cx.new(|cx| {
             new_select(
                 categories
                     .iter()
-                    .map(|c| Choice::new(c.clone(), c.clone()))
+                    .map(|c| Choice::new(c.clone(), crate::library::model::category_label(c)))
                     .collect(),
                 "",
                 window,
@@ -456,7 +485,10 @@ impl CommandAddDialog {
         });
         let subs = vec![
             cx.subscribe_in(&category, window, |this, _, ev, _, cx| {
-                this.category_value = confirmed_value(ev);
+                this.category_value = confirmed_value(ev)
+                    .map(|v| crate::library::model::canonical_category(&v))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
                 cx.notify();
             }),
             cx.subscribe_in(&kind, window, |this, _, ev, _, cx| {
@@ -516,10 +548,19 @@ impl CommandAddDialog {
     }
 
     pub fn set_category(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.category_value = Some(value.to_string());
-        let v = value.to_string();
-        self.category
-            .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        let v = crate::library::model::canonical_category(value)
+            .trim()
+            .to_string();
+        if v.is_empty() {
+            let empty = String::new();
+            self.category_value = None;
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&empty, window, cx));
+        } else {
+            self.category_value = Some(v.clone());
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        }
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -532,7 +573,11 @@ impl CommandAddDialog {
         if name.is_empty() {
             self.errors.push("name");
         }
-        if self.category_value.is_none() {
+        if self
+            .category_value
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty())
+        {
             self.errors.push("category");
         }
         if command.is_empty() {

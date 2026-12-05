@@ -3,8 +3,6 @@
 
 mod common;
 
-use std::time::Duration;
-
 use alacritty_terminal::term::TermMode;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{point, AppContext as _, Entity, TestAppContext};
@@ -34,15 +32,15 @@ fn shell(cx: &mut TestAppContext) -> (Fixture, Entity<TerminalPane>, String) {
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    std::thread::sleep(Duration::from_millis(600));
-    cx.run_until_parked();
-    win(cx, &fx, |w, cx| w.render_frame(cx));
     let pane = cx.update(|cx| {
         wsp.read(cx)
             .active_tab()
             .and_then(|t| t.pane.clone())
             .expect("pane")
     });
+    common::wait_shell_ready(cx, &pane);
+    cx.run_until_parked();
+    win(cx, &fx, |w, cx| w.render_frame(cx));
     let sid = pane.read_with(cx, |p, _| p.session_id.clone());
     win(cx, &fx, |w, cx| w.click(pane_element_id(&sid), cx));
     (fx, pane, sid)
@@ -252,7 +250,7 @@ fn a_terminal_multiplexer_draws_its_windows_and_detaches(cx: &mut TestAppContext
     );
     let name = format!("opsbatch{}", std::process::id());
     run(cx, &fx, &format!("screen -c {} -S {name}", rc.display()));
-    std::thread::sleep(Duration::from_millis(800));
+    wait_until(cx, "screen alternate screen", |cx| alt_screen(cx, &pane));
     run(cx, &fx, "echo IN_SCREEN_WINDOW_ONE");
     wait_until(cx, "first window", |cx| {
         pane.read_with(cx, |p, _| p.screen_text())
@@ -265,7 +263,11 @@ fn a_terminal_multiplexer_draws_its_windows_and_detaches(cx: &mut TestAppContext
         w.press("ctrl-a", cx);
         w.input("c", cx);
     });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_until(cx, "second window blank screen", |cx| {
+        !pane
+            .read_with(cx, |p, _| p.screen_text())
+            .contains("IN_SCREEN_WINDOW_ONE")
+    });
     run(cx, &fx, "echo IN_SCREEN_WINDOW_TWO");
     wait_until(cx, "second window", |cx| {
         let t = pane.read_with(cx, |p, _| p.screen_text());

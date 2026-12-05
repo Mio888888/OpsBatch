@@ -1,7 +1,7 @@
 //! Editing operations on a workflow graph (nodes + connections), independent of any view.
 
 use ops_workflow::executor::build_execution_levels;
-use ops_workflow::model::{node_type_entry, CanvasNode, Connection};
+use ops_workflow::model::{node_type_entry, CanvasNode, CloudActionConfig, Connection};
 
 use super::node_form::SwitchConfig;
 
@@ -34,7 +34,12 @@ impl Graph {
             .map(|t| t.fallback_label)
             .unwrap_or(kind)
             .to_string();
-        let mut node = CanvasNode::new(id, kind, &name, "");
+        let default_config = if kind == "cloudAction" {
+            CloudActionConfig::default().to_config()
+        } else {
+            String::new()
+        };
+        let mut node = CanvasNode::new(id, kind, &name, &default_config);
         node.x = 80.0 + 220.0 * (n % 4) as f64;
         node.y = 60.0 + 100.0 * (n / 4) as f64;
         self.nodes.push(node);

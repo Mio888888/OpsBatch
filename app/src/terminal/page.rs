@@ -315,36 +315,39 @@ impl TerminalPage {
         } else {
             BottomTab::Ai
         };
-        match (&host, self.bottom_tab) {
-            (Some(h), BottomTab::Sftp) => {
-                if self
-                    .sftp
-                    .as_ref()
-                    .map(|p| p.read(cx).host_id() != h)
-                    .unwrap_or(true)
-                {
-                    let panel = cx.new(|cx| SftpPanel::new(h.clone(), window, cx));
-                    self.sftp_sub =
-                        Some(
-                            cx.subscribe(&panel, |_, _, ev: &SftpPanelEvent, cx| match ev {
-                                SftpPanelEvent::OpenEditor { host_id, dir, path } => {
-                                    cx.emit(PageEvent::OpenEditor {
-                                        host_id: host_id.clone(),
-                                        dir: *dir,
-                                        path: path.clone(),
-                                    })
-                                }
-                            }),
-                        );
-                    self.sftp = Some(panel);
-                }
+        if self
+            .sftp
+            .as_ref()
+            .is_some_and(|p| host.as_deref() != Some(p.read(cx).host_id()))
+        {
+            self.sftp = None;
+            self.sftp_sub = None;
+            crate::sftp::store::close_if_initialized(cx);
+        }
+        if self
+            .forward
+            .as_ref()
+            .is_some_and(|p| host.as_deref() != Some(p.read(cx).host_id()))
+        {
+            self.forward = None;
+        }
+        if let (Some(h), BottomTab::Sftp) = (&host, self.bottom_tab) {
+            if self.sftp.is_none() {
+                let panel = cx.new(|cx| SftpPanel::new(h.clone(), window, cx));
+                self.sftp_sub = Some(cx.subscribe(
+                    &panel,
+                    |_, _, ev: &SftpPanelEvent, cx| match ev {
+                        SftpPanelEvent::OpenEditor { host_id, dir, path } => {
+                            cx.emit(PageEvent::OpenEditor {
+                                host_id: host_id.clone(),
+                                dir: *dir,
+                                path: path.clone(),
+                            })
+                        }
+                    },
+                ));
+                self.sftp = Some(panel);
             }
-            (None, _) => {
-                self.sftp = None;
-                self.sftp_sub = None;
-                self.forward = None;
-            }
-            _ => {}
         }
         if effective == BottomTab::Ai && self.ai_panel.is_none() {
             self.ai_panel = Some(cx.new(|cx| AiChatPanel::new(window, cx)));
@@ -1239,7 +1242,7 @@ impl TerminalPage {
                             .px(px(14.))
                             .py(px(3.))
                             .cursor_pointer()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .border_b_2()
@@ -1266,7 +1269,7 @@ impl TerminalPage {
                             .mr(px(2.))
                             .rounded(px(3.))
                             .cursor_pointer()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if self.ai_inline.is_some() {

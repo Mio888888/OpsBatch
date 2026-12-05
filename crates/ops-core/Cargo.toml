@@ -10,7 +10,7 @@ publish.workspace = true
 [features]
 default = []
 # Real encrypted vault + OS keychain (enabled last, TASKS M1-05). Off = in-memory secrets, no keychain prompts.
-real-vault = ["dep:keyring", "dep:aes-gcm", "dep:base64", "dep:security-framework"]
+real-vault = ["dep:keyring", "dep:aes-gcm", "dep:base64", "dep:security-framework", "dep:zeroize"]
 
 [dependencies]
 serde.workspace = true
@@ -35,6 +35,7 @@ reqwest = { version = "0.13", features = ["json"] }
 keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 aes-gcm = { version = "0.10", optional = true }
 base64 = { version = "0.23", optional = true }
+zeroize = { version = "1.9", optional = true }
 minisign-verify = "0.3.0"
 
 [target.'cfg(target_os = "macos")'.dependencies]

@@ -1,6 +1,7 @@
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
 
 use dashmap::DashMap;
 
@@ -64,23 +65,131 @@ pub fn local_is_authorized(manager: &LocalFsManager, path: String) -> Result<boo
     manager.is_authorized(&path)
 }
 
+const MAX_SYMLINK_DEPTH: usize = 40;
+
+/// 逐段解析本地路径（使用 `symlink_metadata` 识别真实/悬空符号链接、限制最多 40 跳防环路，
+/// 并递归展开目标链接后重构标准路径），彻底防止悬空符号链接逃逸授权根目录。
 fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        return path
-            .canonicalize()
-            .map_err(|e| format!("canonicalize: {}", e));
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|e| format!("current_dir: {}", e))?
+            .join(path)
+    };
+
+    let mut queue: std::collections::VecDeque<std::ffi::OsString> = abs
+        .components()
+        .filter_map(|c| match c {
+            Component::Prefix(p) => Some(p.as_os_str().to_os_string()),
+            Component::RootDir => Some(std::ffi::OsString::from(std::path::MAIN_SEPARATOR_STR)),
+            Component::CurDir => None,
+            Component::ParentDir => Some(std::ffi::OsString::from("..")),
+            Component::Normal(s) => Some(s.to_os_string()),
+        })
+        .collect();
+
+    let mut resolved = PathBuf::new();
+    let mut missing_mode = false;
+    let mut symlink_hops = 0usize;
+
+    while let Some(part) = queue.pop_front() {
+        if part == std::path::MAIN_SEPARATOR_STR {
+            resolved.push(std::path::MAIN_SEPARATOR_STR);
+            continue;
+        }
+        if part == ".." {
+            if missing_mode || !resolved.pop() {
+                return Err("path traversal is not allowed".to_string());
+            }
+            continue;
+        }
+        // 处理 Windows 盘符/UNC 前缀首段
+        let candidate = if resolved.as_os_str().is_empty() {
+            PathBuf::from(&part)
+        } else {
+            resolved.join(&part)
+        };
+        if missing_mode {
+            resolved = candidate;
+            continue;
+        }
+
+        match fs::symlink_metadata(&candidate) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                symlink_hops += 1;
+                if symlink_hops > MAX_SYMLINK_DEPTH {
+                    return Err("too many levels of symbolic links".to_string());
+                }
+                let target =
+                    fs::read_link(&candidate).map_err(|e| format!("read_link failed: {}", e))?;
+                let mut rebuilt: std::collections::VecDeque<std::ffi::OsString> =
+                    std::collections::VecDeque::new();
+                if !target.is_absolute() {
+                    // 相对符号链接以当前所在父目录为基准
+                    for comp in resolved.components() {
+                        match comp {
+                            Component::Prefix(p) => rebuilt.push_back(p.as_os_str().to_os_string()),
+                            Component::RootDir => {
+                                rebuilt.push_back(std::ffi::OsString::from(
+                                    std::path::MAIN_SEPARATOR_STR,
+                                ));
+                            }
+                            Component::Normal(s) => rebuilt.push_back(s.to_os_string()),
+                            _ => {}
+                        }
+                    }
+                }
+                for comp in target.components() {
+                    match comp {
+                        Component::Prefix(p) => rebuilt.push_back(p.as_os_str().to_os_string()),
+                        Component::RootDir => {
+                            rebuilt
+                                .push_back(std::ffi::OsString::from(std::path::MAIN_SEPARATOR_STR));
+                        }
+                        Component::CurDir => {}
+                        Component::ParentDir => rebuilt.push_back(std::ffi::OsString::from("..")),
+                        Component::Normal(s) => rebuilt.push_back(s.to_os_string()),
+                    }
+                }
+                rebuilt.append(&mut queue);
+                queue = rebuilt;
+                resolved.clear();
+            }
+            Ok(_) => {
+                resolved = candidate;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                // 首次进入不存在尾段：对最后一个真实存在祖先规范化以兼容大小写/系统根链接（如 /var -> /private/var）
+                if !resolved.as_os_str().is_empty() && fs::symlink_metadata(&resolved).is_ok() {
+                    resolved = fs::canonicalize(&resolved)
+                        .map_err(|e| format!("canonicalize ancestor: {}", e))?;
+                }
+                resolved.push(part);
+                missing_mode = true;
+            }
+            Err(e) => {
+                return Err(format!("stat path failed: {}", e));
+            }
+        }
     }
-    let parent = path.parent().ok_or("path has no parent")?;
-    parent
-        .canonicalize()
-        .map_err(|e| format!("canonicalize parent: {}", e))
+
+    if !missing_mode && fs::symlink_metadata(&resolved).is_ok() {
+        resolved = fs::canonicalize(&resolved).map_err(|e| format!("canonicalize: {}", e))?;
+    }
+    Ok(resolved)
 }
 pub async fn local_list_dir(
     manager: &LocalFsManager,
     path: String,
 ) -> Result<Vec<FileEntry>, String> {
-    manager.ensure_authorized(&path)?;
-    local_list_dir_blocking(path)
+    let dir_path = if path.trim().is_empty() {
+        home_dir()
+    } else {
+        path
+    };
+    manager.ensure_authorized(&dir_path)?;
+    ops_core::rt::run_blocking(move || local_list_dir_blocking(dir_path)).await?
 }
 
 fn local_list_dir_blocking(path: String) -> Result<Vec<FileEntry>, String> {
@@ -153,23 +262,24 @@ pub async fn local_read_file(
     max_size: Option<u64>,
 ) -> Result<String, String> {
     manager.ensure_authorized(&path)?;
-    let file = Path::new(&path);
-    if !file.exists() {
-        return Err(format!("file not found: {}", path));
-    }
-
-    let file_size = file.metadata().map(|m| m.len()).unwrap_or(0);
     let limit = max_size.unwrap_or(10 * 1024 * 1024);
-    if file_size > limit {
-        return Err(format!(
-            "文件过大 ({} bytes)，预览限制 {} bytes",
-            file_size, limit
-        ));
-    }
-
-    fs::read(file)
-        .map(|bytes| BASE64.encode(&bytes))
-        .map_err(|e| format!("read failed: {}", e))
+    ops_core::rt::run_blocking(move || {
+        let file_path = Path::new(&path);
+        let file = fs::File::open(file_path).map_err(|e| format!("open failed: {}", e))?;
+        let mut buf = Vec::new();
+        // Read at most limit + 1 bytes to prevent stat-then-read TOCTOU OOM.
+        file.take(limit.saturating_add(1))
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("read failed: {}", e))?;
+        if buf.len() as u64 > limit {
+            return Err(format!(
+                "文件过大 (> {} bytes)，预览限制 {} bytes",
+                limit, limit
+            ));
+        }
+        Ok(BASE64.encode(&buf))
+    })
+    .await?
 }
 pub fn local_mkdir(manager: &LocalFsManager, path: String) -> Result<(), String> {
     manager.ensure_authorized(&path)?;
@@ -205,4 +315,38 @@ fn home_dir() -> String {
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .unwrap_or_else(|_| "/".to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn nested_nonexistent_paths_are_authorized_without_allowing_traversal() {
+        let root = std::env::temp_dir().join(format!("opsbatch-lfs-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let mgr = LocalFsManager::new();
+        mgr.authorize_root(&root).unwrap();
+
+        let nested = root.join("a").join("b").join("c.txt");
+        assert!(mgr.ensure_authorized(&nested.to_string_lossy()).is_ok());
+
+        let escaped = format!("{}/../outside-new.txt", root.display());
+        assert!(mgr.ensure_authorized(&escaped).is_err());
+
+        #[cfg(unix)]
+        {
+            let outside_missing =
+                std::env::temp_dir().join(format!("opsbatch-lfs-outside-{}", uuid::Uuid::new_v4()));
+            let dangling = root.join("escape");
+            std::os::unix::fs::symlink(&outside_missing, &dangling).unwrap();
+            let sub = dangling.join("sub").join("pwn.txt");
+            assert!(
+                mgr.ensure_authorized(&sub.to_string_lossy()).is_err(),
+                "悬空符号链接不可绕过授权目录边界"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

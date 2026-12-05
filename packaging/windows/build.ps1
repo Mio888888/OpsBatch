@@ -17,13 +17,16 @@ else { Write-Warning 'Building WITHOUT the real-vault feature - secrets are not 
 
 Push-Location $root
 try {
-  cargo build --release -p opsbatch @features
+  cargo build --release --locked -p opsbatch @features
   if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 } finally { Pop-Location }
 
-# Authenticode is opt-in: without a certificate configured there is nothing to sign with.
+# Authenticode is opt-in unless OPSBATCH_REQUIRE_CODESIGN=1.
 $signing = [bool]($env:WINDOWS_CODESIGN_CERT_PATH -or $env:WINDOWS_CODESIGN_CERT_THUMBPRINT)
-if (-not $signing) { Write-Warning 'Windows Authenticode signing skipped: set WINDOWS_CODESIGN_CERT_PATH or WINDOWS_CODESIGN_CERT_THUMBPRINT to sign release artifacts.' }
+if (-not $signing) {
+  if ($env:OPSBATCH_REQUIRE_CODESIGN -eq '1') { throw 'OPSBATCH_REQUIRE_CODESIGN=1 set, but no Windows signing certificate or thumbprint was configured.' }
+  Write-Warning 'Windows Authenticode signing skipped: set WINDOWS_CODESIGN_CERT_PATH or WINDOWS_CODESIGN_CERT_THUMBPRINT to sign release artifacts.'
+}
 
 $exe = Join-Path $root 'target\release\opsbatch.exe'
 if ($signing) { & (Join-Path $PSScriptRoot 'sign.ps1') $exe }

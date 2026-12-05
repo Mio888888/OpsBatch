@@ -10,14 +10,16 @@ use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_i18n::t;
+use ops_workflow::model::CloudActionConfig;
 use serde_json::{json, Value};
 
 use crate::stores::assets::AssetsStore;
 use crate::widgets::choice::{confirmed_value, new_select, Choice, ChoiceSelect};
+use crate::widgets::form::{field, switch_row};
 
 pub const REMOTE_PATH_QUICK_FILLS: &[(&str, &str)] = &[
-    ("主机名", "/home/{host}/"),
-    ("第一个目录", "/home/{firstdir:/home}/"),
+    ("batchTransfer.hostName", "/home/{host}/"),
+    ("batchTransfer.firstDir", "/home/{firstdir:/home}/"),
     ("/tmp/", "/tmp/"),
     ("/opt/", "/opt/"),
     ("/home/", "/home/"),
@@ -142,6 +144,34 @@ pub fn host_ids_config(ids: &[String]) -> String {
     json!({ "hostIds": ids }).to_string()
 }
 
+/// 将逗号或换行分隔的云实例 ID 输入拆分为去空白字符串列表。
+pub fn parse_instance_ids_input(raw: &str) -> Vec<String> {
+    raw.split([',', '，', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn normalized_cloud_action_value(raw: &str) -> &'static str {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "stop" => "stop",
+        "reboot" | "restart" => "reboot",
+        "snapshot" => "snapshot",
+        _ => "start",
+    }
+}
+
+/// 云操作节点表单中最近获得焦点的输入控件，用于模板芯片精准插入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloudFocusField {
+    AccountId,
+    Region,
+    InstanceIds,
+    DiskId,
+    SnapshotName,
+}
+
 /// Template chips offered next to the input of a node type: `(label, text to insert)`.
 pub fn snippets(kind: &str) -> Vec<(String, String)> {
     let mut chips = vec![
@@ -203,6 +233,15 @@ pub struct NodeForm {
     switch: SwitchConfig,
     case_inputs: Vec<(Entity<InputState>, Entity<InputState>)>,
     host_ids: Vec<String>,
+    /// 云操作节点（`cloudAction`）的配置状态及对应表单控件。
+    cloud_action: CloudActionConfig,
+    cloud_action_select: Entity<ChoiceSelect>,
+    cloud_account_id: Entity<InputState>,
+    cloud_region: Entity<InputState>,
+    cloud_instance_ids: Entity<InputState>,
+    cloud_disk_id: Entity<InputState>,
+    cloud_snapshot_name: Entity<InputState>,
+    cloud_focus: CloudFocusField,
     _subs: Vec<Subscription>,
 }
 
@@ -273,6 +312,55 @@ impl NodeForm {
                 cx,
             )
         });
+        let mut cloud_action = if kind == "cloudAction" {
+            CloudActionConfig::parse_lossy(config)
+        } else {
+            CloudActionConfig::default()
+        };
+        cloud_action.action = normalized_cloud_action_value(&cloud_action.action).to_string();
+        let cloud_action_select = cx.new(|cx| {
+            new_select(
+                vec![
+                    Choice::new("start", t!("nodeEdit.cloudActionStart")),
+                    Choice::new("stop", t!("nodeEdit.cloudActionStop")),
+                    Choice::new("reboot", t!("nodeEdit.cloudActionReboot")),
+                    Choice::new("snapshot", t!("nodeEdit.cloudActionSnapshot")),
+                ],
+                &cloud_action.action,
+                window,
+                cx,
+            )
+        });
+        let cloud_account_id = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("nodeEdit.cloudAccountIdPlaceholder"))
+                .default_value(cloud_action.account_id.clone())
+        });
+        let cloud_region = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("nodeEdit.cloudRegionPlaceholder"))
+                .default_value(cloud_action.region.clone())
+        });
+        let cloud_instance_ids = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("nodeEdit.cloudInstanceIdsPlaceholder"))
+                .default_value(cloud_action.instance_ids.join(", "))
+        });
+        let cloud_disk_id = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("nodeEdit.cloudDiskIdPlaceholder"))
+                .default_value(cloud_action.disk_id.clone())
+        });
+        let cloud_snapshot_name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("nodeEdit.cloudSnapshotNamePlaceholder"))
+                .default_value(cloud_action.snapshot_name.clone())
+        });
+        let cloud_focus = if cloud_action.action == "snapshot" {
+            CloudFocusField::SnapshotName
+        } else {
+            CloudFocusField::InstanceIds
+        };
         let mut this = Self {
             kind: kind.to_string(),
             assets,
@@ -287,6 +375,14 @@ impl NodeForm {
             } else {
                 Vec::new()
             },
+            cloud_action,
+            cloud_action_select: cloud_action_select.clone(),
+            cloud_account_id: cloud_account_id.clone(),
+            cloud_region: cloud_region.clone(),
+            cloud_instance_ids: cloud_instance_ids.clone(),
+            cloud_disk_id: cloud_disk_id.clone(),
+            cloud_snapshot_name: cloud_snapshot_name.clone(),
+            cloud_focus,
             _subs: Vec::new(),
         };
         let subs = vec![
@@ -310,6 +406,46 @@ impl NodeForm {
                     cx.notify();
                 }
             }),
+            cx.subscribe(&cloud_action_select, |this, _, ev, cx| {
+                if let Some(v) = confirmed_value(ev) {
+                    this.cloud_action.action = normalized_cloud_action_value(&v).to_string();
+                    if this.cloud_action.action == "snapshot" {
+                        this.cloud_focus = CloudFocusField::SnapshotName;
+                    }
+                    this.emit_cloud_action(cx);
+                    cx.notify();
+                }
+            }),
+            Self::bind_cloud_input(
+                &cloud_account_id,
+                CloudFocusField::AccountId,
+                |cfg, v| cfg.account_id = v.trim().to_string(),
+                cx,
+            ),
+            Self::bind_cloud_input(
+                &cloud_region,
+                CloudFocusField::Region,
+                |cfg, v| cfg.region = v.trim().to_string(),
+                cx,
+            ),
+            Self::bind_cloud_input(
+                &cloud_instance_ids,
+                CloudFocusField::InstanceIds,
+                |cfg, v| cfg.instance_ids = parse_instance_ids_input(&v),
+                cx,
+            ),
+            Self::bind_cloud_input(
+                &cloud_disk_id,
+                CloudFocusField::DiskId,
+                |cfg, v| cfg.disk_id = v.trim().to_string(),
+                cx,
+            ),
+            Self::bind_cloud_input(
+                &cloud_snapshot_name,
+                CloudFocusField::SnapshotName,
+                |cfg, v| cfg.snapshot_name = v,
+                cx,
+            ),
             cx.observe(&this.assets, |_, _, cx| cx.notify()),
         ];
         this._subs = subs;
@@ -330,6 +466,72 @@ impl NodeForm {
     }
     pub fn case_inputs(&self) -> &[(Entity<InputState>, Entity<InputState>)] {
         &self.case_inputs
+    }
+    /// 获取当前云操作配置快照（供视图和集成测试读取）。
+    pub fn cloud_action_config(&self) -> &CloudActionConfig {
+        &self.cloud_action
+    }
+    /// 获取云操作类型下拉框实体。
+    pub fn cloud_action_select(&self) -> &Entity<ChoiceSelect> {
+        &self.cloud_action_select
+    }
+    /// 获取手动云账号输入框实体。
+    pub fn cloud_account_input(&self) -> &Entity<InputState> {
+        &self.cloud_account_id
+    }
+    /// 获取手动区域输入框实体。
+    pub fn cloud_region_input(&self) -> &Entity<InputState> {
+        &self.cloud_region
+    }
+    /// 获取手动实例 ID 输入框实体。
+    pub fn cloud_instance_ids_input(&self) -> &Entity<InputState> {
+        &self.cloud_instance_ids
+    }
+    /// 获取云盘 ID 输入框实体。
+    pub fn cloud_disk_input(&self) -> &Entity<InputState> {
+        &self.cloud_disk_id
+    }
+    /// 获取快照名称模板输入框实体。
+    pub fn cloud_snapshot_name_input(&self) -> &Entity<InputState> {
+        &self.cloud_snapshot_name
+    }
+
+    fn bind_cloud_input(
+        input: &Entity<InputState>,
+        focus_field: CloudFocusField,
+        apply: fn(&mut CloudActionConfig, String),
+        cx: &mut Context<Self>,
+    ) -> Subscription {
+        cx.subscribe(input, move |this, state, ev: &InputEvent, cx| match ev {
+            InputEvent::Focus => {
+                this.cloud_focus = focus_field;
+            }
+            InputEvent::Change => {
+                let value = state.read(cx).value().to_string();
+                apply(&mut this.cloud_action, value);
+                this.emit_cloud_action(cx);
+            }
+            _ => {}
+        })
+    }
+
+    fn emit_cloud_action(&self, cx: &mut Context<Self>) {
+        cx.emit(NodeFormEvent::Config(self.cloud_action.to_config()));
+    }
+
+    fn active_cloud_input(&self) -> Option<&Entity<InputState>> {
+        let show_manual = !self.cloud_action.use_selected_hosts;
+        let show_snapshot = self.cloud_action.action == "snapshot";
+        match self.cloud_focus {
+            CloudFocusField::AccountId if show_manual => Some(&self.cloud_account_id),
+            CloudFocusField::Region if show_manual => Some(&self.cloud_region),
+            CloudFocusField::InstanceIds if show_manual => Some(&self.cloud_instance_ids),
+            CloudFocusField::DiskId if show_snapshot => Some(&self.cloud_disk_id),
+            CloudFocusField::SnapshotName if show_snapshot => Some(&self.cloud_snapshot_name),
+            _ if show_snapshot => Some(&self.cloud_snapshot_name),
+            _ if show_manual => Some(&self.cloud_instance_ids),
+            _ => None,
+        }
     }
 
     fn line_changed(&mut self, value: String, cx: &mut Context<Self>) {
@@ -444,7 +646,11 @@ impl NodeForm {
 
     fn insert_snippet(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
         let text = text.to_string();
-        if has_text_area(&self.kind) {
+        if self.kind == "cloudAction" {
+            if let Some(target) = self.active_cloud_input().cloned() {
+                target.update(cx, |s, cx| s.insert(text, window, cx));
+            }
+        } else if has_text_area(&self.kind) {
             self.text.update(cx, |s, cx| s.insert(text, window, cx));
         } else {
             self.line.update(cx, |s, cx| s.insert(text, window, cx));
@@ -643,7 +849,11 @@ impl Render for NodeForm {
                                     Button::new(ElementId::Name(format!("wf-preset-{i}").into()))
                                         .ghost()
                                         .xsmall()
-                                        .label(*label)
+                                        .label(if label.contains('.') {
+                                            t!(label)
+                                        } else {
+                                            (*label).to_string()
+                                        })
                                         .tooltip(*value)
                                         .on_click(cx.listener(move |this, _, window, cx| {
                                             this.set_remote_path(value, window, cx)
@@ -729,6 +939,91 @@ impl Render for NodeForm {
                     })
                     .into_any_element()
             }
+            "cloudAction" => {
+                let show_manual = !self.cloud_action.use_selected_hosts;
+                let show_snapshot = self.cloud_action.action == "snapshot";
+                let show_chips = show_manual || show_snapshot;
+                let chips = show_chips.then(|| self.chips(cx));
+                let form_entity = cx.entity();
+                v_flex()
+                    .gap_2()
+                    .child(field(
+                        t!("nodeEdit.cloudAction"),
+                        div()
+                            .id("wf-cloud-action")
+                            .test_support()
+                            .child(Select::new(&self.cloud_action_select)),
+                        None,
+                        cx,
+                    ))
+                    .child(switch_row(
+                        "wf-cloud-use-hosts",
+                        self.cloud_action.use_selected_hosts,
+                        t!("nodeEdit.cloudUseSelectedHosts"),
+                        t!("nodeEdit.cloudUseSelectedHostsHint"),
+                        move |checked, _, cx| {
+                            form_entity.update(cx, |this, cx| {
+                                this.cloud_action.use_selected_hosts = checked;
+                                this.emit_cloud_action(cx);
+                                cx.notify();
+                            });
+                        },
+                        cx,
+                    ))
+                    .when(show_manual, |d| {
+                        d.child(field(
+                            t!("nodeEdit.cloudAccountId"),
+                            div()
+                                .id("wf-cloud-account")
+                                .test_support()
+                                .child(Input::new(&self.cloud_account_id)),
+                            None,
+                            cx,
+                        ))
+                        .child(field(
+                            t!("nodeEdit.cloudRegion"),
+                            div()
+                                .id("wf-cloud-region")
+                                .test_support()
+                                .child(Input::new(&self.cloud_region)),
+                            None,
+                            cx,
+                        ))
+                        .child(field(
+                            t!("nodeEdit.cloudInstanceIds"),
+                            div()
+                                .id("wf-cloud-instances")
+                                .test_support()
+                                .child(Input::new(&self.cloud_instance_ids)),
+                            None,
+                            cx,
+                        ))
+                    })
+                    .when(show_snapshot, |d| {
+                        d.when(show_manual, |d| {
+                            d.child(field(
+                                t!("nodeEdit.cloudDiskId"),
+                                div()
+                                    .id("wf-cloud-disk")
+                                    .test_support()
+                                    .child(Input::new(&self.cloud_disk_id)),
+                                None,
+                                cx,
+                            ))
+                        })
+                        .child(field(
+                            t!("nodeEdit.cloudSnapshotName"),
+                            div()
+                                .id("wf-cloud-snapshot-name")
+                                .test_support()
+                                .child(Input::new(&self.cloud_snapshot_name)),
+                            None,
+                            cx,
+                        ))
+                    })
+                    .when_some(chips, |d, chips| d.child(chips))
+                    .into_any_element()
+            }
             _ => Input::new(&self.line).into_any_element(),
         };
         v_flex()
@@ -741,7 +1036,10 @@ impl Render for NodeForm {
 
 #[cfg(test)]
 mod tests {
-    use super::{host_ids_config, parse_host_ids, snippets, SwitchConfig, TransferConfig};
+    use super::{
+        host_ids_config, normalized_cloud_action_value, parse_host_ids, parse_instance_ids_input,
+        snippets, SwitchConfig, TransferConfig,
+    };
 
     #[test]
     fn transfer_config_keeps_the_original_shape_and_reads_legacy_forms() {
@@ -801,5 +1099,21 @@ mod tests {
         assert!(values("command").contains(&"{{host.ip}}".to_string()));
         assert!(values("condition").contains(&"{{lastResult.exitCode}} === 0".to_string()));
         assert!(!values("condition").contains(&"{{host.ip}}".to_string()));
+        assert_eq!(values("cloudAction").len(), 3);
+    }
+
+    #[test]
+    fn cloud_action_form_helpers_normalize_action_and_split_instance_ids() {
+        assert_eq!(normalized_cloud_action_value("START"), "start");
+        assert_eq!(normalized_cloud_action_value("stop"), "stop");
+        assert_eq!(normalized_cloud_action_value("restart"), "reboot");
+        assert_eq!(normalized_cloud_action_value("snapshot"), "snapshot");
+        assert_eq!(normalized_cloud_action_value("unknown"), "start");
+
+        assert_eq!(
+            parse_instance_ids_input("i-1, i-2，i-3\n i-4 , "),
+            vec!["i-1", "i-2", "i-3", "i-4"]
+        );
+        assert!(parse_instance_ids_input("  , \n ").is_empty());
     }
 }

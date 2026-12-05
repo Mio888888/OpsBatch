@@ -27,13 +27,7 @@ pub fn pick_font_family(stack: &str, installed: &[String], fallback: &str) -> St
 }
 
 pub fn platform_fallback_font() -> &'static str {
-    if cfg!(target_os = "macos") {
-        "Menlo"
-    } else if cfg!(target_os = "windows") {
-        "Consolas"
-    } else {
-        "DejaVu Sans Mono"
-    }
+    crate::theme::mono_font()
 }
 
 pub fn hsla_of(c: Rgb) -> Hsla {
@@ -84,9 +78,68 @@ impl IntoElement for TerminalElement {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SegStyle {
+    fg: Rgb,
+    dim: bool,
+    bold: bool,
+    italic: bool,
+    underline: u8,
+    strikeout: bool,
+}
+
+impl SegStyle {
+    #[inline]
+    fn has_line_decoration(self) -> bool {
+        self.underline != 0 || self.strikeout
+    }
+
+    fn to_text_run(self, len: usize, base_font: &Font) -> TextRun {
+        let mut fg_h = hsla_of(self.fg);
+        if self.dim {
+            fg_h.a = 0.6;
+        }
+        let mut f = base_font.clone();
+        if self.bold {
+            f.weight = FontWeight::BOLD;
+        }
+        if self.italic {
+            f.style = FontStyle::Italic;
+        }
+        let underline = match self.underline {
+            1 => Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fg_h),
+                wavy: false,
+            }),
+            2 => Some(UnderlineStyle {
+                thickness: px(1.),
+                color: Some(fg_h),
+                wavy: true,
+            }),
+            _ => None,
+        };
+        let strikethrough = self.strikeout.then(|| StrikethroughStyle {
+            thickness: px(1.),
+            color: Some(fg_h),
+        });
+        TextRun {
+            len,
+            font: f,
+            color: fg_h,
+            background_color: None,
+            underline,
+            strikethrough,
+        }
+    }
+}
+
 struct Seg {
     col: usize,
     width_cols: usize,
+    is_wide: bool,
+    is_cursor: bool,
+    style: SegStyle,
     text: String,
     run: TextRun,
 }
@@ -189,9 +242,17 @@ impl Element for TerminalElement {
         let cursor_visible = focused && pane.cursor_phase_on();
         let marked = pane.marked_text().map(str::to_string);
         let history = engine.history_size();
+        let cursor_row = cursor.point.line.0 + display_offset;
+        let cursor_cell = (cursor_row, cursor.point.column.0);
+        let draw_cursor = cursor.shape != CursorShape::Hidden
+            && cursor_row >= 0
+            && (cursor_row as usize) < n_lines;
+        let block_cursor_on =
+            draw_cursor && focused && cursor_visible && matches!(cursor.shape, CursorShape::Block);
 
         let mut rows: Vec<Vec<Seg>> = (0..n_lines).map(|_| Vec::new()).collect();
         let mut bg_quads: Vec<(usize, usize, usize, Hsla)> = Vec::new();
+        let mut pending_spaces: Vec<usize> = vec![0; n_lines];
 
         for ic in content.display_iter {
             let row = ic.point.line.0 + display_offset;
@@ -232,67 +293,81 @@ impl Element for TerminalElement {
                 }
             }
 
-            if cell.c == ' ' || cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) {
+            let is_cursor = block_cursor_on && (row as i32, col) == cursor_cell;
+            if cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) {
+                pending_spaces[row] = 0;
                 continue;
             }
-            let mut fg_h = hsla_of(fg);
-            if cell.flags.intersects(Flags::DIM) {
-                fg_h.a = 0.6;
+            if cell.c == ' ' {
+                // 记录连续普通空格数量，允许无装饰线的同样式窄字符段跨越空格合批。
+                if !is_cursor {
+                    let can_bridge = rows[row].last().is_some_and(|last| {
+                        !last.is_wide
+                            && !last.is_cursor
+                            && !last.style.has_line_decoration()
+                            && last.col + last.width_cols + pending_spaces[row] == col
+                    });
+                    if can_bridge {
+                        pending_spaces[row] += 1;
+                    } else {
+                        pending_spaces[row] = 0;
+                    }
+                } else {
+                    pending_spaces[row] = 0;
+                }
+                continue;
             }
-            let mut f = base_font.clone();
-            if cell.flags.contains(Flags::BOLD) {
-                f.weight = FontWeight::BOLD;
-            }
-            if cell.flags.contains(Flags::ITALIC) {
-                f.style = FontStyle::Italic;
-            }
-            let underline = cell
-                .flags
-                .intersects(Flags::ALL_UNDERLINES)
-                .then(|| UnderlineStyle {
-                    thickness: px(1.),
-                    color: Some(fg_h),
-                    wavy: cell.flags.contains(Flags::UNDERCURL),
-                });
-            let run = TextRun {
-                len: cell.c.len_utf8(),
-                font: f,
-                color: fg_h,
-                background_color: None,
-                underline,
-                strikethrough: cell
-                    .flags
-                    .contains(Flags::STRIKEOUT)
-                    .then(|| StrikethroughStyle {
-                        thickness: px(1.),
-                        color: Some(fg_h),
-                    }),
+
+            let style = SegStyle {
+                fg,
+                dim: cell.flags.intersects(Flags::DIM),
+                bold: cell.flags.contains(Flags::BOLD),
+                italic: cell.flags.contains(Flags::ITALIC),
+                underline: if cell.flags.contains(Flags::UNDERCURL) {
+                    2
+                } else if cell.flags.intersects(Flags::ALL_UNDERLINES) {
+                    1
+                } else {
+                    0
+                },
+                strikeout: cell.flags.contains(Flags::STRIKEOUT),
             };
 
-            // Merge adjacent narrow cells with identical style into one shaped segment; wide chars stay alone so
-            // columns stay aligned for CJK.
+            // Merge adjacent narrow cells (and bridging plain spaces when undecorated) with identical style
+            // into one shaped segment; wide chars stay alone for CJK alignment and the active block-cursor cell
+            // stays separate so inverse contrast does not bleed into neighboring glyphs.
             let segs = &mut rows[row];
-            if !wide {
+            let bridged = pending_spaces[row];
+            pending_spaces[row] = 0;
+            if !wide && !is_cursor {
                 if let Some(last) = segs.last_mut() {
-                    if last.width_cols == last.text.chars().count()
-                        && last.col + last.width_cols == col
-                        && last.run.font == run.font
-                        && last.run.color == run.color
-                        && last.run.underline == run.underline
-                        && last.run.strikethrough == run.strikethrough
+                    if !last.is_cursor
+                        && !last.is_wide
+                        && last.style == style
+                        && last.col + last.width_cols + bridged == col
+                        && (bridged == 0 || !style.has_line_decoration())
                     {
+                        if bridged > 0 {
+                            last.text.extend(std::iter::repeat_n(' ', bridged));
+                            last.width_cols += bridged;
+                            last.run.len += bridged;
+                        }
                         last.text.push(cell.c);
                         last.width_cols += 1;
-                        last.run.len += run.len;
+                        last.run.len += cell.c.len_utf8();
                         continue;
                     }
                 }
             }
+            let char_len = cell.c.len_utf8();
             segs.push(Seg {
                 col,
                 width_cols: ncols,
+                is_wide: wide,
+                is_cursor,
+                style,
                 text: cell.c.to_string(),
-                run,
+                run: style.to_text_run(char_len, &base_font),
             });
         }
 
@@ -312,11 +387,6 @@ impl Element for TerminalElement {
         }
 
         // Cursor (under the text; the glyph on it flips to the background colour for contrast).
-        let cursor_row = cursor.point.line.0 + display_offset;
-        let cursor_cell = (cursor_row, cursor.point.column.0);
-        let draw_cursor = cursor.shape != CursorShape::Hidden
-            && cursor_row >= 0
-            && (cursor_row as usize) < n_lines;
         if draw_cursor {
             let origin = cell_origin(cursor_row as usize, cursor.point.column.0);
             let cursor_color = hsla_of(colors.cursor);
@@ -343,12 +413,9 @@ impl Element for TerminalElement {
                 }
             }
         }
-        let block_cursor_on =
-            draw_cursor && focused && cursor_visible && matches!(cursor.shape, CursorShape::Block);
-
         for (row, segs) in rows.into_iter().enumerate() {
             for mut seg in segs {
-                if block_cursor_on && (row as i32, seg.col) == cursor_cell {
+                if seg.is_cursor {
                     seg.run.color = hsla_of(colors.background);
                 }
                 let shaped = window.text_system().shape_line(

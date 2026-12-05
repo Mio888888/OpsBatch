@@ -89,47 +89,62 @@ pub fn describe_operation(op: &RdpOperation) -> String {
             double_click,
         } => {
             let name = match button {
-                2 => "右键",
-                1 => "中键",
-                _ => "左键",
+                2 => t!("rdp.opRightButton"),
+                1 => t!("rdp.opMiddleButton"),
+                _ => t!("rdp.opLeftButton"),
             };
             if *double_click {
-                format!("双击 ({x}, {y})")
+                t!("rdp.opDoubleClick", x = x, y = y)
             } else {
-                format!("{name}点击 ({x}, {y})")
+                t!("rdp.opClick", button = name, x = x, y = y)
             }
         }
-        RdpOperation::Move { x, y } => format!("移动到 ({x}, {y})"),
+        RdpOperation::Move { x, y } => t!("rdp.opMove", x = x, y = y),
         RdpOperation::Drag {
             from_x,
             from_y,
             to_x,
             to_y,
             ..
-        } => format!("拖拽 ({from_x}, {from_y}) → ({to_x}, {to_y})"),
+        } => t!(
+            "rdp.opDrag",
+            from_x = from_x,
+            from_y = from_y,
+            to_x = to_x,
+            to_y = to_y
+        ),
         RdpOperation::Scroll {
             x,
             y,
             delta,
             vertical,
-        } => {
-            format!(
-                "{}滚动 {} {} ({x}, {y})",
-                if *vertical { "垂直" } else { "水平" },
-                if *delta > 0 { "↑" } else { "↓" },
-                delta.abs()
-            )
-        }
+        } => t!(
+            "rdp.opScroll",
+            axis = if *vertical {
+                t!("rdp.opAxisVertical")
+            } else {
+                t!("rdp.opAxisHorizontal")
+            },
+            dir = if *delta > 0 { "↑" } else { "↓" },
+            amount = delta.abs(),
+            x = x,
+            y = y
+        ),
         RdpOperation::Type { text } => {
             let shown = if text.chars().count() > 40 {
                 format!("{}...", text.chars().take(37).collect::<String>())
             } else {
                 text.clone()
             };
-            format!("输入文本: {shown}")
+            t!("rdp.opType", text = shown)
         }
-        RdpOperation::Key { keys } => format!("按键: {}", keys.join(" + ")),
-        RdpOperation::Wait { ms } => format!("等待 {} 秒", (f64::from(*ms) / 100.0).round() / 10.0),
+        RdpOperation::Key { keys } => t!("rdp.opKey", keys = keys.join(" + ")),
+        RdpOperation::Wait { ms } => {
+            t!(
+                "rdp.opWait",
+                seconds = (f64::from(*ms) / 100.0).round() / 10.0
+            )
+        }
     }
 }
 
@@ -194,6 +209,8 @@ struct Goal {
     target: String,
     round: u32,
     busy: bool,
+    pending_round: bool,
+    gen: u64,
 }
 
 pub struct RdpAiPanel {
@@ -219,6 +236,12 @@ pub struct RdpAiPanel {
     batch_stopped: bool,
     running: HashSet<String>,
     scroll: ScrollHandle,
+    input_has_text: bool,
+    send_gen: u64,
+    send_task: Option<Task<()>>,
+    goal_task: Option<Task<()>>,
+    goal_finish_task: Option<Task<()>>,
+    batch_task: Option<Task<()>>,
     tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -250,17 +273,23 @@ impl RdpAiPanel {
                 this.drive_goal(cx);
                 cx.notify();
             }),
-            cx.observe(&input, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &input,
                 window,
                 |this, input, ev: &InputEvent, window, cx| match ev {
                     InputEvent::Change => {
                         let text = input.read(cx).value().to_string();
+                        let has_text = !text.trim().is_empty();
+                        let changed = has_text != this.input_has_text;
+                        this.input_has_text = has_text;
                         let sid = this.sid.clone();
                         this.store
                             .update(cx, |s, cx| s.set_input_text(&sid, text, cx));
+                        if changed {
+                            cx.notify();
+                        }
                     }
+                    InputEvent::Focus | InputEvent::Blur => cx.notify(),
                     InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
                     _ => {}
                 },
@@ -293,6 +322,12 @@ impl RdpAiPanel {
             batch_stopped: false,
             running: HashSet::new(),
             scroll: ScrollHandle::new(),
+            input_has_text: false,
+            send_gen: 0,
+            send_task: None,
+            goal_task: None,
+            goal_finish_task: None,
+            batch_task: None,
             tasks: Vec::new(),
             _subs: subs,
         }
@@ -325,14 +360,6 @@ impl RdpAiPanel {
             .unwrap_or((1280, 720))
     }
 
-    fn screenshot_images(&self, cx: &App) -> Vec<String> {
-        self.win
-            .upgrade()
-            .and_then(|w| w.read(cx).screenshot())
-            .into_iter()
-            .collect()
-    }
-
     fn streaming(&self, cx: &App) -> bool {
         self.store
             .read(cx)
@@ -355,27 +382,82 @@ impl RdpAiPanel {
             .unwrap_or_default()
     }
 
+    fn is_sending_screenshot(&self) -> bool {
+        self.send_task.is_some()
+    }
+
+    fn active_conversation_id(&self, cx: &App) -> Option<String> {
+        self.store
+            .read(cx)
+            .session(&self.sid)
+            .and_then(|s| s.active_conversation_id.clone())
+    }
+
+    /// 新建、切换或删除当前活动会话时重置面板瞬态并取消进行中的截图/目标循环任务。
+    fn reset_transient_state(&mut self, cx: &mut Context<Self>) {
+        self.send_gen = self.send_gen.wrapping_add(1);
+        self.send_task = None;
+        self.batch_task = None;
+        self.batch_id = None;
+        self.request = None;
+        self.follow_ups = 0;
+        self.verdicts.clear();
+        self.batch_stopped = false;
+        self.stop_goal(cx);
+    }
+
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let text = self.input.read(cx).value().to_string();
-        if self.streaming(cx) || text.trim().is_empty() {
+        if self.streaming(cx) || self.is_sending_screenshot() || text.trim().is_empty() {
             return;
         }
         let (w, h) = self.desktop(cx);
-        let images = self.screenshot_images(cx);
         let sid = self.sid.clone();
+        let sent_text = text.clone();
         let request_text = text.trim().to_string();
-        let sent = self.store.update(cx, |s, cx| {
-            s.set_rdp_desktop(&sid, Some((w, h)));
-            s.set_input_text(&sid, text, cx);
-            s.send_message(&sid, Some(build_rdp_agent_context(w, h)), images, cx)
-        });
-        if sent {
-            if !(is_continuation(&request_text) && self.request.is_some()) {
-                self.request = Some(request_text);
-            }
-            self.follow_ups = 0;
-            self.input.update(cx, |i, cx| i.set_value("", window, cx));
-        }
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let send_gen = self.send_gen;
+        let conv = self.active_conversation_id(cx);
+        let shot = self
+            .win
+            .upgrade()
+            .map(|win| win.read(cx).screenshot_async(cx));
+        cx.notify();
+        self.send_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let images: Vec<String> = match shot {
+                Some(task) => task.await.into_iter().collect(),
+                None => Vec::new(),
+            };
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.send_gen != send_gen {
+                    return;
+                }
+                this.send_task = None;
+                if this.active_conversation_id(cx) != conv {
+                    cx.notify();
+                    return;
+                }
+                let sent = this.store.update(cx, |s, cx| {
+                    s.set_rdp_desktop(&sid, Some((w, h)));
+                    s.set_input_text(&sid, text, cx);
+                    s.send_message(&sid, Some(build_rdp_agent_context(w, h)), images, cx)
+                });
+                if sent {
+                    if !(is_continuation(&request_text) && this.request.is_some()) {
+                        this.request = Some(request_text);
+                    }
+                    this.follow_ups = 0;
+                    // 仅当输入框尚未被用户改写时才清空，避免丢失新输入内容
+                    if this.input.read(cx).value().as_ref() == sent_text {
+                        this.input_has_text = false;
+                        this.input.update(cx, |i, cx| i.set_value("", window, cx));
+                    }
+                } else if this.goal.active {
+                    this.drive_goal(cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Run one action's operations; resolves once they have been played, the screen has settled and (when enabled)
@@ -399,20 +481,20 @@ impl RdpAiPanel {
         self.batch_stopped = false;
         // the goal mode already looks at the screen after every round
         let verify = self.verify_steps && !self.goal.active;
-        let before = if verify {
-            win.read(cx).screenshot()
-        } else {
-            None
-        };
+        let before_task = verify.then(|| win.read(cx).screenshot_async(cx));
         let (description, expected) = (action.description.clone(), action.expected_outcome.clone());
         let op_lines: Vec<String> = ops.iter().map(describe_operation).collect();
         cx.notify();
         let exec = win.update(cx, |w, cx| w.execute_operations(ops, cx));
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
             let result = exec.await;
+            let before = match before_task {
+                Some(task) => task.await,
+                None => None,
+            };
             let ok = result.is_ok();
-            let after = this
+            let after_task = this
                 .update(cx, |this, cx| {
                     this.running.remove(&action_id);
                     if ok {
@@ -426,10 +508,18 @@ impl RdpAiPanel {
                         log::warn!("rdp ai execution failed: {e}");
                     }
                     cx.notify();
-                    this.win.upgrade().and_then(|w| w.read(cx).screenshot())
+                    if ok && verify {
+                        this.win.upgrade().map(|w| w.read(cx).screenshot_async(cx))
+                    } else {
+                        None
+                    }
                 })
                 .ok()
                 .flatten();
+            let after = match after_task {
+                Some(task) => task.await,
+                None => None,
+            };
             if !ok {
                 return StepOutcome::Failed;
             }
@@ -437,7 +527,7 @@ impl RdpAiPanel {
                 return StepOutcome::Done;
             }
             let verdict = match after {
-                None => Verdict::Skipped("没有可用的截图".to_string()),
+                None => Verdict::Skipped(t!("rdp.aiNoScreenshot")),
                 Some(after) => {
                     let images: Vec<ChatMessageImage> = before
                         .into_iter()
@@ -465,7 +555,7 @@ impl RdpAiPanel {
                         temperature: Some(0.0),
                         max_tokens: Some(400),
                     };
-                    let reply = ops_core::rt::run(async move { ai_chat(&ctx.db, request).await })
+                    let reply = ops_core::rt::run(async move { ai_chat(&core.db, request).await })
                         .await
                         .and_then(|r| r);
                     match reply.and_then(|r| parse_verdict(&r.content)) {
@@ -493,7 +583,7 @@ impl RdpAiPanel {
 
     /// Ask the model to correct a step whose result did not match: it gets the current screen and what was wrong.
     pub fn fix_step(&mut self, action_id: &str, cx: &mut Context<Self>) {
-        if self.streaming(cx) {
+        if self.streaming(cx) || self.is_sending_screenshot() {
             return;
         }
         let Some(action) = self.rdp_actions(cx).into_iter().find(|a| a.id == action_id) else {
@@ -507,13 +597,43 @@ impl RdpAiPanel {
             return;
         };
         let (w, h) = self.desktop(cx);
-        let images = self.screenshot_images(cx);
         let sid = self.sid.clone();
         let text = format!("刚才执行的步骤“{}”没有达到预期。画面上看到：{observation}。问题：{reason}。请根据当前画面给出修正的 <RDP_PLAN>，只给出下一步需要的操作。", action.description);
-        self.store.update(cx, |s, cx| {
-            s.set_rdp_desktop(&sid, Some((w, h)));
-            s.send_direct_message(&sid, text, Some(build_rdp_agent_context(w, h)), images, cx);
-        });
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let send_gen = self.send_gen;
+        let conv = self.active_conversation_id(cx);
+        let shot = self
+            .win
+            .upgrade()
+            .map(|win| win.read(cx).screenshot_async(cx));
+        cx.notify();
+        self.send_task = Some(cx.spawn(async move |this, cx| {
+            let images: Vec<String> = match shot {
+                Some(task) => task.await.into_iter().collect(),
+                None => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.send_gen != send_gen {
+                    return;
+                }
+                this.send_task = None;
+                if this.active_conversation_id(cx) == conv {
+                    this.store.update(cx, |s, cx| {
+                        s.set_rdp_desktop(&sid, Some((w, h)));
+                        s.send_direct_message(
+                            &sid,
+                            text,
+                            Some(build_rdp_agent_context(w, h)),
+                            images,
+                            cx,
+                        );
+                    });
+                } else if this.goal.active {
+                    this.drive_goal(cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn verify_steps(&self) -> bool {
@@ -540,10 +660,15 @@ impl RdpAiPanel {
         {
             return;
         }
+        let conv = self.active_conversation_id(cx);
         let task = self.run_action(action_id.to_string(), cx);
         self.tasks.push(cx.spawn(async move |this, cx| {
             if task.await == StepOutcome::Done {
-                let _ = this.update(cx, |this, cx| this.continue_after_steps(cx));
+                let _ = this.update(cx, |this, cx| {
+                    if this.active_conversation_id(cx) == conv {
+                        this.continue_after_steps(cx);
+                    }
+                });
             }
         }));
     }
@@ -555,6 +680,7 @@ impl RdpAiPanel {
             || self.goal.active
             || self.batch_id.is_some()
             || !self.running.is_empty()
+            || self.is_sending_screenshot()
             || self.streaming(cx)
             || self.follow_ups >= FOLLOW_UP_MAX_ROUNDS
         {
@@ -604,18 +730,42 @@ impl RdpAiPanel {
         self.follow_ups += 1;
         let (w, h) = self.desktop(cx);
         let prompt = follow_up_prompt(&request, &done, note.as_deref().unwrap_or(""));
-        let images = self.screenshot_images(cx);
         let sid = self.sid.clone();
-        self.store.update(cx, |s, cx| {
-            s.set_rdp_desktop(&sid, Some((w, h)));
-            s.send_direct_message(
-                &sid,
-                prompt,
-                Some(build_rdp_agent_context(w, h)),
-                images,
-                cx,
-            );
-        });
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let send_gen = self.send_gen;
+        let conv = self.active_conversation_id(cx);
+        let shot = self
+            .win
+            .upgrade()
+            .map(|win| win.read(cx).screenshot_async(cx));
+        cx.notify();
+        self.send_task = Some(cx.spawn(async move |this, cx| {
+            let images: Vec<String> = match shot {
+                Some(task) => task.await.into_iter().collect(),
+                None => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.send_gen != send_gen {
+                    return;
+                }
+                this.send_task = None;
+                if !this.goal.active && this.active_conversation_id(cx) == conv {
+                    this.store.update(cx, |s, cx| {
+                        s.set_rdp_desktop(&sid, Some((w, h)));
+                        s.send_direct_message(
+                            &sid,
+                            prompt,
+                            Some(build_rdp_agent_context(w, h)),
+                            images,
+                            cx,
+                        );
+                    });
+                } else if this.goal.active {
+                    this.drive_goal(cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     pub fn auto_continue(&self) -> bool {
@@ -645,10 +795,11 @@ impl RdpAiPanel {
             .filter(|a| !a.executed)
             .map(|a| a.id)
             .collect();
-        if queue.is_empty() || self.batch_id.is_some() {
+        if queue.is_empty() || self.batch_id.is_some() || self.batch_task.is_some() {
             return;
         }
-        self.tasks.push(cx.spawn(async move |this, cx| {
+        let conv = self.active_conversation_id(cx);
+        self.batch_task = Some(cx.spawn(async move |this, cx| {
             for id in queue {
                 let Ok(task) = this.update(cx, |this, cx| {
                     this.batch_id = Some(id.clone());
@@ -667,9 +818,10 @@ impl RdpAiPanel {
                 }
             }
             let _ = this.update(cx, |this, cx| {
+                this.batch_task = None;
                 this.batch_id = None;
                 cx.notify();
-                if !this.batch_stopped {
+                if !this.batch_stopped && this.active_conversation_id(cx) == conv {
                     this.continue_after_steps(cx);
                 }
             });
@@ -688,14 +840,23 @@ impl RdpAiPanel {
 
     pub fn start_goal(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let target = self.goal_input.read(cx).value().trim().to_string();
-        if target.is_empty() || self.streaming(cx) || self.goal.active {
+        if target.is_empty()
+            || self.streaming(cx)
+            || self.is_sending_screenshot()
+            || self.goal.active
+        {
             return;
         }
+        let next_gen = self.goal.gen.wrapping_add(1);
+        self.goal_task = None;
+        self.goal_finish_task = None;
         self.goal = Goal {
             active: true,
             target: target.clone(),
             round: 0,
             busy: false,
+            pending_round: false,
+            gen: next_gen,
         };
         self.send_goal_message(&target, 0, false, cx);
         cx.notify();
@@ -704,29 +865,79 @@ impl RdpAiPanel {
     pub fn stop_goal(&mut self, cx: &mut Context<Self>) {
         self.goal.active = false;
         self.goal.busy = false;
+        self.goal.pending_round = false;
+        self.goal.gen = self.goal.gen.wrapping_add(1);
+        self.goal_task = None;
+        self.goal_finish_task = None;
         cx.notify();
     }
 
     fn send_goal_message(&mut self, target: &str, round: u32, check: bool, cx: &mut Context<Self>) {
+        if self.is_sending_screenshot() {
+            return;
+        }
         let (w, h) = self.desktop(cx);
         let prompt = goal_prompt(target, round, check, w, h);
-        let images = self.screenshot_images(cx);
         let sid = self.sid.clone();
-        self.store.update(cx, |s, cx| {
-            s.set_rdp_desktop(&sid, Some((w, h)));
-            s.send_direct_message(
-                &sid,
-                prompt,
-                Some(build_rdp_agent_context(w, h)),
-                images,
-                cx,
-            );
-        });
+        self.send_gen = self.send_gen.wrapping_add(1);
+        let send_gen = self.send_gen;
+        let goal_gen = self.goal.gen;
+        let conv = self.active_conversation_id(cx);
+        let shot = self
+            .win
+            .upgrade()
+            .map(|win| win.read(cx).screenshot_async(cx));
+        cx.notify();
+        self.send_task = Some(cx.spawn(async move |this, cx| {
+            let images: Vec<String> = match shot {
+                Some(task) => task.await.into_iter().collect(),
+                None => Vec::new(),
+            };
+            let _ = this.update(cx, |this, cx| {
+                if this.send_gen != send_gen {
+                    return;
+                }
+                this.send_task = None;
+                if this.goal.active
+                    && this.goal.gen == goal_gen
+                    && this.active_conversation_id(cx) == conv
+                {
+                    this.store.update(cx, |s, cx| {
+                        s.set_rdp_desktop(&sid, Some((w, h)));
+                        s.send_direct_message(
+                            &sid,
+                            prompt,
+                            Some(build_rdp_agent_context(w, h)),
+                            images,
+                            cx,
+                        );
+                    });
+                } else if this.goal.active {
+                    this.drive_goal(cx);
+                }
+                cx.notify();
+            });
+        }));
     }
 
     /// Called on every store change: run new plans automatically, or finish when the model stops proposing.
     fn drive_goal(&mut self, cx: &mut Context<Self>) {
-        if !self.goal.active || self.goal.busy || self.streaming(cx) {
+        if !self.goal.active || self.goal.busy || self.is_sending_screenshot() || self.streaming(cx)
+        {
+            return;
+        }
+        if self.goal.pending_round {
+            self.goal.pending_round = false;
+            if self.goal.round + 1 >= GOAL_MAX_ROUNDS {
+                self.goal.round = GOAL_MAX_ROUNDS;
+                self.goal.active = false;
+                cx.notify();
+                return;
+            }
+            self.goal.round += 1;
+            let (target, round) = (self.goal.target.clone(), self.goal.round);
+            self.send_goal_message(&target, round, true, cx);
+            cx.notify();
             return;
         }
         let pending: Vec<String> = self
@@ -737,10 +948,12 @@ impl RdpAiPanel {
             .collect();
         if !pending.is_empty() {
             self.goal.busy = true;
-            self.tasks.push(cx.spawn(async move |this, cx| {
+            self.goal_finish_task = None;
+            let goal_gen = self.goal.gen;
+            self.goal_task = Some(cx.spawn(async move |this, cx| {
                 for id in pending {
                     let Ok(Some(task)) = this.update(cx, |this, cx| {
-                        if !this.goal.active {
+                        if !this.goal.active || this.goal.gen != goal_gen {
                             return None;
                         }
                         this.batch_id = Some(id.clone());
@@ -752,20 +965,30 @@ impl RdpAiPanel {
                     task.await;
                 }
                 let _ = this.update(cx, |this, cx| {
-                    this.batch_id = None;
-                    cx.notify();
+                    if this.goal.gen == goal_gen {
+                        this.batch_id = None;
+                        cx.notify();
+                    }
                 });
                 // Let the remote desktop react before looking at it again.
                 cx.background_executor().timer(GOAL_SETTLE).await;
                 let _ = this.update(cx, |this, cx| {
+                    if this.goal.gen != goal_gen {
+                        return;
+                    }
+                    this.goal_task = None;
                     this.goal.busy = false;
                     if !this.goal.active {
                         return;
                     }
-                    this.goal.round += 1;
-                    if this.goal.round >= GOAL_MAX_ROUNDS {
+                    if this.goal.round + 1 >= GOAL_MAX_ROUNDS {
+                        this.goal.round = GOAL_MAX_ROUNDS;
                         this.goal.active = false;
-                    } else {
+                    } else if this.is_sending_screenshot() {
+                        // 其它截图发送尚未结束时记录挂起轮次，避免静默丢轮或提前透支轮次计数
+                        this.goal.pending_round = true;
+                    } else if !this.streaming(cx) {
+                        this.goal.round += 1;
                         let (target, round) = (this.goal.target.clone(), this.goal.round);
                         this.send_goal_message(&target, round, true, cx);
                     }
@@ -784,13 +1007,16 @@ impl RdpAiPanel {
                 m.role == Role::Assistant && !m.streaming && m.pending_actions.is_empty()
             });
         if finished_without_plan {
-            self.tasks.push(cx.spawn(async move |this, cx| {
+            let goal_gen = self.goal.gen;
+            self.goal_finish_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(GOAL_FINISH_DELAY).await;
                 let _ = this.update(cx, |this, cx| {
+                    this.goal_finish_task = None;
                     let still_idle = !this.streaming(cx)
                         && !this.goal.busy
+                        && !this.is_sending_screenshot()
                         && this.rdp_actions(cx).iter().all(|a| a.executed);
-                    if this.goal.active && still_idle {
+                    if this.goal.active && this.goal.gen == goal_gen && still_idle {
                         this.goal.active = false;
                         cx.notify();
                     }
@@ -831,7 +1057,11 @@ impl RdpAiPanel {
                     div()
                         .text_size(px(10.))
                         .text_color(theme.muted_foreground)
-                        .child(if user { "我" } else { "AI" }),
+                        .child(if user {
+                            t!("ai.roleUser")
+                        } else {
+                            t!("ai.roleAI")
+                        }),
                 )
                 .when(!empty, |d| d.child(div().text_size(px(12.)).child(shown)))
                 .when(empty && msg.streaming, |d| {
@@ -1066,21 +1296,21 @@ impl Render for RdpAiPanel {
         let batch_running = self.batch_id.is_some();
         let sid = self.sid.clone();
 
-        let examples: [(&'static str, String, &'static str); 3] = [
+        let examples: [(&'static str, String, String); 3] = [
             (
                 "rdp-ai-example-notepad",
                 t!("rdp.aiExampleNotepad"),
-                "打开记事本并输入\"你好世界\"",
+                t!("rdp.aiExampleNotepadPrompt"),
             ),
             (
                 "rdp-ai-example-cmd",
                 t!("rdp.aiExampleCmd"),
-                "打开开始菜单，搜索 cmd 并启动命令提示符",
+                t!("rdp.aiExampleCmdPrompt"),
             ),
             (
                 "rdp-ai-example-screenshot",
                 t!("rdp.aiExampleScreenshot"),
-                "截图当前桌面（Win+Shift+S）",
+                t!("rdp.aiExampleScreenshotPrompt"),
             ),
         ];
 
@@ -1132,6 +1362,7 @@ impl Render for RdpAiPanel {
                             .tooltip(t!("ai.newChat"))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 let sid = this.sid.clone();
+                                this.reset_transient_state(cx);
                                 this.store.update(cx, |s, cx| s.new_conversation(&sid, cx));
                             })),
                     )
@@ -1216,6 +1447,11 @@ impl Render for RdpAiPanel {
                                         move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             let id = del_id.clone();
+                                            if this.active_conversation_id(cx).as_deref()
+                                                == Some(id.as_str())
+                                            {
+                                                this.reset_transient_state(cx);
+                                            }
                                             this.store.update(cx, |s, cx| {
                                                 s.delete_conversation(&del_sid, id, cx)
                                             });
@@ -1224,6 +1460,7 @@ impl Render for RdpAiPanel {
                                 )
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let id = open_id.clone();
+                                    this.reset_transient_state(cx);
                                     this.store
                                         .update(cx, |s, cx| s.open_conversation(&open_sid, id, cx));
                                     this.show_history = false;
@@ -1290,6 +1527,7 @@ impl Render for RdpAiPanel {
                                         .label(format!("▶ {}", t!("rdp.aiGoalStart")))
                                         .disabled(
                                             streaming
+                                                || self.is_sending_screenshot()
                                                 || self
                                                     .goal_input
                                                     .read(cx)
@@ -1464,7 +1702,8 @@ impl Render for RdpAiPanel {
                 let ui = crate::theme::ui(cx);
                 let focused = self.input.read(cx).focus_handle(cx).is_focused(window);
                 let green: Hsla = rgb(0x35b779).into();
-                let off = streaming || !has_text;
+                let sending = self.is_sending_screenshot();
+                let off = streaming || sending || !has_text;
                 h_flex()
                     .flex_none()
                     .gap(px(6.))
@@ -1507,7 +1746,7 @@ impl Render for RdpAiPanel {
                             .text_size(px(16.))
                             .when(off, |d| d.opacity(0.5))
                             .when(!off, |d| d.cursor_pointer().hover(|d| d.bg(rgb(0x2a9d63))))
-                            .child(if streaming { "…" } else { "➤" })
+                            .child(if streaming || sending { "…" } else { "➤" })
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if !off {
                                     this.send(window, cx);
@@ -1524,6 +1763,7 @@ mod tests {
 
     #[test]
     fn operations_are_described_for_the_action_card() {
+        let _lang_guard = crate::language::test_language_guard(ops_i18n::Language::ZhCn);
         let d = |op: RdpOperation| describe_operation(&op);
         assert_eq!(
             d(RdpOperation::Click {

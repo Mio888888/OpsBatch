@@ -24,16 +24,18 @@ use perf::PerfMonitor;
 pub enum Mode {
     Terminal,
     Workflow,
+    Cloud,
     Github,
 }
 
 impl Mode {
-    pub const ALL: [Mode; 3] = [Mode::Terminal, Mode::Workflow, Mode::Github];
+    pub const ALL: [Mode; 4] = [Mode::Terminal, Mode::Workflow, Mode::Cloud, Mode::Github];
 
     pub fn label_key(self) -> &'static str {
         match self {
             Mode::Terminal => "nav.terminal",
             Mode::Workflow => "nav.workflow",
+            Mode::Cloud => "nav.cloud",
             Mode::Github => "nav.github",
         }
     }
@@ -42,7 +44,8 @@ impl Mode {
         match self {
             Mode::Terminal => IconName::Code,
             Mode::Workflow => IconName::Archive, // ApartmentOutlined = lucide Archive
-            Mode::Github => IconName::Code,      // GithubOutlined = lucide Code
+            Mode::Cloud => IconName::Cloud,
+            Mode::Github => IconName::Code, // GithubOutlined = lucide Code
         }
     }
 
@@ -50,6 +53,7 @@ impl Mode {
         match self {
             Mode::Terminal => "mode-terminal",
             Mode::Workflow => "mode-workflow",
+            Mode::Cloud => "mode-cloud",
             Mode::Github => "mode-github",
         }
     }
@@ -62,8 +66,10 @@ pub struct Workbench {
     asset_panel_visible: bool,
     perf: Entity<PerfMonitor>,
     terminal: Option<Entity<TerminalPage>>,
+    cloud: Option<Entity<crate::cloud::page::CloudPage>>,
     repo_sync: Option<Entity<crate::repo_sync::page::RepoSyncPage>>,
     workflow: Option<Entity<crate::workflow::page::WorkflowPage>>,
+    last_mcp_pending: usize,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -111,7 +117,7 @@ impl Workbench {
             assets.update(cx, |s, cx| s.reload(cx));
         }
         // RDP / VNC windows ask for the asset sidebar through the event bus (the original `open-asset-manager` event).
-        let open_assets = crate::services::ctx(cx)
+        let open_assets = crate::services::core(cx)
             .events
             .subscribe(crate::window::OPEN_ASSET_MANAGER_TOPIC);
         let task = cx.spawn(async move |this, cx| {
@@ -128,7 +134,14 @@ impl Workbench {
         let mut subs = subs;
         subs.push(update_sub);
         subs.push(cx.observe(&crate::mcp_bridge::bridge(cx), |_, _, cx| cx.notify()));
-        subs.push(cx.observe(&crate::mcp_bridge::activity(cx), |_, _, cx| cx.notify()));
+        let initial_mcp_pending = crate::mcp_bridge::activity(cx).read(cx).pending_count();
+        subs.push(cx.observe(&crate::mcp_bridge::activity(cx), |this, activity, cx| {
+            let pending = activity.read(cx).pending_count();
+            if pending != this.last_mcp_pending {
+                this.last_mcp_pending = pending;
+                cx.notify();
+            }
+        }));
         let mut this = Self {
             mode,
             assets,
@@ -136,8 +149,10 @@ impl Workbench {
             asset_panel_visible: visible,
             perf,
             terminal: None,
+            cloud: None,
             repo_sync: None,
             workflow: None,
+            last_mcp_pending: initial_mcp_pending,
             _subs: subs,
             _tasks: vec![task],
         };
@@ -172,15 +187,48 @@ impl Workbench {
         self.workflow.as_ref()
     }
 
+    pub fn cloud_page(&self) -> Option<&Entity<crate::cloud::page::CloudPage>> {
+        self.cloud.as_ref()
+    }
+
     pub fn terminal_page(&self) -> Option<&Entity<TerminalPage>> {
         self.terminal.as_ref()
     }
 
-    /// Open a host from the sidebar: Linux hosts get a terminal tab, Windows hosts an RDP window, VNC hosts a VNC window.
+    /// 打开指定主机：若本地资产缓存尚未包含（如冷启动或刚纳管），则按需从数据库兜底读取一次。
     pub fn open_host(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(host) = self.assets.read(cx).host(id).cloned() else {
+        if let Some(host) = self.assets.read(cx).host(id).cloned() {
+            self.open_loaded_host(host, window, cx);
             return;
-        };
+        }
+        let target_id = id.to_string();
+        let core = crate::services::core(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let found = ops_core::rt::run(async move {
+                ops_ssh::hosts::list_hosts(&core.db)
+                    .await
+                    .ok()
+                    .and_then(|hosts| hosts.into_iter().find(|h| h.id == target_id))
+            })
+            .await
+            .ok()
+            .flatten();
+            if let Some(host) = found {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.assets.update(cx, |s, cx| s.reload(cx));
+                    this.open_loaded_host(host, window, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
+    fn open_loaded_host(
+        &mut self,
+        host: ops_ssh::hosts::Host,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.assets
             .update(cx, |s, cx| s.record_recent(&host.id, cx));
         match HostKind::of(&host) {
@@ -271,6 +319,39 @@ impl Workbench {
                 cx,
             );
         }
+        if self.mode == Mode::Cloud {
+            let page = match &self.cloud {
+                Some(p) => p.clone(),
+                None => {
+                    let assets = self.assets.clone();
+                    let p = cx.new(|cx| crate::cloud::page::CloudPage::new(assets, window, cx));
+                    let sub = cx.subscribe_in(
+                        &p,
+                        window,
+                        |this, _, ev: &crate::cloud::page::CloudPageEvent, window, cx| match ev {
+                            crate::cloud::page::CloudPageEvent::OpenHost(host_id) => {
+                                this.open_host(host_id, window, cx);
+                            }
+                            crate::cloud::page::CloudPageEvent::AssetsChanged => {
+                                this.assets.update(cx, |s, cx| s.reload(cx));
+                            }
+                        },
+                    );
+                    self._subs.push(sub);
+                    // 若资产尚未加载，惰性进入云管理时顺带加载分组供批量纳管下拉选择
+                    if self.assets.read(cx).hosts.is_empty() && !self.assets.read(cx).loading {
+                        self.assets.update(cx, |s, cx| s.reload(cx));
+                    }
+                    self.cloud = Some(p.clone());
+                    p
+                }
+            };
+            return motion::fade_in(
+                div().flex_1().min_w_0().h_full().child(page),
+                ("page-fade", 3usize),
+                cx,
+            );
+        }
         if self.mode == Mode::Github {
             let page = self
                 .repo_sync
@@ -286,6 +367,7 @@ impl Workbench {
         let (title, note): (String, &str) = match self.mode {
             Mode::Terminal => (String::new(), ""),
             Mode::Workflow => (t!("workflow.workflowListTitle"), "workflow: milestone M9"),
+            Mode::Cloud => (t!("nav.cloud"), "cloud"),
             Mode::Github => (t!("repoSync.title"), "repo sync: milestone M6"),
         };
         v_flex()

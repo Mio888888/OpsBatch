@@ -19,9 +19,36 @@ use tokio::net::TcpListener;
 /// The keychain facade is one process-wide map, so tests that save preferences must not interleave.
 static KEYCHAIN: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn db(name: &str) -> (ops_core::Core, std::sync::MutexGuard<'static, ()>) {
+/// 释放锁前清理固定 Keychain 条目，避免测试执行顺序影响 `a_fresh_database_yields_the_defaults`。
+struct KeychainGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+fn clear_shared_keychain_entries() {
+    for name in [
+        "ai-external-mcp-http-token",
+        "ai-web-search",
+        "openai",
+        "deepseek",
+        "anthropic",
+    ] {
+        let _ = ops_core::keychain::delete_api_key(name);
+    }
+}
+
+impl Drop for KeychainGuard {
+    fn drop(&mut self) {
+        clear_shared_keychain_entries();
+    }
+}
+
+fn db(name: &str) -> (ops_core::Core, KeychainGuard) {
     let guard = KEYCHAIN.lock().unwrap_or_else(|e| e.into_inner());
-    (ops_core::Core::open_temp(name).unwrap(), guard)
+    clear_shared_keychain_entries();
+    (
+        ops_core::Core::open_temp(name).unwrap(),
+        KeychainGuard { _lock: guard },
+    )
 }
 
 #[test]

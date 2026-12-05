@@ -10,8 +10,6 @@ use ironrdp::cliprdr::pdu::{
 };
 use ironrdp::core::{AsAny, IntoOwned};
 
-use super::clipboard_files::read_clipboard_file_paths;
-
 #[derive(Debug, Clone)]
 pub(super) struct ClipboardBridge {
     inner: Arc<Mutex<ClipboardState>>,
@@ -21,8 +19,11 @@ pub(super) struct ClipboardBridge {
 struct ClipboardState {
     actions: VecDeque<ClipboardAction>,
     last_local_text: Option<String>,
-    last_local_files: Vec<String>,
     pending_remote_format: Option<ClipboardFormatId>,
+    /// 远端广告了 FileGroupDescriptorW 时仅暂存格式 ID，绝不自动下载，等待用户显式请求。
+    pending_remote_file_format: Option<ClipboardFormatId>,
+    /// 仅当用户显式发起远端文件下载时置位，防止恶意服务端未经点击自动推送文件列表触发下载。
+    remote_file_download_authorized: bool,
     format_list_accepted: bool,
 }
 
@@ -32,12 +33,10 @@ pub(super) enum ClipboardAction {
     AdvertiseText(bool),
     RequestRemoteText(ClipboardFormatId),
     SendTextResponse(OwnedFormatDataResponse),
-    // 文件上传（本地 → 远程）
+    // 文件上传（仅由用户显式拖拽/上传触发：本地 → 远程）
     InitiateFileCopy(Vec<FileDescriptor>),
     ServeFileContentsRequest(FileContentsRequest),
-    // 本地复制文件（宿主机 Cmd+C → 远程 Ctrl+V）
-    AdvertiseLocalFiles(Vec<String>),
-    // 文件下载（远程 → 本地）
+    // 文件下载（仅由用户显式点击请求触发：远程 → 本地）
     RequestRemoteFileList(ClipboardFormatId),
     StartFileDownload {
         files: Vec<FileDescriptor>,
@@ -53,34 +52,23 @@ impl ClipboardBridge {
         }
     }
 
+    /// 轮询本地剪贴板：仅同步纯文本，绝不未经授权自动读取或广播本地文件列表。
     pub(super) fn poll_local_clipboard(&self) {
         let text = read_clipboard_text();
-        let file_paths = read_clipboard_file_paths();
-        let file_path_strings: Vec<String> = file_paths
-            .iter()
-            .map(|p| p.to_string_lossy().into_owned())
-            .collect();
+        self.poll_local_text(text);
+    }
 
+    fn poll_local_text(&self, text: Option<String>) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
 
-        // 文本变化检测
+        // 文本变化检测（绝不在此自动广播本地文件）
         if state.last_local_text != text {
             state.last_local_text = text.clone();
             state
                 .actions
                 .push_back(ClipboardAction::AdvertiseText(text.is_some()));
-        }
-
-        // 文件变化检测：本地复制的文件 → 广告到远程剪贴板
-        if state.last_local_files != file_path_strings {
-            state.last_local_files = file_path_strings.clone();
-            if !file_path_strings.is_empty() {
-                state
-                    .actions
-                    .push_back(ClipboardAction::AdvertiseLocalFiles(file_path_strings));
-            }
         }
     }
 
@@ -172,21 +160,39 @@ impl ClipboardBridge {
             .push_back(ClipboardAction::InitiateFileCopy(files));
     }
 
-    /// 远端复制了文件：请求 FileGroupDescriptorW 格式的文件列表
-    fn request_remote_file_list(&self, format: ClipboardFormatId) {
+    /// 记录远端存在待下载文件格式，但绝不自动拉取文件列表。
+    fn record_remote_file_format(&self, format: Option<ClipboardFormatId>) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
+        state.pending_remote_file_format = format;
+        state.remote_file_download_authorized = false;
+    }
+
+    /// 用户显式请求下载远端剪贴板文件时调用，授权并请求 FileGroupDescriptorW。
+    #[allow(dead_code)]
+    pub(super) fn request_pending_remote_files(&self) -> bool {
+        let Ok(mut state) = self.inner.lock() else {
+            return false;
+        };
+        let Some(format) = state.pending_remote_file_format else {
+            return false;
+        };
+        state.remote_file_download_authorized = true;
         state
             .actions
             .push_back(ClipboardAction::RequestRemoteFileList(format));
+        true
     }
 
-    /// 收到远程文件列表元数据：开始下载
+    /// 收到远程文件列表元数据：仅当用户已显式授权下载时才启动下载。
     fn start_file_download(&self, files: Vec<FileDescriptor>, clip_data_id: Option<u32>) {
         let Ok(mut state) = self.inner.lock() else {
             return;
         };
+        if !std::mem::replace(&mut state.remote_file_download_authorized, false) {
+            return;
+        }
         state.actions.push_back(ClipboardAction::StartFileDownload {
             files,
             clip_data_id,
@@ -270,16 +276,18 @@ impl CliprdrBackend for TextClipboardBackend {
     }
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        // 优先检查文件格式（FileGroupDescriptorW）
-        if let Some(format) = available_formats.iter().find(|f| {
-            f.name
-                .as_ref()
-                .is_some_and(|n| n.value() == ClipboardFormatName::FILE_LIST.value())
-        }) {
-            self.bridge.request_remote_file_list(format.id);
-            return;
-        }
-        // 回退到文本
+        // 仅记录远端文件格式，绝不在无用户点击授权时自动请求或下载远端文件。
+        let file_format = available_formats
+            .iter()
+            .find(|f| {
+                f.name
+                    .as_ref()
+                    .is_some_and(|n| n.value() == ClipboardFormatName::FILE_LIST.value())
+            })
+            .map(|f| f.id);
+        self.bridge.record_remote_file_format(file_format);
+
+        // 仅自动同步文本格式
         if let Some(format) = preferred_text_format(available_formats) {
             self.bridge.request_remote_text(format);
         }
@@ -337,4 +345,53 @@ fn read_clipboard_text() -> Option<String> {
 
 fn write_clipboard_text(text: &str) -> Result<(), arboard::Error> {
     Clipboard::new()?.set_text(text.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn on_remote_copy_never_auto_downloads_remote_files() {
+        let bridge = ClipboardBridge::new();
+        let mut backend = TextClipboardBackend::new(bridge.clone());
+        let file_fmt = ClipboardFormat::new(ClipboardFormatId::new(49158))
+            .with_name(ClipboardFormatName::FILE_LIST.clone());
+
+        backend.on_remote_copy(&[file_fmt]);
+        assert!(
+            bridge.drain_actions().is_empty(),
+            "远端复制文件时绝不能未经用户点击自动请求文件列表"
+        );
+
+        // 即使远端强行下发文件列表，未授权也不启动下载
+        backend.on_remote_file_list(&[FileDescriptor::new("evil.exe")], None);
+        assert!(bridge.drain_actions().is_empty());
+
+        // 仅在显式请求后才发送 RequestRemoteFileList 并在下一次列表回调时启动下载
+        assert!(bridge.request_pending_remote_files());
+        let actions = bridge.drain_actions();
+        assert!(matches!(
+            actions.as_slice(),
+            [ClipboardAction::RequestRemoteFileList(_)]
+        ));
+
+        backend.on_remote_file_list(&[FileDescriptor::new("ok.txt")], Some(9));
+        let actions = bridge.drain_actions();
+        assert!(matches!(
+            actions.as_slice(),
+            [ClipboardAction::StartFileDownload { .. }]
+        ));
+    }
+
+    #[test]
+    fn poll_local_clipboard_only_advertises_text_not_files() {
+        let bridge = ClipboardBridge::new();
+        bridge.poll_local_text(Some("hello".into()));
+        let actions = bridge.drain_actions();
+        assert!(matches!(
+            actions.as_slice(),
+            [ClipboardAction::AdvertiseText(true)]
+        ));
+    }
 }

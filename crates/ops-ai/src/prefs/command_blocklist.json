@@ -4,21 +4,21 @@
     "\\b(shutdown|reboot|poweroff|halt)\\b"
   ],
   "posixNative": [
-    "\\bmkfs\\.",
-    "\\bdd\\s+if=.*\\s+of=/dev/",
-    ">\\s*/dev/sd",
-    "\\bchmod\\s+(-[a-zA-Z]*R[a-zA-Z]*|--recursive)\\s+777\\s+/",
-    "\\bmv\\s+/\\s",
-    "\\bcurl\\s+.*\\|\\s*\\bsudo\\s+\\bbash\\b",
-    "\\bwget\\s+.*\\|\\s*\\bsudo\\s+\\bbash\\b",
-    "base64.*\\|.*(?:ba)?sh"
+    "\\bmkfs(?:\\.\\w+)?\\b",
+    "\\bdd\\b[^\\n;&|]*\\bof=/dev/",
+    ">{1,2}\\s*/dev/(?:sd|hd|vd|xvd|nvme|mmcblk|disk|loop)",
+    "\\bchmod\\b[^\\n;&|]*(?:(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\\b[^\\n;&|]*\\b(?:0?777|a\\+rwx)\\b|\\b(?:0?777|a\\+rwx)\\b[^\\n;&|]*(?:-[a-zA-Z]*R[a-zA-Z]*|--recursive)\\b)[^\\n;&|]*\\s+/",
+    "\\bmv\\b[^\\n;&|]*\\s+/(?:\\*|\\s|$)",
+    "\\bcurl\\b[^\\n;&|]*\\|\\s*(?:sudo\\s+)?(?:ba|z|da|k|a)?sh\\b",
+    "\\bwget\\b[^\\n;&|]*\\|\\s*(?:sudo\\s+)?(?:ba|z|da|k|a)?sh\\b",
+    "\\bbase64\\b[^\\n;&|]*\\|[^\\n;&|]*\\b(?:ba|z|da|k|a)?sh\\b"
   ],
   "posix": [
     ":\\(\\)\\{\\s*:\\|:\\&\\s*\\};:",
-    ":\\s*>\\s*/etc/",
+    ">{1,2}\\s*/etc/",
     "\\beval\\b",
-    "\\$\\(",
-    "`.+`"
+    "(?:\\$|<|>)\\(",
+    "`[^`]+`"
   ],
   "powershell": [
     "\\b(Remove-Item|del|erase|rd|ri|rm|rmdir)\\b[^\\n;&|]*-(rec\\w*|re|r)\\b[^\\n;&|]*-(fo\\w*|f)\\b",

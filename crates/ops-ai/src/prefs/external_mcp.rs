@@ -418,7 +418,9 @@ mod tests {
     #[test]
     fn onboarding_prompt_depends_on_the_launcher() {
         let fallback = onboarding_prompt(None, None);
-        assert!(fallback.contains("turn on External MCP") && fallback.contains("Settings → AI → MCP"));
+        assert!(
+            fallback.contains("turn on External MCP") && fallback.contains("Settings → AI → MCP")
+        );
         let p = onboarding_prompt(Some("/l"), Some("/d"));
         assert!(
             p.contains("- Command: /l") && p.contains("OPSBATCH_EXTERNAL_MCP_DISCOVERY_FILE=/d")

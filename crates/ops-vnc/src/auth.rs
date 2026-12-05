@@ -8,6 +8,11 @@ use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use rand::Rng;
 
+/// ARD / MS-Logon DH 参数最小模数长度（128 字节 = 1024 bit），拒绝弱素数与截断参数。
+pub const MIN_DH_KEY_BYTES: usize = 128;
+/// ARD / MS-Logon DH 参数最大模数长度（1024 字节 = 8192 bit），防超大模数 DoS。
+pub const MAX_DH_KEY_BYTES: usize = 1024;
+
 /// RFB VNC authentication: DES-ECB over the 16-byte challenge, key = password (8 bytes, zero padded)
 /// with the bits of every key byte reversed.
 pub fn vnc_auth_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
@@ -46,6 +51,44 @@ fn fill_field(dst: &mut [u8], text: &str) {
     dst[n] = 0;
 }
 
+/// 严格校验 DH 参数 `(p, g, B)`，防止弱素数、退化生成元、小子群或非法公钥导致密钥可预测。
+fn validate_dh_params(hello: &ArdServerHello) -> Result<(BigUint, BigUint, BigUint)> {
+    let key_len = hello.prime.len();
+    if !(MIN_DH_KEY_BYTES..=MAX_DH_KEY_BYTES).contains(&key_len) {
+        bail!(
+            "invalid ARD DH prime length {key_len} (expected {MIN_DH_KEY_BYTES}..={MAX_DH_KEY_BYTES})"
+        );
+    }
+    if hello.server_public.len() != key_len {
+        bail!(
+            "invalid ARD DH server public key length {} (expected {key_len})",
+            hello.server_public.len()
+        );
+    }
+
+    let p = BigUint::from_bytes_be(&hello.prime);
+    if p.bits() < (MIN_DH_KEY_BYTES as u64) * 8 {
+        bail!("weak ARD DH prime bit length {}", p.bits());
+    }
+    if !p.bit(0) {
+        bail!("invalid ARD DH prime: modulus must be odd");
+    }
+
+    let one = BigUint::from(1u32);
+    let p_minus_one = &p - &one;
+    let g = BigUint::from(hello.generator);
+    if g <= one || g >= p_minus_one {
+        bail!("invalid ARD DH generator {}", hello.generator);
+    }
+
+    let server_pub = BigUint::from_bytes_be(&hello.server_public);
+    if server_pub <= one || server_pub >= p_minus_one {
+        bail!("invalid ARD DH server public key: must satisfy 1 < B < p - 1");
+    }
+
+    Ok((p, g, server_pub))
+}
+
 /// Apple ARD 认证客户端实现：返回 `(encrypted_credentials[128], client_public[keylen], aes_key[16])`。
 pub fn ard_client_response_with_key(
     hello: &ArdServerHello,
@@ -53,19 +96,28 @@ pub fn ard_client_response_with_key(
     password: &str,
 ) -> Result<(Vec<u8>, Vec<u8>, [u8; 16])> {
     let key_len = hello.prime.len();
-    if key_len == 0 || key_len != hello.server_public.len() || key_len > 1024 {
-        bail!("invalid ARD key length {key_len}");
-    }
-    let p = BigUint::from_bytes_be(&hello.prime);
-    let g = BigUint::from(hello.generator);
-    let server_pub = BigUint::from_bytes_be(&hello.server_public);
+    let (p, g, server_pub) = validate_dh_params(hello)?;
+
+    let one = BigUint::from(1u32);
+    let two = BigUint::from(2u32);
+    let p_minus_one = &p - &one;
+    let p_minus_three = &p - BigUint::from(3u32);
 
     let mut priv_bytes = vec![0u8; key_len];
     rand::rng().fill_bytes(&mut priv_bytes);
-    let private = BigUint::from_bytes_be(&priv_bytes);
+    let private = (BigUint::from_bytes_be(&priv_bytes) % &p_minus_three) + &two;
 
-    let client_public = pad_be(&g.modpow(&private, &p), key_len);
-    let shared = pad_be(&server_pub.modpow(&private, &p), key_len);
+    let client_pub_val = g.modpow(&private, &p);
+    if client_pub_val <= one || client_pub_val >= p_minus_one {
+        bail!("degenerate ARD DH client public key");
+    }
+    let shared_val = server_pub.modpow(&private, &p);
+    if shared_val <= one || shared_val >= p_minus_one {
+        bail!("degenerate ARD DH shared secret");
+    }
+
+    let client_public = pad_be(&client_pub_val, key_len);
+    let shared = pad_be(&shared_val, key_len);
     let aes_key: [u8; 16] = Md5::digest(&shared).into();
 
     let mut creds = [0u8; 128];
@@ -130,6 +182,12 @@ pub fn ard_server_decrypt(
 mod tests {
     use super::*;
 
+    fn sample_prime() -> Vec<u8> {
+        hex(
+            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff",
+        )
+    }
+
     #[test]
     fn vnc_key_bits_are_reversed() {
         assert_eq!(0b0000_0001u8.reverse_bits(), 0b1000_0000);
@@ -165,9 +223,7 @@ mod tests {
     #[test]
     fn ard_roundtrip() {
         // 128-byte (1024-bit) odd prime for the test; real servers send a 128-byte DH prime.
-        let prime = hex(
-            "ffffffffffffffffc90fdaa22168c234c4c6628b80dc1cd129024e088a67cc74020bbea63b139b22514a08798e3404ddef9519b3cd3a431b302b0a6df25f14374fe1356d6d51c245e485b576625e7ec6f44c42e9a637ed6b0bff5cb6f406b7edee386bfb5a899fa5ae9f24117c4b1fe649286651ece65381ffffffffffffffff",
-        );
+        let prime = sample_prime();
         let g = 2u16;
         let server_priv = BigUint::from_bytes_be(&[0x42; 128]);
         let server_pub = pad_be(
@@ -184,6 +240,97 @@ mod tests {
         assert_eq!(client_pub.len(), 128);
         let (u, p) = ard_server_decrypt(&prime, &server_priv, &client_pub, &enc);
         assert_eq!((u.as_str(), p.as_str()), ("alice", "p@ssw0rd"));
+    }
+
+    #[test]
+    fn ard_rejects_weak_or_degenerate_dh_parameters() {
+        let prime = sample_prime();
+        let p_int = BigUint::from_bytes_be(&prime);
+        let valid_pub = pad_be(
+            &BigUint::from(2u32).modpow(&BigUint::from(5u32), &p_int),
+            128,
+        );
+
+        // 过短的素数
+        let short = ArdServerHello {
+            generator: 2,
+            prime: vec![0xff; 64],
+            server_public: vec![0x02; 64],
+        };
+        assert!(ard_client_response(&short, "a", "b").is_err());
+
+        // 偶数模数
+        let mut even_prime = prime.clone();
+        *even_prime.last_mut().unwrap() &= !1;
+        assert!(ard_client_response(
+            &ArdServerHello {
+                generator: 2,
+                prime: even_prime,
+                server_public: valid_pub.clone(),
+            },
+            "a",
+            "b"
+        )
+        .is_err());
+
+        // 前导 0 伪装长度（实际位宽不足 1024 bit）
+        let mut padded_small = vec![0u8; 128];
+        padded_small[127] = 0x17;
+        assert!(ard_client_response(
+            &ArdServerHello {
+                generator: 2,
+                prime: padded_small,
+                server_public: valid_pub.clone(),
+            },
+            "a",
+            "b"
+        )
+        .is_err());
+
+        // 非法生成元 g=0, g=1
+        for bad_g in [0u16, 1u16] {
+            assert!(ard_client_response(
+                &ArdServerHello {
+                    generator: bad_g,
+                    prime: prime.clone(),
+                    server_public: valid_pub.clone(),
+                },
+                "a",
+                "b"
+            )
+            .is_err());
+        }
+
+        // 非法服务端公钥 B=0, B=1, B=p-1, B=p
+        for bad_b in [
+            BigUint::from(0u32),
+            BigUint::from(1u32),
+            &p_int - BigUint::from(1u32),
+            p_int.clone(),
+        ] {
+            assert!(ard_client_response(
+                &ArdServerHello {
+                    generator: 2,
+                    prime: prime.clone(),
+                    server_public: pad_be(&bad_b, 128),
+                },
+                "a",
+                "b"
+            )
+            .is_err());
+        }
+
+        // 公钥长度不匹配
+        assert!(ard_client_response(
+            &ArdServerHello {
+                generator: 2,
+                prime,
+                server_public: vec![2u8; 64],
+            },
+            "a",
+            "b"
+        )
+        .is_err());
     }
 
     #[test]

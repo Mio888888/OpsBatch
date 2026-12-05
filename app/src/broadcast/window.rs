@@ -56,6 +56,15 @@ impl BatchTerminalWindow {
     }
 
     pub fn new(host_ids: Vec<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let weak_quit = cx.entity().downgrade();
+        let hook_id = crate::app::register_quit_hook(
+            move |cx| {
+                let _ = weak_quit.update(cx, |this, _| this.disconnect_all());
+            },
+            cx,
+        );
+        cx.on_release(move |_, cx| crate::app::unregister_quit_hook(hook_id, cx))
+            .detach();
         let ctx = crate::services::ctx(cx);
         let choices = vec![
             Choice::new("0", t!("batchTerminal.auto")),
@@ -351,11 +360,10 @@ impl BatchTerminalWindow {
     }
 }
 
-impl Drop for BatchTerminalWindow {
-    fn drop(&mut self) {
-        // Closing the window hangs up every session it opened.
-        for s in &self.sessions {
-            if let Some(sid) = s.session_id.clone() {
+impl BatchTerminalWindow {
+    fn disconnect_all(&mut self) {
+        for s in &mut self.sessions {
+            if let Some(sid) = s.session_id.take() {
                 let ctx = self.ctx.clone();
                 let host = s.host.id.clone();
                 ops_core::rt::spawn(async move {
@@ -365,6 +373,13 @@ impl Drop for BatchTerminalWindow {
                 });
             }
         }
+    }
+}
+
+impl Drop for BatchTerminalWindow {
+    fn drop(&mut self) {
+        // Closing the window hangs up every session it opened.
+        self.disconnect_all();
     }
 }
 

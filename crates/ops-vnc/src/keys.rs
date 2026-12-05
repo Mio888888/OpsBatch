@@ -300,15 +300,7 @@ mod tests {
     fn text_converts_to_keysyms_with_newlines_tabs_and_unicode() {
         assert_eq!(
             keysyms_for_text("a\t中\r\nb\x07\rc"),
-            vec![
-                0x61,
-                XK_TAB,
-                0x0100_4e2d,
-                XK_RETURN,
-                0x62,
-                XK_RETURN,
-                0x63
-            ]
+            vec![0x61, XK_TAB, 0x0100_4e2d, XK_RETURN, 0x62, XK_RETURN, 0x63]
         );
     }
 }

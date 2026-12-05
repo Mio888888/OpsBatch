@@ -5,9 +5,13 @@ members = [
     "crates/*",
     "spikes/*",
 ]
+default-members = [
+    "app",
+    "crates/*",
+]
 
 [workspace.package]
-version = "1.0.4"
+version = "1.1.0"
 edition = "2021"
 license = "AGPL-3.0-only"
 authors = ["mio"]
@@ -25,6 +29,7 @@ ops-terminal = { path = "crates/ops-terminal" }
 ops-rdp = { path = "crates/ops-rdp" }
 ops-vnc = { path = "crates/ops-vnc" }
 ops-library = { path = "crates/ops-library" }
+ops-cloud = { path = "crates/ops-cloud" }
 ops-ai = { path = "crates/ops-ai" }
 ops-workflow = { path = "crates/ops-workflow" }
 ops-i18n = { path = "crates/ops-i18n" }
@@ -32,7 +37,7 @@ ops-i18n = { path = "crates/ops-i18n" }
 # Same versions as OpsBatch/src-tauri/Cargo.toml
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "io-util", "io-std", "fs", "process", "signal"] }
 anyhow = "1"
 thiserror = "1"
 uuid = { version = "1", features = ["v4"] }
@@ -48,10 +53,19 @@ env_logger = "0.11"
 
 [profile.dev]
 # gpui is slow in pure debug; keep our code debuggable but optimize deps.
+# 仅保留行号表以支持 panic/backtrace 定位，大幅减少 DWARF 体积、链接内存占用与编译耗时。
 opt-level = 0
+debug = "line-tables-only"
 
 [profile.dev.package."*"]
+# 第三方与 vendored 依赖关闭调试符号，显著缩小 .rlib/.o 体积并提升 sccache 命中容量。
 opt-level = 2
+debug = false
+
+[profile.dev.build-override]
+# 构建脚本与过程宏关闭调试符号以加快编译并省内存。
+opt-level = 0
+debug = false
 
 [profile.release]
 lto = "thin"
@@ -67,3 +81,5 @@ gpui-component = { path = "vendor/gpui-component-0.8.0" }
 picky = { path = "vendor/picky-7.0.0-rc.23" }
 picky-krb = { path = "vendor/picky-krb-0.12.3" }
 sspi = { path = "vendor/sspi-0.21.0" }
+# 0.1.6 patched with an opaque inhabited `Class` type to fix Rust future-incompat warning (issue #74840).
+block = { path = "vendor/block-0.1.6" }

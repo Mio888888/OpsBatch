@@ -18,6 +18,14 @@ pub fn event_delay_ms(prev_time: f64, next_time: f64, speed: f32) -> u64 {
     (((next_time - prev_time) * 1000.0 / speed as f64).max(10.0)) as u64
 }
 
+struct CachedAnsi {
+    load_seq: u64,
+    position: usize,
+    output_len: usize,
+    text: String,
+    runs: Vec<(std::ops::Range<usize>, HighlightStyle)>,
+}
+
 pub struct AsciinemaPlayer {
     history_id: String,
     recordings: Vec<RecordingMeta>,
@@ -31,6 +39,7 @@ pub struct AsciinemaPlayer {
     speed_select: Entity<ChoiceSelect>,
     play_task: Option<Task<()>>,
     load_seq: u64,
+    ansi_cache: Option<CachedAnsi>,
     _subs: Vec<Subscription>,
 }
 
@@ -76,6 +85,7 @@ impl AsciinemaPlayer {
             speed_select,
             play_task: None,
             load_seq: 0,
+            ansi_cache: None,
             _subs: subs,
         };
         this.load_list(window, cx);
@@ -102,15 +112,13 @@ impl AsciinemaPlayer {
     }
 
     fn load_list(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let (ctx, id) = (crate::services::ctx(cx), self.history_id.clone());
+        let (core, id) = (crate::services::core(cx), self.history_id.clone());
         cx.spawn_in(window, async move |this, cx| {
             let list =
-                ops_core::rt::run(
-                    async move { ops_core::asciinema::list_recordings(&ctx.core, id) },
-                )
-                .await
-                .and_then(|r| r)
-                .unwrap_or_default();
+                ops_core::rt::run(async move { ops_core::asciinema::list_recordings(&core, id) })
+                    .await
+                    .and_then(|r| r)
+                    .unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
                 this.recordings = list;
                 if let Some(first) = this.recordings.first().cloned() {
@@ -154,14 +162,14 @@ impl AsciinemaPlayer {
         self.load_seq += 1;
         let seq = self.load_seq;
         cx.notify();
-        let (ctx, id, host) = (
-            crate::services::ctx(cx),
+        let (core, id, host) = (
+            crate::services::core(cx),
             self.history_id.clone(),
             host_id.to_string(),
         );
         cx.spawn_in(window, async move |this, cx| {
             let rec = ops_core::rt::run(async move {
-                ops_core::asciinema::read_asciinema_recording(&ctx.core, id, host)
+                ops_core::asciinema::read_asciinema_recording(&core, id, host)
             })
             .await
             .and_then(|r| r);
@@ -251,20 +259,37 @@ impl Render for AsciinemaPlayer {
         } else {
             self.position as f32 / total as f32
         };
-        let ansi = crate::ansi::parse(&self.output);
-        let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = ansi
-            .spans
-            .iter()
-            .map(|(r, c)| {
-                (
-                    r.clone(),
-                    HighlightStyle {
-                        color: Some(rgb(*c).into()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
+        let needs_parse = self.ansi_cache.as_ref().is_none_or(|c| {
+            c.load_seq != self.load_seq
+                || c.position != self.position
+                || c.output_len != self.output.len()
+        });
+        if needs_parse {
+            let ansi = crate::ansi::parse(&self.output);
+            let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = ansi
+                .spans
+                .into_iter()
+                .map(|(r, c)| {
+                    (
+                        r,
+                        HighlightStyle {
+                            color: Some(rgb(c).into()),
+                            ..Default::default()
+                        },
+                    )
+                })
+                .collect();
+            self.ansi_cache = Some(CachedAnsi {
+                load_seq: self.load_seq,
+                position: self.position,
+                output_len: self.output.len(),
+                text: ansi.text,
+                runs,
+            });
+        }
+        let cached = self.ansi_cache.as_ref().expect("ansi cache populated");
+        let ansi_text = cached.text.clone();
+        let runs = cached.runs.clone();
         let body: AnyElement =
             if self.loading {
                 div()
@@ -296,7 +321,7 @@ impl Render for AsciinemaPlayer {
                             .rounded(px(8.))
                             .bg(rgb(0x1e1e1e))
                             .text_color(rgb(0xd4d4d4))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(13.))
                             .child(if self.output.is_empty() {
                                 StyledText::new(if self.playing {
@@ -305,7 +330,7 @@ impl Render for AsciinemaPlayer {
                                     "▶".to_string()
                                 })
                             } else {
-                                StyledText::new(ansi.text.clone()).with_highlights(runs)
+                                StyledText::new(ansi_text).with_highlights(runs)
                             }),
                     )
                     .child(

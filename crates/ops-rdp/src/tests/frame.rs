@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use super::super::frame::{
-    build_frame_message, build_frame_payload, build_region_frame_message, FramePacer,
-    FRAME_HEADER_LEN,
+    build_frame_message, build_frame_payload, build_region_frame_message,
+    build_region_frame_message_owned, FramePacer, FRAME_HEADER_LEN,
 };
 use super::super::types::{RdpBitmapFrame, RectRegion};
 
@@ -193,4 +193,44 @@ fn frame_pacer_merges_nearby_dirty_regions() {
 
     assert_eq!(flushed.regions, vec![RectRegion::new(10, 10, 16, 16)]);
     assert_eq!(flushed.coalesced_updates, 2);
+}
+
+#[test]
+fn owned_region_frame_reuses_reserved_header_capacity() {
+    let mut rgba = Vec::with_capacity(FRAME_HEADER_LEN + 8);
+    rgba.extend_from_slice(&[1, 2, 3, 255, 4, 5, 6, 255]);
+    let ptr_before = rgba.as_ptr();
+    let frame = RdpBitmapFrame {
+        session_id: "rdp-test".to_string(),
+        surface_id: 1,
+        width: 1280,
+        height: 720,
+        x: 10,
+        y: 20,
+        region_width: 2,
+        region_height: 1,
+        rgba,
+    };
+    let msg = build_region_frame_message_owned(frame).unwrap();
+    assert_eq!(msg.as_ptr(), ptr_before, "应复用预留容量，不触发二次堆分配");
+    assert_eq!(&msg[FRAME_HEADER_LEN..], &[1, 2, 3, 255, 4, 5, 6, 255]);
+}
+
+#[test]
+fn frame_pacer_reset_clears_pending_regions() {
+    let start = tokio::time::Instant::now();
+    let mut pacer = FramePacer::new(Duration::from_millis(16));
+    assert!(pacer.queue(RectRegion::new(0, 0, 8, 8), start).is_some());
+    assert!(pacer
+        .queue(
+            RectRegion::new(10, 10, 8, 8),
+            start + Duration::from_millis(2)
+        )
+        .is_none());
+    assert!(pacer.next_deadline().is_some());
+    pacer.reset();
+    assert_eq!(pacer.next_deadline(), None);
+    assert!(pacer
+        .flush_pending(start + Duration::from_millis(20))
+        .is_none());
 }

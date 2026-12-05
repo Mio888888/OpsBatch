@@ -81,7 +81,17 @@ fn typing_in_one_pane_reaches_every_connected_host_and_failed_hosts_can_retry(
         );
     })
     .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    wait_until(cx, "connected ssh prompts ready", |cx| {
+        cx.update(|cx| {
+            let s = win.read(cx).sessions();
+            [0usize, 1].iter().all(|i| {
+                s[*i]
+                    .pane
+                    .as_ref()
+                    .is_some_and(|p| !p.read(cx).screen_text().trim().is_empty())
+            })
+        })
+    });
     cx.run_until_parked();
 
     // Type into the first pane: both connected hosts run it.

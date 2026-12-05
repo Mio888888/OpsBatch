@@ -18,8 +18,7 @@ pub struct DataSection {
 
 impl DataSection {
     pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let shown = crate::services::ctx(cx)
-            .core
+        let shown = crate::services::core(cx)
             .data_dir()
             .join("opsbatch.db")
             .display()
@@ -35,10 +34,10 @@ impl DataSection {
 
     /// Copy the database to `destination` and report the result with a toast.
     pub fn export_to(&mut self, destination: String, window: &mut Window, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |_, cx| {
             let r = ops_core::rt::run(async move {
-                ops_core::settings::export_database_backup(&ctx.core, destination).await
+                ops_core::settings::export_database_backup(&core, destination).await
             })
             .await
             .and_then(|r| r);

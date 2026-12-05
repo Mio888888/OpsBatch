@@ -21,10 +21,15 @@ pub struct AppEvent {
 
 impl AppEvent {
     pub fn new(topic: impl Into<String>, payload: impl Serialize) -> Self {
-        Self {
-            topic: topic.into(),
-            payload: serde_json::to_value(payload).unwrap_or(Value::Null),
-        }
+        let topic = topic.into();
+        let payload = match serde_json::to_value(payload) {
+            Ok(v) => v,
+            Err(e) => {
+                log::warn!("AppEvent serialization failed for topic '{topic}': {e}");
+                Value::Null
+            }
+        };
+        Self { topic, payload }
     }
 
     /// Deserialize the payload.
@@ -59,6 +64,15 @@ impl EventBus {
     }
 
     pub fn publish(&self, topic: impl Into<String>, payload: impl Serialize) {
+        let topic = topic.into();
+        // Prune dead subscribers and short-circuit serialization when nobody listens.
+        {
+            let mut subs = self.subs.lock();
+            subs.retain(|s| !s.tx.is_disconnected());
+            if !subs.iter().any(|s| s.matches(&topic)) {
+                return;
+            }
+        }
         let event = Arc::new(AppEvent::new(topic, payload));
         let mut subs = self.subs.lock();
         subs.retain(|s| {
@@ -80,11 +94,19 @@ impl EventBus {
     }
 }
 
+const TERMINAL_STREAM_CAPACITY: usize = 4096;
+const MAX_CLOSED_UNCLAIMED_AGE_SECS: u64 = 120;
+
+struct StreamEntry {
+    tx: Option<flume::Sender<String>>,
+    rx: Option<flume::Receiver<String>>,
+    closed_at: Option<std::time::Instant>,
+}
+
 /// Terminal session output. `""` (empty string) means the session is closed, like the Tauri event did.
 #[derive(Clone, Default)]
 pub struct TerminalStreams {
-    senders: Arc<DashMap<String, flume::Sender<String>>>,
-    receivers: Arc<DashMap<String, flume::Receiver<String>>>,
+    streams: Arc<DashMap<String, StreamEntry>>,
 }
 
 impl TerminalStreams {
@@ -92,37 +114,74 @@ impl TerminalStreams {
         Self::default()
     }
 
+    fn prune_stale_unclaimed(&self) {
+        let now = std::time::Instant::now();
+        self.streams.retain(|_, entry| {
+            !entry.closed_at.is_some_and(|t| {
+                entry.rx.is_some()
+                    && now.saturating_duration_since(t).as_secs() >= MAX_CLOSED_UNCLAIMED_AGE_SECS
+            })
+        });
+    }
+
     /// Called by the backend when a session is created.
     pub fn open(&self, session_id: &str) {
-        if self.senders.contains_key(session_id) {
-            return; // idempotent: the backend may open eagerly and again from the output pump
-        }
-        let (tx, rx) = flume::unbounded();
-        self.senders.insert(session_id.to_string(), tx);
-        self.receivers.insert(session_id.to_string(), rx);
+        self.prune_stale_unclaimed();
+        self.streams
+            .entry(session_id.to_string())
+            .or_insert_with(|| {
+                let (tx, rx) = flume::bounded(TERMINAL_STREAM_CAPACITY);
+                StreamEntry {
+                    tx: Some(tx),
+                    rx: Some(rx),
+                    closed_at: None,
+                }
+            });
     }
 
     pub fn emit(&self, session_id: &str, data: String) {
-        if let Some(tx) = self.senders.get(session_id) {
-            let _ = tx.send(data);
+        let tx = self.streams.get(session_id).and_then(|e| e.tx.clone());
+        if let Some(tx) = tx {
+            if data.is_empty() {
+                let _ = tx.try_send(data);
+            } else if let Err(flume::TrySendError::Full(_)) = tx.try_send(data) {
+                // Drop newest chunk on extreme backpressure rather than OOMing the process.
+            }
         }
     }
 
     /// Called by the view; each session can be claimed once.
     pub fn take(&self, session_id: &str) -> Option<flume::Receiver<String>> {
-        self.receivers.remove(session_id).map(|(_, rx)| rx)
+        match self.streams.entry(session_id.to_string()) {
+            dashmap::mapref::entry::Entry::Occupied(mut occ) => {
+                let rx = occ.get_mut().rx.take();
+                if occ.get().tx.is_none() {
+                    occ.remove();
+                }
+                rx
+            }
+            dashmap::mapref::entry::Entry::Vacant(_) => None,
+        }
     }
 
     /// Forget a stream nobody will read (failed connects).
     pub fn discard(&self, session_id: &str) {
-        self.senders.remove(session_id);
-        self.receivers.remove(session_id);
+        self.streams.remove(session_id);
     }
 
     pub fn close(&self, session_id: &str) {
-        self.emit(session_id, String::new());
-        self.senders.remove(session_id);
-        // An unclaimed receiver is kept until taken so the close marker and buffered output stay readable.
+        if let dashmap::mapref::entry::Entry::Occupied(mut occ) =
+            self.streams.entry(session_id.to_string())
+        {
+            if let Some(tx) = occ.get_mut().tx.take() {
+                let _ = tx.try_send(String::new());
+            }
+            if occ.get().rx.is_none() {
+                occ.remove();
+            } else {
+                occ.get_mut().closed_at = Some(std::time::Instant::now());
+            }
+        }
     }
 }
 

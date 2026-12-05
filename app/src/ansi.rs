@@ -72,7 +72,11 @@ pub fn parse(input: &str) -> Ansi {
                     };
                     span_start = text.len();
                 }
-                i = j + 1;
+                i = if (0x40..=0x7e).contains(&b[j]) {
+                    j + 1
+                } else {
+                    j
+                };
             }
             0x1b if i + 1 < b.len() && b[i + 1] == b']' => {
                 // OSC ... BEL or ESC \
@@ -139,8 +143,17 @@ mod tests {
 
     #[test]
     fn truncated_sequences_do_not_panic() {
-        for s in ["\x1b", "\x1b[", "\x1b[3", "x\x1b[31", "\x1b]0;unfinished"] {
+        for s in [
+            "\x1b",
+            "\x1b[",
+            "\x1b[3",
+            "x\x1b[31",
+            "\x1b]0;unfinished",
+            "\x1b[中",
+            "\x1b[31中",
+        ] {
             let _ = parse(s);
         }
+        assert_eq!(parse("\x1b[中").text, "中");
     }
 }

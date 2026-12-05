@@ -10,13 +10,15 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{oneshot, watch};
+use tokio::sync::{oneshot, watch, Semaphore};
 
 pub const SERVER_NAME: &str = "opsbatch-external";
 pub const PROTOCOL_VERSION: &str = "2025-03-26";
 /// A tool call waits this long for the app (an approval can take a while).
 pub const CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const MAX_BODY: usize = 4 * 1024 * 1024;
+const MAX_CONCURRENT_CONNECTIONS: usize = 64;
+const MAX_BATCH_SIZE: usize = 32;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToolOutcome {
@@ -380,6 +382,56 @@ fn build_tool_definitions() -> Vec<Value> {
                 "run_id": {"type": "string", "description": "The run_id returned by vault_run_script."}
             }, "required": ["run_id"], "additionalProperties": false}
         }),
+        json!({
+            "name": "cloud_list_accounts",
+            "description": "列出 OpsBatch 中已配置的全部多云账号信息（返回已脱敏的 CloudAccount 列表，绝不包含任何密钥、Token 或私钥）。只读操作。",
+            "inputSchema": {"type": "object", "properties": {}, "additionalProperties": false}
+        }),
+        json!({
+            "name": "cloud_list_instances",
+            "description": "查询本地缓存的多云实例列表，支持按可选参数 account_id、region、status 与关键词 query 过滤（仅读取本地缓存，绝不包含密钥）。只读操作。",
+            "inputSchema": {"type": "object", "properties": {
+                "account_id": {"type": "string", "description": "可选：来自 cloud_list_accounts 的云账号 id。"},
+                "region": {"type": "string", "description": "可选：区域 ID，例如 cn-hangzhou、us-east-1。"},
+                "status": {"type": "string", "description": "可选：实例状态过滤（大小写不敏感），例如 running、stopped。"},
+                "query": {"type": "string", "description": "可选：关键词过滤，匹配实例名称、实例 ID、公网/内网 IP、账号名或区域（大小写不敏感）。"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000, "description": "可选：最大返回条数（默认 200，上限 1000）。"}
+            }, "additionalProperties": false}
+        }),
+        json!({
+            "name": "cloud_instance_action",
+            "description": "对指定云账号区域内的一台或多台云实例执行生命周期操作（开机 start、关机 stop、重启 reboot）。受权限模式与审批流程管控；若账号开启只读保护（read_only），将强制拦截并写入 source=\"ai\" 的 blocked 审计记录。",
+            "inputSchema": {"type": "object", "properties": {
+                "account_id": {"type": "string", "description": "来自 cloud_list_accounts 的云账号 id。"},
+                "region": {"type": "string", "description": "实例所属云区域 ID，例如 cn-hangzhou、us-east-1。"},
+                "instance_ids": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "minItems": 1,
+                    "description": "需要执行操作的云实例 ID 列表（至少 1 个）。"
+                },
+                "action": {
+                    "type": "string",
+                    "enum": ["start", "stop", "reboot"],
+                    "description": "生命周期动作：start（开机）、stop（关机）、reboot（重启）。"
+                },
+                "kind": {
+                    "type": "string",
+                    "enum": ["vm", "lighthouse", "swas"],
+                    "description": "可选：实例产品类型，默认 vm（支持 vm、lighthouse、swas）。"
+                }
+            }, "required": ["account_id", "region", "instance_ids", "action"], "additionalProperties": false}
+        }),
+        json!({
+            "name": "cloud_create_snapshot",
+            "description": "为指定云账号区域内的云盘创建快照。受权限模式与审批流程管控；若账号开启只读保护（read_only），将强制拦截并写入 source=\"ai\" 的 blocked 审计记录。",
+            "inputSchema": {"type": "object", "properties": {
+                "account_id": {"type": "string", "description": "来自 cloud_list_accounts 的云账号 id。"},
+                "region": {"type": "string", "description": "云盘所属云区域 ID，例如 cn-hangzhou、us-east-1。"},
+                "disk_id": {"type": "string", "description": "需要创建快照的云盘 ID（例如 d-xxx、vol-xxx）。"},
+                "name": {"type": "string", "description": "可选：快照名称或备注；未填写时自动生成 ai-YYYYMMDD-HHMMSS。"}
+            }, "required": ["account_id", "region", "disk_id"], "additionalProperties": false}
+        }),
     ]
 }
 
@@ -538,7 +590,11 @@ async fn write_response(stream: &mut TcpStream, status: u16, reason: &str, body:
 }
 
 /// Compares in constant time so a wrong token leaks nothing through timing.
+/// Rejects empty tokens so misconfigured bridges can never accept unauthenticated traffic.
 fn token_matches(given: &str, expected: &str) -> bool {
+    if given.is_empty() || expected.is_empty() {
+        return false;
+    }
     let (a, b) = (given.as_bytes(), expected.as_bytes());
     let mut diff = (a.len() != b.len()) as u8;
     for i in 0..a.len().max(b.len()) {
@@ -649,6 +705,23 @@ async fn serve_connection(
     };
     let answer = match &message {
         Value::Array(items) => {
+            if items.is_empty() || items.len() > MAX_BATCH_SIZE {
+                return write_response(
+                    &mut stream,
+                    400,
+                    "Bad Request",
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": Value::Null,
+                        "error": {
+                            "code": -32600,
+                            "message": format!("Invalid Request: batch size must be between 1 and {MAX_BATCH_SIZE}")
+                        }
+                    })
+                    .to_string(),
+                )
+                .await;
+            }
             let mut out = Vec::new();
             for m in items {
                 if let Some(r) = handle_rpc(m, &calls).await {
@@ -690,6 +763,9 @@ pub async fn start(
     token: String,
     calls: flume::Sender<BridgeCall>,
 ) -> Result<BridgeHandle, String> {
+    if token.trim().is_empty() {
+        return Err("empty_token".to_string());
+    }
     let ip: std::net::IpAddr = listen_address
         .trim()
         .parse()
@@ -706,13 +782,34 @@ pub async fn start(
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
     let (shutdown, mut stop) = watch::channel(false);
     let token = Arc::new(token);
+    let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
     tokio::spawn(async move {
         loop {
             tokio::select! {
                 _ = stop.changed() => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    tokio::spawn(serve_connection(stream, token.clone(), calls.clone()));
+                    let Ok((mut stream, _)) = accepted else { continue };
+                    match limiter.clone().try_acquire_owned() {
+                        Ok(permit) => {
+                            let token = token.clone();
+                            let calls = calls.clone();
+                            tokio::spawn(async move {
+                                let _permit = permit;
+                                serve_connection(stream, token, calls).await;
+                            });
+                        }
+                        Err(_) => {
+                            tokio::spawn(async move {
+                                write_response(
+                                    &mut stream,
+                                    503,
+                                    "Service Unavailable",
+                                    r#"{"error":"too many concurrent connections"}"#,
+                                )
+                                .await;
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -746,7 +843,13 @@ pub fn write_discovery(
     token: &str,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
+        let existed = dir.exists();
         std::fs::create_dir_all(dir)?;
+        #[cfg(unix)]
+        if !existed {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+        }
     }
     let host = if addr.ip().is_unspecified() {
         "127.0.0.1".to_string()
@@ -755,12 +858,25 @@ pub fn write_discovery(
     } else {
         addr.ip().to_string()
     };
-    let body = json!({"url": format!("http://{host}:{}/mcp", addr.port()), "token": token, "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION")});
-    let tmp = path.with_extension("json.tmp");
-    {
+    let body = json!({
+        "url": format!("http://{host}:{}/mcp", addr.port()),
+        "token": token,
+        "pid": std::process::id(),
+        "version": env!("CARGO_PKG_VERSION")
+    });
+    let base_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("discovery.json");
+    let tmp = path.with_file_name(format!(
+        ".{base_name}.{}.{}.tmp",
+        std::process::id(),
+        uuid::Uuid::new_v4().simple()
+    ));
+    let write_result = (|| -> std::io::Result<()> {
         use std::io::Write as _;
         let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
+        options.write(true).create_new(true);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -768,12 +884,56 @@ pub fn write_discovery(
         }
         let mut file = options.open(&tmp)?;
         file.write_all(body.to_string().as_bytes())?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(err) = write_result {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
     }
-    std::fs::rename(&tmp, path)
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
 }
 
 pub fn remove_discovery(path: &std::path::Path) {
     let _ = std::fs::remove_file(path);
+}
+
+fn validate_discovery_url(url: &str) -> Result<(), String> {
+    if url.chars().any(|c| c.is_control() || c.is_whitespace()) || url.contains('@') {
+        return Err("The discovery file url is invalid".into());
+    }
+    let rest = url
+        .strip_prefix("http://")
+        .ok_or("The discovery file url must use http://")?;
+    let (authority, path) = rest
+        .split_once('/')
+        .ok_or("The discovery file url has an invalid path")?;
+    if path != "mcp" {
+        return Err("The discovery file url path must be /mcp".into());
+    }
+    let (host, port_str) = if let Some(inner) = authority.strip_prefix('[') {
+        inner
+            .split_once("]:")
+            .ok_or("The discovery file url has an invalid IPv6 host:port")?
+    } else {
+        authority
+            .rsplit_once(':')
+            .ok_or("The discovery file url must include a port")?
+    };
+    if !matches!(host, "127.0.0.1" | "localhost" | "::1") {
+        return Err("The discovery file url must point to localhost".into());
+    }
+    let port: u16 = port_str
+        .parse()
+        .map_err(|_| "The discovery file url has an invalid port")?;
+    if port == 0 {
+        return Err("The discovery file url port must be non-zero".into());
+    }
+    Ok(())
 }
 
 pub fn read_discovery(path: &std::path::Path) -> Result<Discovery, String> {
@@ -785,8 +945,60 @@ pub fn read_discovery(path: &std::path::Path) -> Result<Discovery, String> {
         .filter(|u| !u.is_empty())
         .ok_or("The discovery file has no url")?
         .to_string();
-    let token = v["token"].as_str().unwrap_or("").to_string();
+    validate_discovery_url(&url)?;
+    let token = v["token"]
+        .as_str()
+        .filter(|t| !t.trim().is_empty() && !t.chars().any(|c| c.is_control()))
+        .ok_or("The discovery file has an invalid token")?
+        .to_string();
     Ok(Discovery { url, token })
+}
+
+enum StdioLine {
+    Eof,
+    Line(String),
+    TooLarge,
+}
+
+fn read_bounded_stdio_line<R: std::io::BufRead>(
+    input: &mut R,
+    max_bytes: usize,
+) -> std::io::Result<StdioLine> {
+    let mut buf = Vec::new();
+    let mut exceeded = false;
+    loop {
+        let available = input.fill_buf()?;
+        if available.is_empty() {
+            if exceeded {
+                return Ok(StdioLine::TooLarge);
+            }
+            if buf.is_empty() {
+                return Ok(StdioLine::Eof);
+            }
+            break;
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if !exceeded && buf.len().saturating_add(take) <= max_bytes {
+                buf.extend_from_slice(&available[..take]);
+            } else {
+                exceeded = true;
+            }
+            input.consume(take);
+            if exceeded {
+                return Ok(StdioLine::TooLarge);
+            }
+            break;
+        }
+        let len = available.len();
+        if !exceeded && buf.len().saturating_add(len) <= max_bytes {
+            buf.extend_from_slice(available);
+        } else {
+            exceeded = true;
+        }
+        input.consume(len);
+    }
+    Ok(StdioLine::Line(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 /// The stdio MCP transport: newline-delimited JSON-RPC on `input` / `output`, each message forwarded to the running
@@ -794,30 +1006,79 @@ pub fn read_discovery(path: &std::path::Path) -> Result<Discovery, String> {
 /// as JSON-RPC errors so the client sees why instead of hanging.
 pub fn run_stdio_proxy<R: std::io::BufRead, W: std::io::Write>(
     discovery: &std::path::Path,
-    input: R,
+    mut input: R,
     output: &mut W,
 ) -> std::io::Result<()> {
     let client = reqwest::blocking::Client::builder()
         .timeout(CALL_TIMEOUT + Duration::from_secs(30))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(std::io::Error::other)?;
-    for line in input.lines() {
-        let line = line?;
+    loop {
+        let line = match read_bounded_stdio_line(&mut input, MAX_BODY)? {
+            StdioLine::Eof => break,
+            StdioLine::TooLarge => {
+                writeln!(
+                    output,
+                    "{}",
+                    json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32600, "message": "Request line exceeds maximum size"}})
+                )?;
+                output.flush()?;
+                continue;
+            }
+            StdioLine::Line(line) => line,
+        };
         let text = line.trim();
         if text.is_empty() {
             continue;
         }
-        let parsed: Option<Value> = serde_json::from_str(text).ok();
-        let id = parsed.as_ref().and_then(|v| v.get("id")).cloned();
-        let fail = |output: &mut W, message: String| -> std::io::Result<()> {
-            // notifications have no id and get no answer
-            match &id {
-                Some(id) => writeln!(
+        let parsed: Value = match serde_json::from_str(text) {
+            Ok(v @ (Value::Object(_) | Value::Array(_))) => v,
+            _ => {
+                writeln!(
                     output,
                     "{}",
-                    json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
-                ),
-                None => Ok(()),
+                    json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32700, "message": "Parse error"}})
+                )?;
+                output.flush()?;
+                continue;
+            }
+        };
+        let fail = |output: &mut W, message: String| -> std::io::Result<()> {
+            match &parsed {
+                Value::Object(map) => {
+                    // notifications have no id and get no answer
+                    if let Some(id) = map.get("id") {
+                        writeln!(
+                            output,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
+                        )?;
+                    }
+                    Ok(())
+                }
+                Value::Array(items) => {
+                    if items.is_empty() {
+                        return writeln!(
+                            output,
+                            "{}",
+                            json!({"jsonrpc": "2.0", "id": Value::Null, "error": {"code": -32600, "message": message}})
+                        );
+                    }
+                    let responses: Vec<Value> = items
+                        .iter()
+                        .filter_map(|item| {
+                            item.get("id").map(|id| {
+                                json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32000, "message": message}})
+                            })
+                        })
+                        .collect();
+                    if !responses.is_empty() {
+                        writeln!(output, "{}", Value::Array(responses))?;
+                    }
+                    Ok(())
+                }
+                _ => Ok(()),
             }
         };
         let found = match read_discovery(discovery) {
@@ -845,7 +1106,16 @@ pub fn run_stdio_proxy<R: std::io::BufRead, W: std::io::Write>(
                 }
             }
             Ok(r) if r.status().as_u16() == 401 => fail(output, "OpsBatch refused the token. Restart your MCP client so it reads the new discovery file.".into())?,
-            Ok(r) => fail(output, format!("OpsBatch answered HTTP {}.", r.status()))?,
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().unwrap_or_default();
+                let trimmed = body.trim();
+                if !trimmed.is_empty() && serde_json::from_str::<Value>(trimmed).is_ok() {
+                    writeln!(output, "{}", trimmed.replace('\n', " "))?;
+                } else {
+                    fail(output, format!("OpsBatch answered HTTP {}.", status))?;
+                }
+            }
             Err(_) => fail(output, "Could not reach OpsBatch. Is it running with External MCP switched on?".into())?,
         }
         output.flush()?;
@@ -902,6 +1172,7 @@ mod tests {
         assert!(!token_matches("abd", "abc"));
         assert!(!token_matches("ab", "abc"));
         assert!(!token_matches("", "abc"));
+        assert!(!token_matches("", ""));
         assert!(origin_allowed(None));
         assert!(origin_allowed(Some("http://localhost:3000")));
         assert!(origin_allowed(Some("http://127.0.0.1")));
@@ -931,10 +1202,70 @@ mod tests {
         assert!(names
             .iter()
             .all(|n| n.chars().all(|c| c.is_ascii_lowercase() || c == '_')));
-        assert_eq!(names.len(), 37);
+        assert_eq!(names.len(), 41);
         assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"
             && t["description"].as_str().is_some_and(|d| !d.is_empty())));
         assert_eq!(tools[3]["inputSchema"]["required"][0], "command");
+    }
+
+    #[test]
+    fn cloud_tools_define_strict_schemas() {
+        let tools = tool_definitions();
+        let find = |name: &str| -> &Value {
+            tools
+                .iter()
+                .find(|t| t["name"] == name)
+                .unwrap_or_else(|| panic!("缺少工具定义: {name}"))
+        };
+
+        let list_accounts = find("cloud_list_accounts");
+        assert_eq!(list_accounts["inputSchema"]["additionalProperties"], false);
+        assert_eq!(list_accounts["inputSchema"]["properties"], json!({}));
+
+        let list_instances = find("cloud_list_instances");
+        assert_eq!(list_instances["inputSchema"]["additionalProperties"], false);
+        for key in ["account_id", "region", "status", "query"] {
+            assert_eq!(
+                list_instances["inputSchema"]["properties"][key]["type"],
+                "string"
+            );
+        }
+
+        let instance_action = find("cloud_instance_action");
+        assert_eq!(
+            instance_action["inputSchema"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            instance_action["inputSchema"]["required"],
+            json!(["account_id", "region", "instance_ids", "action"])
+        );
+        assert_eq!(
+            instance_action["inputSchema"]["properties"]["action"]["enum"],
+            json!(["start", "stop", "reboot"])
+        );
+        assert_eq!(
+            instance_action["inputSchema"]["properties"]["kind"]["enum"],
+            json!(["vm", "lighthouse", "swas"])
+        );
+        assert_eq!(
+            instance_action["inputSchema"]["properties"]["instance_ids"]["minItems"],
+            1
+        );
+
+        let create_snapshot = find("cloud_create_snapshot");
+        assert_eq!(
+            create_snapshot["inputSchema"]["additionalProperties"],
+            false
+        );
+        assert_eq!(
+            create_snapshot["inputSchema"]["required"],
+            json!(["account_id", "region", "disk_id"])
+        );
+        assert_eq!(
+            create_snapshot["inputSchema"]["properties"]["name"]["type"],
+            "string"
+        );
     }
 
     #[tokio::test]
@@ -1209,5 +1540,79 @@ mod tests {
             TcpStream::connect(("127.0.0.1", port)).await.is_err()
                 || start("127.0.0.1", port, "t".into(), tx).await.is_ok()
         );
+    }
+
+    #[tokio::test]
+    async fn empty_token_oversized_batch_and_bad_discovery_are_rejected() {
+        let (tx, _rx) = flume::unbounded();
+        assert_eq!(
+            start("127.0.0.1", 0, "   ".into(), tx.clone())
+                .await
+                .err()
+                .as_deref(),
+            Some("empty_token")
+        );
+
+        let h = start("127.0.0.1", 0, "tok".into(), tx).await.unwrap();
+        let big_batch = Value::Array(
+            (0..=MAX_BATCH_SIZE)
+                .map(|i| json!({"jsonrpc": "2.0", "id": i, "method": "ping"}))
+                .collect(),
+        );
+        let (status, resp) = rpc(h.addr, big_batch).await;
+        assert_eq!(status, 400);
+        assert_eq!(resp["error"]["code"], -32600);
+
+        let (status, resp) = rpc(h.addr, json!([])).await;
+        assert_eq!(status, 400);
+        assert_eq!(resp["error"]["code"], -32600);
+
+        // Discovery URL & token validation
+        assert!(validate_discovery_url("http://127.0.0.1:4567/mcp").is_ok());
+        assert!(validate_discovery_url("http://localhost:4567/mcp").is_ok());
+        assert!(validate_discovery_url("http://[::1]:4567/mcp").is_ok());
+        assert!(validate_discovery_url("https://127.0.0.1:4567/mcp").is_err());
+        assert!(validate_discovery_url("http://evil.example:4567/mcp").is_err());
+        assert!(validate_discovery_url("http://127.0.0.1:4567/other").is_err());
+        assert!(validate_discovery_url("http://user@127.0.0.1:4567/mcp").is_err());
+
+        let dir = std::env::temp_dir().join(format!(
+            "opsbatch-disc-bad-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let path = default_discovery_path(&dir);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &path,
+            r#"{"url":"http://evil.example:4567/mcp","token":"tok"}"#,
+        )
+        .unwrap();
+        assert!(read_discovery(&path).is_err());
+        std::fs::write(
+            &path,
+            r#"{"url":"http://127.0.0.1:4567/mcp","token":"bad\r\ninject"}"#,
+        )
+        .unwrap();
+        assert!(read_discovery(&path).is_err());
+
+        // Invalid JSON line on stdio proxy returns -32700 without touching discovery/network
+        let path_for_proxy = path.clone();
+        let out = tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            run_stdio_proxy(
+                &path_for_proxy,
+                std::io::Cursor::new("not json\n"),
+                &mut out,
+            )
+            .unwrap();
+            out
+        })
+        .await
+        .unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["error"]["code"], -32700);
+
+        h.stop();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

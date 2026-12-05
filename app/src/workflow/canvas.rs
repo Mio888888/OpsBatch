@@ -129,8 +129,12 @@ fn switch_cases(config: &str) -> Vec<String> {
     }
 }
 
-/// Source ports of a node, in drawing order.
-pub fn source_ports(node: &CanvasNode, geom_w: f32) -> Vec<Port> {
+fn source_ports_inner(
+    node: &CanvasNode,
+    geom_w: f32,
+    geom_h: Option<f32>,
+    cases: Option<Vec<String>>,
+) -> Vec<Port> {
     match node.kind.as_str() {
         "end" => Vec::new(),
         "condition" => vec![
@@ -149,7 +153,8 @@ pub fn source_ports(node: &CanvasNode, geom_w: f32) -> Vec<Port> {
                 dy: BRANCH_TOP + 22.0 + 18.0 * 0.7,
             },
         ],
-        "switch" => switch_cases(&node.config)
+        "switch" => cases
+            .unwrap_or_else(|| switch_cases(&node.config))
             .into_iter()
             .enumerate()
             .map(|(i, label)| Port {
@@ -165,24 +170,29 @@ pub fn source_ports(node: &CanvasNode, geom_w: f32) -> Vec<Port> {
             label: None,
             color: None,
             dx: geom_w,
-            dy: node_height(node) / 2.0,
+            dy: geom_h.unwrap_or_else(|| node_height_for_cases(node, 1)) / 2.0,
         }],
     }
 }
 
-fn node_height(node: &CanvasNode) -> f32 {
+/// Source ports of a node, in drawing order.
+pub fn source_ports(node: &CanvasNode, geom_w: f32) -> Vec<Port> {
+    source_ports_inner(node, geom_w, None, None)
+}
+
+fn node_height_for_cases(node: &CanvasNode, case_count: usize) -> f32 {
     let base = BORDER * 2.0 + PAD_Y * 2.0 + HEADER_H;
     match node.kind.as_str() {
         "condition" => base + 4.0 + 18.0 * 2.0 + 4.0,
         "switch" => {
-            let n = switch_cases(&node.config).len() as f32;
+            let n = case_count as f32;
             base + 4.0 + n * 18.0 + (n - 1.0) * 4.0
         }
         _ => base,
     }
 }
 
-pub fn node_geom(node: &CanvasNode, with_status: bool) -> Geom {
+fn node_geom_inner(node: &CanvasNode, with_status: bool) -> (Geom, Option<Vec<String>>) {
     let entry = node_type_entry(&node.kind);
     let type_label = entry
         .map(|e| t!(e.label_key))
@@ -191,19 +201,34 @@ pub fn node_geom(node: &CanvasNode, with_status: bool) -> Geom {
     let header = 8.0 + 6.0 + text + if with_status { 16.0 } else { 0.0 };
     let mut min_w: f32 = if is_pill(&node.kind) { 100.0 } else { 160.0 };
     min_w = min_w.max(header + PAD_X * 2.0 + BORDER + 3.0);
-    if node.kind == "switch" {
-        let longest = switch_cases(&node.config)
+    let cases = (node.kind == "switch").then(|| switch_cases(&node.config));
+    if let Some(cases) = &cases {
+        let longest = cases
             .iter()
             .map(|c| text_width(c, 10.0).min(80.0))
             .fold(0.0, f32::max);
         min_w = min_w.max(longest + 6.0 + 14.0 + PAD_X * 2.0 + BORDER + 3.0 + 10.0);
     }
-    Geom {
-        x: node.x as f32,
-        y: node.y as f32,
-        w: min_w.ceil(),
-        h: node_height(node),
-    }
+    let h = node_height_for_cases(node, cases.as_deref().map_or(1, |c| c.len()));
+    (
+        Geom {
+            x: node.x as f32,
+            y: node.y as f32,
+            w: min_w.ceil(),
+            h,
+        },
+        cases,
+    )
+}
+
+pub fn node_geom(node: &CanvasNode, with_status: bool) -> Geom {
+    node_geom_inner(node, with_status).0
+}
+
+fn node_geom_and_ports(node: &CanvasNode, with_status: bool) -> (Geom, Vec<Port>) {
+    let (geom, cases) = node_geom_inner(node, with_status);
+    let ports = source_ports_inner(node, geom.w, Some(geom.h), cases);
+    (geom, ports)
 }
 
 /// Where the connection point of the target port is (left edge, vertically centred).
@@ -350,14 +375,34 @@ impl WorkflowEditor {
             .collect()
     }
 
-    fn routed_edges(&self, geoms: &[(CanvasNode, Geom)]) -> Vec<RoutedEdge> {
+    fn layouts(
+        &self,
+        statuses: &std::collections::HashMap<String, NodeStatus>,
+    ) -> Vec<(CanvasNode, Geom, Vec<Port>)> {
+        self.graph()
+            .nodes
+            .iter()
+            .map(|n| {
+                let (g, ports) = node_geom_and_ports(n, statuses.contains_key(&n.id));
+                (n.clone(), g, ports)
+            })
+            .collect()
+    }
+
+    fn routed_edges(&self, layouts: &[(CanvasNode, Geom, Vec<Port>)]) -> Vec<RoutedEdge> {
+        let index: std::collections::HashMap<&str, usize> = layouts
+            .iter()
+            .enumerate()
+            .map(|(i, (n, _, _))| (n.id.as_str(), i))
+            .collect();
         self.graph()
             .connections
             .iter()
             .filter_map(|c| {
-                let (from, fg) = geoms.iter().find(|(n, _)| n.id == c.from_id)?;
-                let (_, tg) = geoms.iter().find(|(n, _)| n.id == c.to_id)?;
-                let ports = source_ports(from, fg.w);
+                let &from_ix = index.get(c.from_id.as_str())?;
+                let &to_ix = index.get(c.to_id.as_str())?;
+                let (_, fg, ports) = &layouts[from_ix];
+                let (_, tg, _) = &layouts[to_ix];
                 let port = c
                     .source_handle
                     .as_deref()
@@ -381,10 +426,10 @@ impl WorkflowEditor {
 
     fn edge_at(&self, screen: (f32, f32), cx: &App) -> Option<String> {
         let statuses = self.statuses(cx);
-        let geoms = self.geoms(&statuses);
+        let layouts = self.layouts(&statuses);
         let flow = self.view.to_flow(screen.0, screen.1);
         let reach = 8.0 / self.view.zoom;
-        self.routed_edges(&geoms)
+        self.routed_edges(&layouts)
             .into_iter()
             .filter(|e| distance_to_polyline(flow, &e.route) <= reach)
             .min_by(|a, b| {
@@ -453,9 +498,9 @@ impl WorkflowEditor {
     /// Window position of the middle of an edge (tests).
     pub fn edge_point(&self, edge_id: &str, cx: &App) -> Option<Point<Pixels>> {
         let statuses = self.statuses(cx);
-        let geoms = self.geoms(&statuses);
+        let layouts = self.layouts(&statuses);
         let edge = self
-            .routed_edges(&geoms)
+            .routed_edges(&layouts)
             .into_iter()
             .find(|e| e.id == edge_id)?;
         let total: f32 = edge
@@ -790,10 +835,9 @@ impl WorkflowEditor {
 
     pub(super) fn render_canvas(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = ui(cx);
-        let _ = ();
         let statuses = self.statuses(cx);
-        let geoms = self.geoms(&statuses);
-        let edges = self.routed_edges(&geoms);
+        let mut nodes = self.layouts(&statuses);
+        let edges = self.routed_edges(&nodes);
         let bounds_cell = self.canvas_bounds.clone();
         let entity = cx.entity();
         let selected_ids = self.multi.clone();
@@ -813,11 +857,10 @@ impl WorkflowEditor {
                 handle,
                 cursor,
                 ..
-            }) => geoms
+            }) => nodes
                 .iter()
-                .find(|(n, _)| &n.id == from)
-                .and_then(|(n, g)| {
-                    let ports = source_ports(n, g.w);
+                .find(|(n, _, _)| &n.id == from)
+                .and_then(|(_, g, ports)| {
                     ports
                         .iter()
                         .find(|p| &p.handle == handle)
@@ -856,9 +899,12 @@ impl WorkflowEditor {
             move |bounds, _, window, _| {
                 let (ox, oy) = (f32::from(bounds.origin.x), f32::from(bounds.origin.y));
                 let (w, h) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                // dots
-                let gap = DOT_GAP * view.zoom;
+                // dots: 低缩放比时倍增网格步长，避免每帧绘制上万个独立圆角 Quad。
+                let mut gap = DOT_GAP * view.zoom;
                 if gap >= 7.0 {
+                    while gap < 14.0 {
+                        gap *= 2.0;
+                    }
                     let r = view.zoom.max(1.0);
                     let start_x = view.x.rem_euclid(gap);
                     let start_y = view.y.rem_euclid(gap);
@@ -936,17 +982,30 @@ impl WorkflowEditor {
         .absolute()
         .size_full();
 
+        // ---- mini map data ----
+        let mini_nodes: Vec<(Geom, u32)> = nodes
+            .iter()
+            .map(|(n, g, _)| {
+                (
+                    *g,
+                    node_type_entry(&n.kind)
+                        .map(|e| e.color)
+                        .unwrap_or(0xd9d9d9),
+                )
+            })
+            .collect();
+
         // ---- nodes ----
-        let mut nodes: Vec<(CanvasNode, Geom)> = geoms.clone();
         // the selected node is raised above the others
-        nodes.sort_by_key(|(n, _)| selected_ids.iter().any(|s| s == &n.id));
+        nodes.sort_by_key(|(n, _, _)| selected_ids.iter().any(|s| s == &n.id));
         let node_views = nodes
             .into_iter()
-            .map(|(node, g)| {
+            .map(|(node, g, ports)| {
                 let status = statuses.get(&node.id).copied();
                 self.node_view(
                     &node,
                     g,
+                    &ports,
                     status,
                     selected_ids.iter().any(|s| s == &node.id),
                     hover_target.as_deref() == Some(node.id.as_str()),
@@ -979,17 +1038,6 @@ impl WorkflowEditor {
         );
 
         // ---- mini map ----
-        let mini_nodes: Vec<(Geom, u32)> = geoms
-            .iter()
-            .map(|(n, g)| {
-                (
-                    *g,
-                    node_type_entry(&n.kind)
-                        .map(|e| e.color)
-                        .unwrap_or(0xd9d9d9),
-                )
-            })
-            .collect();
         let canvas_size = {
             let b = self.canvas_bounds.get();
             (f32::from(b.size.width), f32::from(b.size.height))
@@ -1250,10 +1298,12 @@ impl WorkflowEditor {
     }
 
     /// One node (`WfNode`): card with a coloured left edge, dot + name + type, status dot and its ports.
+    #[allow(clippy::too_many_arguments)]
     fn node_view(
         &self,
         node: &CanvasNode,
         g: Geom,
+        ports: &[Port],
         status: Option<NodeStatus>,
         selected: bool,
         hovered_target: bool,
@@ -1274,7 +1324,6 @@ impl WorkflowEditor {
         };
         let id = node.id.clone();
         let (down_id, port_id) = (id.clone(), id.clone());
-        let ports = source_ports(node, g.w);
         let type_label = entry
             .map(|e| t!(e.label_key))
             .unwrap_or_else(|| node.kind.clone());
@@ -1462,7 +1511,7 @@ impl WorkflowEditor {
                 .into_any_element(),
             );
         }
-        for p in &ports {
+        for p in ports {
             let ring: Hsla = p.color.map(|c| rgb(c).into()).unwrap_or(ui.border_strong);
             let key = if p.handle == "default" {
                 format!("wf-out-{id}")

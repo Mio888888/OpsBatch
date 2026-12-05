@@ -1,12 +1,15 @@
 use crate::github_git::{
-    build_auth_callbacks, run_system_git_clone, run_system_git_update, should_retry_with_system_git,
+    build_auth_callbacks, run_system_git_clone, run_system_git_update,
+    should_retry_with_system_git, validate_branch_name, validate_repo_url,
 };
 use ops_core::db::Database;
 use ops_core::security::SECRET_PLACEHOLDER;
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension};
 use serde::{Deserialize, Serialize};
-use std::env;
-use std::path::{Path, PathBuf};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
 type Pool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
 
@@ -38,34 +41,31 @@ enum LibraryLanguage {
 }
 
 impl LibraryLanguage {
+    fn from_i18n_language(language: ops_i18n::Language) -> Self {
+        match language {
+            ops_i18n::Language::ZhCn => Self::ZhCn,
+            ops_i18n::Language::EnUs => Self::EnUs,
+        }
+    }
+
     fn from_app_language(language: Option<&str>) -> Self {
         match language {
             Some("zh-CN") => Self::ZhCn,
             Some("en-US") => Self::EnUs,
-            _ => Self::EnUs,
+            Some("system") | None => Self::from_system_locale(),
+            Some(other) => Self::from_i18n_language(ops_i18n::language_from_locale(other)),
         }
     }
 
     fn from_language_mode(language_mode: Option<&str>) -> Self {
-        match language_mode {
-            Some("zh-CN") => Self::ZhCn,
-            Some("en-US") => Self::EnUs,
-            Some("system") | None => Self::from_system_locale(),
-            Some(_) => Self::from_system_locale(),
-        }
+        let mode = language_mode
+            .and_then(ops_i18n::LanguageMode::parse)
+            .unwrap_or(ops_i18n::LanguageMode::System);
+        Self::from_i18n_language(mode.resolve())
     }
 
     fn from_system_locale() -> Self {
-        let locale = env::var("LANG")
-            .or_else(|_| env::var("LC_ALL"))
-            .or_else(|_| env::var("LC_MESSAGES"))
-            .unwrap_or_default()
-            .to_lowercase();
-        if locale.starts_with("zh") {
-            Self::ZhCn
-        } else {
-            Self::EnUs
-        }
+        Self::from_i18n_language(ops_i18n::resolve_system_language())
     }
 
     fn suffix(self) -> &'static str {
@@ -100,11 +100,35 @@ fn path_has_language_suffix(path: &Path, language: LibraryLanguage) -> bool {
 }
 
 fn validate_library_metadata(repo_path: &Path, language: LibraryLanguage, result: &mut PullResult) {
-    let metadata_path = repo_path.join(language.library_metadata_file());
-    if !metadata_path.exists() {
+    let metadata_name = language.library_metadata_file();
+    let metadata_path = repo_path.join(metadata_name);
+    let meta = match std::fs::symlink_metadata(&metadata_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            result
+                .errors
+                .push(format!("library metadata missing: {}", metadata_name));
+            return;
+        }
+        Err(e) => {
+            result
+                .errors
+                .push(format!("stat library metadata {}: {}", metadata_name, e));
+            return;
+        }
+    };
+    let ft = meta.file_type();
+    if ft.is_symlink() {
         result.errors.push(format!(
-            "library metadata missing: {}",
-            language.library_metadata_file()
+            "library metadata symlink rejected: {}",
+            metadata_name
+        ));
+        return;
+    }
+    if !ft.is_file() {
+        result.errors.push(format!(
+            "library metadata is not a regular file: {}",
+            metadata_name
         ));
         return;
     }
@@ -112,18 +136,14 @@ fn validate_library_metadata(repo_path: &Path, language: LibraryLanguage, result
     match std::fs::read_to_string(&metadata_path) {
         Ok(raw) => {
             if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
-                result.errors.push(format!(
-                    "library metadata {}: {}",
-                    language.library_metadata_file(),
-                    e
-                ));
+                result
+                    .errors
+                    .push(format!("library metadata {}: {}", metadata_name, e));
             }
         }
-        Err(e) => result.errors.push(format!(
-            "read library metadata {}: {}",
-            language.library_metadata_file(),
-            e
-        )),
+        Err(e) => result
+            .errors
+            .push(format!("read library metadata {}: {}", metadata_name, e)),
     }
 }
 
@@ -139,33 +159,39 @@ fn repo_sync_library_language(conn: &rusqlite::Connection) -> LibraryLanguage {
 }
 
 pub async fn list_repos(db: &Database) -> Result<Vec<RepoInfo>, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare(
-        "SELECT id, url, branch, token, last_pulled_at, update_on_startup, enabled FROM github_repos ORDER BY url"
-    ).map_err(|e| e.to_string())?;
-    let repos = stmt
-        .query_map([], |row| {
-            let token: Option<String> = row.get(3)?;
-            let has_token = token.as_deref().is_some_and(|value| !value.is_empty());
-            Ok(RepoInfo {
-                id: row.get(0)?,
-                url: row.get(1)?,
-                branch: row.get(2)?,
-                token: if has_token {
-                    Some(SECRET_PLACEHOLDER.to_string())
-                } else {
-                    None
-                },
-                has_token,
-                last_pulled_at: row.get(4)?,
-                update_on_startup: row.get::<_, i32>(5)? == 1,
-                enabled: row.get::<_, i32>(6)? == 1,
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, url, branch, token, last_pulled_at, update_on_startup, enabled FROM github_repos ORDER BY url",
+            )
+            .map_err(|e| e.to_string())?;
+        let repos = stmt
+            .query_map([], |row| {
+                let token: Option<String> = row.get(3)?;
+                let has_token = token.as_deref().is_some_and(|value| !value.is_empty());
+                Ok(RepoInfo {
+                    id: row.get(0)?,
+                    url: row.get(1)?,
+                    branch: row.get(2)?,
+                    token: if has_token {
+                        Some(SECRET_PLACEHOLDER.to_string())
+                    } else {
+                        None
+                    },
+                    has_token,
+                    last_pulled_at: row.get(4)?,
+                    update_on_startup: row.get::<_, i32>(5)? == 1,
+                    enabled: row.get::<_, i32>(6)? == 1,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(repos)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(repos)
+    })
+    .await?
 }
 
 pub async fn add_repo(
@@ -175,48 +201,130 @@ pub async fn add_repo(
     token: Option<String>,
     update_on_startup: bool,
 ) -> Result<String, String> {
-    let id = uuid::Uuid::new_v4().to_string();
-    let stored_token = match token.filter(|value| !value.is_empty()) {
-        Some(value) => {
-            ops_core::keychain::store_github_token(&id, &value)?;
-            Some(SECRET_PLACEHOLDER.to_string())
+    validate_repo_url(&url)?;
+    validate_branch_name(&branch)?;
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let id = uuid::Uuid::new_v4().to_string();
+        let stored_token = match token.filter(|value| !value.is_empty()) {
+            Some(value) => {
+                ops_core::keychain::store_github_token(&id, &value)?;
+                Some(SECRET_PLACEHOLDER.to_string())
+            }
+            None => None,
+        };
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        if let Err(e) = conn.execute(
+            "INSERT INTO github_repos (id, url, branch, token, update_on_startup, enabled) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
+            params![id, url, branch, stored_token, update_on_startup as i32],
+        ) {
+            if stored_token.is_some() {
+                let _ = ops_core::keychain::delete_github_token(&id);
+            }
+            return Err(e.to_string());
         }
-        None => None,
-    };
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO github_repos (id, url, branch, token, update_on_startup, enabled) VALUES (?1, ?2, ?3, ?4, ?5, 1)",
-        params![id, url, branch, stored_token, update_on_startup as i32],
-    ).map_err(|e| e.to_string())?;
-    Ok(id)
+        Ok(id)
+    })
+    .await?
 }
 
 pub async fn delete_repo(db: &Database, id: String) -> Result<(), String> {
-    // Also remove all synced items from this repo
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM commands WHERE source_repo_id=?1", params![id])
+    delete_repo_inner(None, db, id).await
+}
+
+/// 删除仓库记录并同步清理本地按 URL+分支 哈希的缓存目录（及旧版按纯 URL 的遗留缓存目录）。
+pub async fn delete_repo_with_cache(
+    data_dir: PathBuf,
+    db: &Database,
+    id: String,
+) -> Result<(), String> {
+    delete_repo_inner(Some(data_dir), db, id).await
+}
+
+async fn delete_repo_inner(
+    data_dir: Option<PathBuf>,
+    db: &Database,
+    id: String,
+) -> Result<(), String> {
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        // 先读取 URL 与分支用于事后释放缓存目录，再在事务内原子移除条目与仓库记录。
+        let mut conn = pool.get().map_err(|e| e.to_string())?;
+        let info: Option<(String, String)> = conn
+            .query_row(
+                "SELECT url, branch FROM github_repos WHERE id=?1",
+                params![id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM commands WHERE source_repo_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM scripts WHERE source_repo_id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.execute(
+            "DELETE FROM quick_actions WHERE source_repo_id=?1",
+            params![id],
+        )
         .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM scripts WHERE source_repo_id=?1", params![id])
-        .map_err(|e| e.to_string())?;
-    conn.execute(
-        "DELETE FROM quick_actions WHERE source_repo_id=?1",
-        params![id],
-    )
-    .map_err(|e| e.to_string())?;
-    conn.execute("DELETE FROM github_repos WHERE id=?1", params![id])
-        .map_err(|e| e.to_string())?;
-    let _ = ops_core::keychain::delete_github_token(&id);
-    Ok(())
+        tx.execute("DELETE FROM github_repos WHERE id=?1", params![id])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        let _ = ops_core::keychain::delete_github_token(&id);
+        drop(conn);
+
+        if let (Some(base_dir), Some((url, branch))) = (data_dir, info) {
+            let repos_dir = base_dir.join("repos");
+            let current_cache = repo_cache_dir(&repos_dir, &url, &branch);
+            let legacy_cache = repos_dir.join(sha256_prefix(url.as_bytes(), 16));
+            let mut dirs = vec![current_cache];
+            if legacy_cache != dirs[0] {
+                // 检查是否仍有其他分支记录共用旧 URL 缓存目录，避免误删
+                let conn2 = pool.get().ok();
+                let still_shared = conn2
+                    .and_then(|c| {
+                        c.query_row(
+                            "SELECT COUNT(*) FROM github_repos WHERE url=?1",
+                            params![url],
+                            |r| r.get::<_, i64>(0),
+                        )
+                        .ok()
+                    })
+                    .unwrap_or(0)
+                    > 0;
+                if !still_shared {
+                    dirs.push(legacy_cache);
+                }
+            }
+            dirs.sort();
+            dirs.dedup();
+            for dir in dirs {
+                let mutex = repo_dir_mutex(&dir);
+                let _guard = mutex.lock().unwrap_or_else(|e| e.into_inner());
+                if dir.exists() {
+                    let _ = std::fs::remove_dir_all(&dir);
+                }
+            }
+        }
+        Ok(())
+    })
+    .await?
 }
 
 pub async fn toggle_repo(db: &Database, id: String, enabled: bool) -> Result<(), String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE github_repos SET enabled=?1 WHERE id=?2",
-        params![enabled as i32, id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE github_repos SET enabled=?1 WHERE id=?2",
+            params![enabled as i32, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await?
 }
 
 pub async fn set_repo_update_on_startup(
@@ -224,13 +332,17 @@ pub async fn set_repo_update_on_startup(
     id: String,
     update_on_startup: bool,
 ) -> Result<(), String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "UPDATE github_repos SET update_on_startup=?1 WHERE id=?2",
-        params![update_on_startup as i32, id],
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "UPDATE github_repos SET update_on_startup=?1 WHERE id=?2",
+            params![update_on_startup as i32, id],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await?
 }
 
 fn resolve_repo_token(repo_id: &str, stored: Option<String>) -> Result<Option<String>, String> {
@@ -280,15 +392,17 @@ fn pull_repo_blocking(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|e| e.to_string())?;
+    validate_repo_url(&url)?;
+    validate_branch_name(&branch)?;
     let token = resolve_repo_token(&repo_id, token)?;
-
-    let sync_language = LibraryLanguage::from_app_language(language.as_deref());
 
     let repos_dir = data_dir.join("repos");
     std::fs::create_dir_all(&repos_dir).ok();
 
-    let repo_hash = format!("{:x}", md5_hash(url.as_bytes()));
-    let local_path = repos_dir.join(&repo_hash);
+    let local_path = repo_cache_dir(&repos_dir, &url, &branch);
+    // 严格遵守锁顺序：始终先持有仓库目录互斥锁（按路径保护 git 读写与语言扫描），再按需持有 db_sync_mutex()
+    let dir_lock = repo_dir_mutex(&local_path);
+    let _dir_guard = dir_lock.lock().unwrap_or_else(|e| e.into_inner());
 
     let mut result = PullResult {
         added: Vec::new(),
@@ -344,8 +458,8 @@ fn pull_repo_blocking(
             if analysis.0.is_up_to_date() {
                 // Repo is up to date, still continue to sync library items
             } else {
+                let refname = format!("refs/heads/{}", branch);
                 if analysis.0.is_fast_forward() {
-                    let refname = format!("refs/heads/{}", branch);
                     let mut reference = repo.find_reference(&refname).map_err(|e| e.to_string())?;
                     reference
                         .set_target(fetch_commit.id(), "Fast-forward")
@@ -354,8 +468,25 @@ fn pull_repo_blocking(
                     repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))
                         .map_err(|e| e.to_string())?;
                 } else {
-                    // Merge
-                    repo.merge(&[&fetch_commit], None, None)
+                    // Upstream rewrote history / diverged: reset local branch & worktree cleanly to FETCH_HEAD.
+                    let target_obj = repo
+                        .find_object(fetch_commit.id(), None)
+                        .map_err(|e| e.to_string())?;
+                    if let Ok(mut reference) = repo.find_reference(&refname) {
+                        reference
+                            .set_target(fetch_commit.id(), "Reset to FETCH_HEAD")
+                            .map_err(|e| e.to_string())?;
+                    } else {
+                        repo.reference(
+                            &refname,
+                            fetch_commit.id(),
+                            true,
+                            "Create branch at FETCH_HEAD",
+                        )
+                        .map_err(|e| e.to_string())?;
+                    }
+                    repo.set_head(&refname).map_err(|e| e.to_string())?;
+                    repo.reset(&target_obj, git2::ResetType::Hard, None)
                         .map_err(|e| e.to_string())?;
                 }
             }
@@ -393,16 +524,45 @@ fn pull_repo_blocking(
         }
     }
 
-    // Sync commands and scripts from the cloned repo + update last_pulled_at
+    // Sync commands and scripts from the cloned repo + update last_pulled_at in a single transaction.
     {
-        let conn2 = pool.get().map_err(|e| e.to_string())?;
-        sync_library_from_repo(&conn2, &repo_id, &local_path, sync_language, &mut result);
-        conn2
-            .execute(
+        let _sync_guard = db_sync_mutex().lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn2 = pool.get().map_err(|e| e.to_string())?;
+        let preferred_language = match language.as_deref() {
+            Some(lang) => LibraryLanguage::from_app_language(Some(lang)),
+            None => repo_sync_library_language(&conn2),
+        };
+        let fallback_language = match preferred_language {
+            LibraryLanguage::ZhCn => LibraryLanguage::EnUs,
+            LibraryLanguage::EnUs => LibraryLanguage::ZhCn,
+        };
+        let effective = if cached_repo_has_language_metadata(&local_path, preferred_language) {
+            Some((preferred_language, true))
+        } else if cached_repo_has_language_metadata(&local_path, fallback_language) {
+            Some((fallback_language, false))
+        } else {
+            None
+        };
+
+        if let Some((effective_language, update_synced_setting)) = effective {
+            let tx = conn2.transaction().map_err(|e| e.to_string())?;
+            sync_library_from_repo(&tx, &repo_id, &local_path, effective_language, &mut result);
+            tx.execute(
                 "UPDATE github_repos SET last_pulled_at=datetime('now','localtime') WHERE id=?1",
                 params![repo_id],
             )
             .map_err(|e| e.to_string())?;
+            if update_synced_setting {
+                tx.execute(
+                    "INSERT OR REPLACE INTO settings (key, value) VALUES ('librarySyncedLanguage', ?1)",
+                    params![preferred_language.app_language()],
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            tx.commit().map_err(|e| e.to_string())?;
+        } else {
+            validate_library_metadata(&local_path, preferred_language, &mut result);
+        }
     }
 
     Ok(result)
@@ -422,17 +582,260 @@ pub async fn pull_repo(
         .map_err(|e| e.to_string())?
 }
 
-fn md5_hash(data: &[u8]) -> u64 {
-    let mut hash: u64 = 0;
-    for &byte in data {
-        hash = hash.wrapping_mul(31).wrapping_add(byte as u64);
+fn cached_repo_has_language_metadata(local_path: &Path, language: LibraryLanguage) -> bool {
+    let Ok(dir_meta) = std::fs::symlink_metadata(local_path) else {
+        return false;
+    };
+    let dir_ft = dir_meta.file_type();
+    if dir_ft.is_symlink() || !dir_ft.is_dir() {
+        return false;
     }
-    hash
+
+    let metadata_path = local_path.join(language.library_metadata_file());
+    let Ok(file_meta) = std::fs::symlink_metadata(&metadata_path) else {
+        return false;
+    };
+    let file_ft = file_meta.file_type();
+    !file_ft.is_symlink() && file_ft.is_file()
+}
+
+fn repo_cache_dir(repos_dir: &Path, url: &str, branch: &str) -> PathBuf {
+    let mut key = Vec::with_capacity(url.len() + branch.len() + 1);
+    key.extend_from_slice(url.as_bytes());
+    key.push(0);
+    key.extend_from_slice(branch.as_bytes());
+    repos_dir.join(sha256_prefix(&key, 16))
+}
+
+fn repo_dir_mutex(local_path: &Path) -> Arc<Mutex<()>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table.lock().unwrap_or_else(|e| e.into_inner());
+    guard
+        .entry(local_path.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(())))
+        .clone()
+}
+
+fn db_sync_mutex() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+fn sync_cached_repos_for_language_blocking(
+    pool: &Pool,
+    data_dir: &Path,
+    sync_language: LibraryLanguage,
+    only_if_changed: bool,
+) -> Result<usize, String> {
+    let (repos, current_synced): (Vec<(String, String, String)>, Option<String>) = {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let current = if only_if_changed {
+            conn.query_row(
+                "SELECT value FROM settings WHERE key='librarySyncedLanguage'",
+                [],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?
+        } else {
+            None
+        };
+        if only_if_changed && current.as_deref() == Some(sync_language.app_language()) {
+            return Ok(0);
+        }
+        let mut stmt = conn
+            .prepare("SELECT id, url, branch FROM github_repos WHERE enabled=1")
+            .map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        (rows, current)
+    };
+    let _ = current_synced;
+
+    let repos_dir = data_dir.join("repos");
+    let entries: Vec<(String, PathBuf)> = repos
+        .into_iter()
+        .map(|(repo_id, url, branch)| (repo_id, repo_cache_dir(&repos_dir, &url, &branch)))
+        .collect();
+    if entries.is_empty() {
+        return Ok(0);
+    }
+
+    // 统一锁序：按字典序锁定全部涉及目录锁（防 AB-BA 死锁），再获取 db_sync_mutex
+    let mut lock_paths: Vec<PathBuf> = entries.iter().map(|(_, p)| p.clone()).collect();
+    lock_paths.sort();
+    lock_paths.dedup();
+    let dir_mutexes: Vec<Arc<Mutex<()>>> = lock_paths.iter().map(|p| repo_dir_mutex(p)).collect();
+    let _dir_guards: Vec<_> = dir_mutexes
+        .iter()
+        .map(|m| m.lock().unwrap_or_else(|e| e.into_inner()))
+        .collect();
+
+    let _sync_guard = db_sync_mutex().lock().unwrap_or_else(|e| e.into_inner());
+    let mut conn = pool.get().map_err(|e| e.to_string())?;
+    if only_if_changed {
+        let current: Option<String> = conn
+            .query_row(
+                "SELECT value FROM settings WHERE key='librarySyncedLanguage'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if current.as_deref() == Some(sync_language.app_language()) {
+            return Ok(0);
+        }
+    }
+
+    let eligible: Vec<(String, PathBuf)> = entries
+        .into_iter()
+        .filter(|(_, local_path)| cached_repo_has_language_metadata(local_path, sync_language))
+        .collect();
+    if eligible.is_empty() {
+        return Ok(0);
+    }
+
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    let mut synced = 0usize;
+    for (repo_id, local_path) in eligible {
+        let mut result = PullResult {
+            added: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+        sync_library_from_repo(&tx, &repo_id, &local_path, sync_language, &mut result);
+        synced += 1;
+    }
+
+    if synced > 0 {
+        tx.execute(
+            "INSERT OR REPLACE INTO settings (key, value) VALUES ('librarySyncedLanguage', ?1)",
+            params![sync_language.app_language()],
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| e.to_string())?;
+
+    Ok(synced)
+}
+
+pub async fn sync_cached_repos_for_language(
+    data_dir: PathBuf,
+    db: &Database,
+    language: &str,
+) -> Result<usize, String> {
+    let sync_language = LibraryLanguage::from_app_language(Some(language));
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        sync_cached_repos_for_language_blocking(&pool, &data_dir, sync_language, false)
+    })
+    .await?
+}
+
+pub async fn sync_cached_repos_if_language_changed(
+    data_dir: PathBuf,
+    db: &Database,
+    language: &str,
+) -> Result<usize, String> {
+    let sync_language = LibraryLanguage::from_app_language(Some(language));
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        sync_cached_repos_for_language_blocking(&pool, &data_dir, sync_language, true)
+    })
+    .await?
+}
+
+fn sha256_prefix(data: &[u8], byte_len: usize) -> String {
+    let digest = Sha256::digest(data);
+    let take = byte_len.min(digest.len());
+    digest[..take]
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect()
+}
+
+/// Safely resolve a repository-relative path without allowing absolute paths, `..` traversal,
+/// or symlinks escaping `repo_path`.
+fn safe_repo_join(repo_path: &Path, relative: &str) -> Result<PathBuf, String> {
+    if relative.is_empty() || relative.contains('\0') {
+        return Err("invalid empty or NUL path".to_string());
+    }
+    let rel = Path::new(relative);
+    for comp in rel.components() {
+        match comp {
+            Component::Normal(_) | Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(format!("path traversal rejected: {}", relative));
+            }
+        }
+    }
+    let canonical_repo = std::fs::canonicalize(repo_path)
+        .map_err(|e| format!("canonicalize repo root failed: {}", e))?;
+    let mut cursor = repo_path.to_path_buf();
+    for comp in rel.components() {
+        if let Component::Normal(seg) = comp {
+            cursor.push(seg);
+            let meta = std::fs::symlink_metadata(&cursor)
+                .map_err(|e| format!("stat {}: {}", relative, e))?;
+            if meta.file_type().is_symlink() {
+                return Err(format!("symlink rejected: {}", relative));
+            }
+        }
+    }
+    let canonical_target =
+        std::fs::canonicalize(&cursor).map_err(|e| format!("canonicalize {}: {}", relative, e))?;
+    if !canonical_target.starts_with(&canonical_repo) {
+        return Err(format!("path escapes repository root: {}", relative));
+    }
+    Ok(canonical_target)
 }
 
 #[cfg(test)]
 mod git_cli_tests {
     use super::*;
+
+    #[test]
+    fn library_language_matches_ops_i18n_resolution() {
+        assert_eq!(
+            LibraryLanguage::from_app_language(Some("zh-CN")),
+            LibraryLanguage::ZhCn
+        );
+        assert_eq!(
+            LibraryLanguage::from_app_language(Some("en-US")),
+            LibraryLanguage::EnUs
+        );
+        assert_eq!(
+            LibraryLanguage::from_app_language(Some("zh-Hans-CN")),
+            LibraryLanguage::ZhCn
+        );
+        assert_eq!(
+            LibraryLanguage::from_app_language(Some("zh_TW")),
+            LibraryLanguage::ZhCn
+        );
+        assert_eq!(
+            LibraryLanguage::from_app_language(Some("de-DE")),
+            LibraryLanguage::EnUs
+        );
+        let sys = LibraryLanguage::from_system_locale();
+        assert_eq!(LibraryLanguage::from_app_language(Some("system")), sys);
+        assert_eq!(LibraryLanguage::from_app_language(None), sys);
+        assert_eq!(
+            LibraryLanguage::from_language_mode(Some("zh-CN")),
+            LibraryLanguage::ZhCn
+        );
+        assert_eq!(
+            LibraryLanguage::from_language_mode(Some("en-US")),
+            LibraryLanguage::EnUs
+        );
+        assert_eq!(LibraryLanguage::from_language_mode(Some("system")), sys);
+        assert_eq!(LibraryLanguage::from_language_mode(None), sys);
+        assert_eq!(LibraryLanguage::from_language_mode(Some("unknown")), sys);
+    }
 
     #[test]
     fn sync_imports_url_only_script_json_as_remote_script() {
@@ -679,6 +1082,238 @@ command: |+
         );
     }
 
+    #[test]
+    fn parse_yaml_supports_booleans_and_inline_arrays() {
+        let yaml = "\
+name: demo
+tags: [docker, \"ops, prod\"]
+parameters:
+  - name: PORT
+    required: true
+    default: 8080
+  - name: OPT
+    required: false
+";
+        let parsed = parse_yaml_to_json(yaml);
+        let tags: Vec<&str> = parsed["tags"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(tags, vec!["docker", "ops, prod"]);
+        let params = parsed["parameters"].as_array().unwrap();
+        assert_eq!(params[0]["required"].as_bool(), Some(true));
+        assert_eq!(params[1]["required"].as_bool(), Some(false));
+    }
+
+    #[test]
+    fn quick_action_step_rejects_path_traversal_and_absolute_paths() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("opsbatch-qa-traversal-{}", uuid::Uuid::new_v4()));
+        let outside =
+            std::env::temp_dir().join(format!("opsbatch-secret-{}_cn.sh", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp_dir.join("quick-actions")).unwrap();
+        std::fs::write(&outside, "SECRET_CONTENT").unwrap();
+        std::fs::write(temp_dir.join("library_cn.json"), "{}").unwrap();
+        std::fs::write(
+            temp_dir.join("quick-actions/evil_cn.json"),
+            serde_json::json!({
+                "name": "evil",
+                "steps": [
+                    {"type": "script", "ref": outside.to_string_lossy()},
+                    {"type": "script", "ref": format!("../{}", outside.file_name().unwrap().to_string_lossy())}
+                ]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_repo_sync_test_tables(&conn);
+        let mut result = PullResult {
+            added: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+        sync_library_from_repo(&conn, "r1", &temp_dir, LibraryLanguage::ZhCn, &mut result);
+        assert!(result.added.is_empty());
+        assert!(
+            result.errors.iter().any(|e| e.contains("rejected")),
+            "{:?}",
+            result.errors
+        );
+
+        let _ = std::fs::remove_file(&outside);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn commands_and_docker_commands_with_same_filename_do_not_collide() {
+        let temp_dir =
+            std::env::temp_dir().join(format!("opsbatch-collision-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(temp_dir.join("commands")).unwrap();
+        std::fs::create_dir_all(temp_dir.join("docker-commands")).unwrap();
+        std::fs::write(temp_dir.join("library_cn.json"), "{}").unwrap();
+        std::fs::write(
+            temp_dir.join("commands/ps_cn.yml"),
+            "name: ps\ncommand: ps aux\n",
+        )
+        .unwrap();
+        std::fs::write(
+            temp_dir.join("docker-commands/ps_cn.yml"),
+            "name: docker ps\ncommand: docker ps\n",
+        )
+        .unwrap();
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_repo_sync_test_tables(&conn);
+        let mut result = PullResult {
+            added: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+        sync_library_from_repo(&conn, "r1", &temp_dir, LibraryLanguage::ZhCn, &mut result);
+        assert!(result.errors.is_empty(), "{:?}", result.errors);
+        assert_eq!(result.added.len(), 2);
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn sync_rejects_symlinked_library_metadata_and_script_meta_and_top_level_dirs() {
+        use std::os::unix::fs::symlink;
+
+        let base =
+            std::env::temp_dir().join(format!("opsbatch-symlink-test-{}", uuid::Uuid::new_v4()));
+        let outside = base.join("outside");
+        let repo_dir = base.join("repo");
+        std::fs::create_dir_all(outside.join("commands")).unwrap();
+        std::fs::create_dir_all(outside.join("docker-commands")).unwrap();
+        std::fs::create_dir_all(outside.join("scripts")).unwrap();
+        std::fs::create_dir_all(outside.join("quick-actions")).unwrap();
+        std::fs::create_dir_all(&repo_dir).unwrap();
+
+        let outside_lib = outside.join("library_cn.json");
+        std::fs::write(&outside_lib, "{}").unwrap();
+        let outside_meta = outside.join("secret.meta.json");
+        std::fs::write(&outside_meta, r#"{"name":"LEAKED_META"}"#).unwrap();
+        std::fs::write(
+            outside.join("commands/evil_cn.yml"),
+            "name: evil\ncommand: id\n",
+        )
+        .unwrap();
+        std::fs::write(
+            outside.join("docker-commands/evil_cn.yml"),
+            "name: evil-docker\ncommand: docker ps\n",
+        )
+        .unwrap();
+        std::fs::write(outside.join("scripts/evil_cn.sh"), "echo evil").unwrap();
+        std::fs::write(
+            outside.join("quick-actions/evil_cn.json"),
+            r#"{"name":"evil-qa","steps":[]}"#,
+        )
+        .unwrap();
+
+        // Case 1: symlinked library_cn.json and all four top-level directories.
+        symlink(&outside_lib, repo_dir.join("library_cn.json")).unwrap();
+        symlink(outside.join("commands"), repo_dir.join("commands")).unwrap();
+        symlink(
+            outside.join("docker-commands"),
+            repo_dir.join("docker-commands"),
+        )
+        .unwrap();
+        symlink(outside.join("scripts"), repo_dir.join("scripts")).unwrap();
+        symlink(
+            outside.join("quick-actions"),
+            repo_dir.join("quick-actions"),
+        )
+        .unwrap();
+
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        create_repo_sync_test_tables(&conn);
+        let mut result = PullResult {
+            added: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+        sync_library_from_repo(
+            &conn,
+            "r-sym",
+            &repo_dir,
+            LibraryLanguage::ZhCn,
+            &mut result,
+        );
+
+        assert!(
+            result.added.is_empty(),
+            "no symlinked items may be imported: {:?}",
+            result.added
+        );
+        assert!(
+            result
+                .errors
+                .iter()
+                .any(|e| e.contains("library_cn.json") && e.contains("symlink")),
+            "{:?}",
+            result.errors
+        );
+        for dir_name in ["commands", "docker-commands", "scripts", "quick-actions"] {
+            assert!(
+                result
+                    .errors
+                    .iter()
+                    .any(|e| e.contains(dir_name) && e.contains("symlink")),
+                "expected symlink error for {dir_name}: {:?}",
+                result.errors
+            );
+        }
+
+        // Case 2: real scripts/ directory containing a regular script whose .meta.json is a symlink.
+        let repo_meta = base.join("repo-meta");
+        std::fs::create_dir_all(repo_meta.join("scripts")).unwrap();
+        std::fs::write(repo_meta.join("library_cn.json"), "{}").unwrap();
+        std::fs::write(repo_meta.join("scripts/demo_cn.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        symlink(&outside_meta, repo_meta.join("scripts/demo_cn.meta.json")).unwrap();
+
+        let mut result2 = PullResult {
+            added: Vec::new(),
+            updated: Vec::new(),
+            deleted: Vec::new(),
+            errors: Vec::new(),
+        };
+        sync_library_from_repo(
+            &conn,
+            "r-sym-meta",
+            &repo_meta,
+            LibraryLanguage::ZhCn,
+            &mut result2,
+        );
+        assert!(
+            result2
+                .errors
+                .iter()
+                .any(|e| e.contains("demo_cn.meta.json") && e.contains("symlink")),
+            "{:?}",
+            result2.errors
+        );
+        let script_name: String = conn
+            .query_row(
+                "SELECT name FROM scripts WHERE source_repo_id=?1",
+                params!["r-sym-meta"],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            script_name, "demo_cn",
+            "symlinked .meta.json must not be read"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     fn create_repo_sync_test_tables(conn: &rusqlite::Connection) {
         conn.execute_batch(
             "
@@ -743,7 +1378,7 @@ command: |+
 /// the first content line's leading whitespace) and is otherwise ignored, as is
 /// the distinction between strip/keep/clip — command bodies never rely on
 /// trailing blank lines.
-fn block_scalar_header(rest: &str) -> Option<()> {
+fn block_scalar_style(rest: &str) -> Option<char> {
     let mut chars = rest.chars();
     let style = chars.next()?;
     if style != '|' && style != '>' {
@@ -757,7 +1392,7 @@ fn block_scalar_header(rest: &str) -> Option<()> {
             _ => return None,
         }
     }
-    Some(())
+    Some(style)
 }
 
 /// Strip a single layer of surrounding double or single quotes from a scalar
@@ -771,9 +1406,68 @@ fn unquote_scalar(value: &str) -> &str {
         .unwrap_or(value)
 }
 
+/// Parse a YAML inline array (`[a, "b, c", true]`) respecting single/double quotes.
+fn parse_inline_array(raw: &str) -> Option<Vec<serde_json::Value>> {
+    let inner = raw.strip_prefix('[')?.strip_suffix(']')?.trim();
+    if inner.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if q == '"' && ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+                current.push(ch);
+            } else {
+                current.push(ch);
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch == ',' {
+            items.push(parse_yaml_scalar(current.trim()));
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    if !current.trim().is_empty() {
+        items.push(parse_yaml_scalar(current.trim()));
+    }
+    Some(items)
+}
+
+fn parse_yaml_scalar(raw: &str) -> serde_json::Value {
+    let trimmed = raw.trim();
+    if (trimmed.starts_with('"') && trimmed.ends_with('"') && trimmed.len() >= 2)
+        || (trimmed.starts_with('\'') && trimmed.ends_with('\'') && trimmed.len() >= 2)
+    {
+        return serde_json::Value::String(unquote_scalar(trimmed).to_string());
+    }
+    match trimmed {
+        "true" | "True" | "TRUE" => return serde_json::Value::Bool(true),
+        "false" | "False" | "FALSE" => return serde_json::Value::Bool(false),
+        _ => {}
+    }
+    if let Some(arr) = parse_inline_array(trimmed) {
+        return serde_json::Value::Array(arr);
+    }
+    serde_json::Value::String(trimmed.to_string())
+}
+
 /// Simple YAML parser for command files with predictable structure.
-/// Handles: `key: value`, `key: |` (literal block), `key:` followed by `  - item`,
-/// and `key:` followed by `  - name: val\n    desc: val` (sequence of objects).
+/// Handles: `key: value` (strings, booleans, inline `[a, b]` arrays), `key: |`/`>` (block scalars),
+/// `key:` followed by `  - item`, and `key:` followed by `  - name: val\n    required: true`.
 fn parse_yaml_to_json(content: &str) -> serde_json::Value {
     use serde_json::{Map, Value};
     let mut map = Map::new();
@@ -798,17 +1492,12 @@ fn parse_yaml_to_json(content: &str) -> serde_json::Value {
             let key = line[..colon_pos].to_string();
             let rest = line[colon_pos + 1..].trim();
 
-            if block_scalar_header(rest).is_some() {
-                // Literal (`|`) or folded (`>`) block scalar, optionally with a
-                // chomping indicator (`-` / `+`) and/or an explicit indentation
-                // digit (e.g. `|-`, `|+`, `|2`, `>-`). Trailing blank lines are
-                // stripped uniformly — command bodies never rely on them.
+            if let Some(style) = block_scalar_style(rest) {
                 i += 1;
                 let mut block = Vec::new();
                 while i < lines.len() {
                     let next = lines[i];
                     if next.trim().is_empty() {
-                        // Empty line inside block
                         if i + 1 < lines.len()
                             && (lines[i + 1].starts_with("  ") || lines[i + 1].starts_with('\t'))
                         {
@@ -831,13 +1520,28 @@ fn parse_yaml_to_json(content: &str) -> serde_json::Value {
                 while block.last().is_some_and(|s| s.is_empty()) {
                     block.pop();
                 }
-                map.insert(key, Value::String(block.join("\n")));
+                let text = if style == '>' {
+                    let mut folded = String::new();
+                    for (idx, part) in block.iter().enumerate() {
+                        if idx > 0 {
+                            if part.is_empty() || block[idx - 1].is_empty() {
+                                folded.push('\n');
+                            } else {
+                                folded.push(' ');
+                            }
+                        }
+                        folded.push_str(part);
+                    }
+                    folded
+                } else {
+                    block.join("\n")
+                };
+                map.insert(key, Value::String(text));
                 continue;
             } else if rest.is_empty() {
                 // Sequence or empty value — try to parse as sequence of objects
                 i += 1;
 
-                // Peek ahead: are the items objects (e.g. "- name: foo") or simple strings?
                 let mut items = Vec::new();
                 while i < lines.len() {
                     let next = lines[i];
@@ -847,23 +1551,16 @@ fn parse_yaml_to_json(content: &str) -> serde_json::Value {
 
                         // Check if this "- " starts an object (contains ": ")
                         if let Some(obj_colon) = after_dash.find(": ") {
-                            // Sequence of objects
                             let mut obj = Map::new();
                             let obj_key = &after_dash[..obj_colon];
                             let obj_val = after_dash[obj_colon + 2..].trim();
-                            // Strip surrounding quotes
-                            let obj_val_unquoted = unquote_scalar(obj_val);
-                            obj.insert(
-                                obj_key.to_string(),
-                                Value::String(obj_val_unquoted.to_string()),
-                            );
+                            obj.insert(obj_key.to_string(), parse_yaml_scalar(obj_val));
                             i += 1;
 
                             // Collect continuation lines (same indentation or deeper)
                             while i < lines.len() {
                                 let cont = lines[i];
                                 let cont_trimmed = cont.trim_start();
-                                // Stop if we hit another list item or a top-level key
                                 if cont_trimmed.starts_with("- ")
                                     || (!cont.starts_with(' ')
                                         && !cont.starts_with('\t')
@@ -877,16 +1574,16 @@ fn parse_yaml_to_json(content: &str) -> serde_json::Value {
                                 if let Some(cpos) = cont_trimmed.find(": ") {
                                     let ck = cont_trimmed[..cpos].to_string();
                                     let cv = cont_trimmed[cpos + 2..].trim();
-                                    let cv_unquoted = unquote_scalar(cv);
-                                    obj.insert(ck, Value::String(cv_unquoted.to_string()));
+                                    obj.insert(ck, parse_yaml_scalar(cv));
+                                } else if let Some(ck) = cont_trimmed.strip_suffix(':') {
+                                    obj.insert(ck.to_string(), Value::String(String::new()));
                                 }
                                 i += 1;
                             }
 
                             items.push(Value::Object(obj));
                         } else {
-                            // Simple string item
-                            items.push(Value::String(after_dash.to_string()));
+                            items.push(parse_yaml_scalar(after_dash));
                             i += 1;
                         }
                     } else if trimmed == "-" {
@@ -899,8 +1596,7 @@ fn parse_yaml_to_json(content: &str) -> serde_json::Value {
                 map.insert(key, Value::Array(items));
                 continue;
             } else {
-                // Simple scalar
-                map.insert(key, Value::String(unquote_scalar(rest).to_string()));
+                map.insert(key, parse_yaml_scalar(rest));
                 i += 1;
                 continue;
             }
@@ -928,12 +1624,13 @@ fn platform_array_to_string(platforms: &[serde_json::Value]) -> String {
     }
 }
 
-/// Generate a deterministic ID for a repo-synced library item.
-fn repo_item_id(repo_id: &str, relative_path: &str) -> String {
+/// Generate a deterministic collision-resistant ID for a repo-synced library item using SHA-256.
+fn repo_item_id(repo_id: &str, namespace: &str, relative_path: &str) -> String {
+    let scoped = format!("{}:{}", namespace, relative_path);
     format!(
-        "repo-{:016x}-{:016x}",
-        md5_hash(repo_id.as_bytes()),
-        md5_hash(relative_path.as_bytes())
+        "repo-{}-{}",
+        sha256_prefix(repo_id.as_bytes(), 8),
+        sha256_prefix(scoped.as_bytes(), 8)
     )
 }
 
@@ -970,11 +1667,23 @@ fn import_commands_recursive(
     };
 
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            result
+                .errors
+                .push(format!("symlink skipped: {}", entry.path().display()));
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             import_commands_recursive(
                 conn, repo_id, &path, base_dir, language, item_label, tag_hint, result,
             );
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
@@ -990,7 +1699,7 @@ fn import_commands_recursive(
             .unwrap_or(&path)
             .to_string_lossy()
             .to_string();
-        let id = repo_item_id(repo_id, &relative);
+        let id = repo_item_id(repo_id, item_label, &relative);
 
         let content = match std::fs::read_to_string(&path) {
             Ok(c) => c,
@@ -1063,40 +1772,7 @@ fn import_commands_recursive(
         let parameters = yaml
             .get("parameters")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                let transformed: Vec<serde_json::Value> = arr
-                    .iter()
-                    .map(|p| {
-                        let mut obj = serde_json::Map::new();
-                        obj.insert(
-                            "name".to_string(),
-                            p.get("name")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::String(String::new())),
-                        );
-                        obj.insert(
-                            "description".to_string(),
-                            p.get("description")
-                                .cloned()
-                                .unwrap_or(serde_json::Value::String(String::new())),
-                        );
-                        obj.insert(
-                            "required".to_string(),
-                            p.get("required")
-                                .and_then(|v| v.as_bool())
-                                .map(serde_json::Value::Bool)
-                                .unwrap_or(serde_json::Value::Bool(false)),
-                        );
-                        let default_val = p
-                            .get("default")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::String(String::new()));
-                        obj.insert("defaultValue".to_string(), default_val);
-                        serde_json::Value::Object(obj)
-                    })
-                    .collect();
-                serde_json::to_string(&transformed).unwrap_or_else(|_| "[]".to_string())
-            })
+            .map(|arr| normalize_yaml_parameters(arr))
             .unwrap_or_else(|| "[]".to_string());
 
         match conn.execute(
@@ -1115,43 +1791,52 @@ fn import_commands_recursive(
 // Import scripts
 // ---------------------------------------------------------------------------
 
+/// 将 YAML 标量字段归一化为字符串 `Value::String`，防止 `default: true/false` 或数值破坏下游 `Param` 反序列化。
+fn yaml_scalar_to_string_value(val: Option<&serde_json::Value>) -> serde_json::Value {
+    let s = match val {
+        None | Some(serde_json::Value::Null) => String::new(),
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Bool(b)) => b.to_string(),
+        Some(serde_json::Value::Number(n)) => n.to_string(),
+        Some(other) => other.to_string(),
+    };
+    serde_json::Value::String(s)
+}
+
+fn normalize_yaml_parameters(arr: &[serde_json::Value]) -> String {
+    let transformed: Vec<serde_json::Value> = arr
+        .iter()
+        .map(|p| {
+            let mut obj = serde_json::Map::new();
+            obj.insert(
+                "name".to_string(),
+                yaml_scalar_to_string_value(p.get("name")),
+            );
+            obj.insert(
+                "description".to_string(),
+                yaml_scalar_to_string_value(p.get("description")),
+            );
+            obj.insert(
+                "required".to_string(),
+                p.get("required")
+                    .and_then(|v| v.as_bool())
+                    .map(serde_json::Value::Bool)
+                    .unwrap_or(serde_json::Value::Bool(false)),
+            );
+            obj.insert(
+                "defaultValue".to_string(),
+                yaml_scalar_to_string_value(p.get("default")),
+            );
+            serde_json::Value::Object(obj)
+        })
+        .collect();
+    serde_json::to_string(&transformed).unwrap_or_else(|_| "[]".to_string())
+}
+
 fn script_parameters_from_meta(meta: &serde_json::Value) -> String {
     meta.get("parameters")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            let transformed: Vec<serde_json::Value> = arr
-                .iter()
-                .map(|p| {
-                    let mut obj = serde_json::Map::new();
-                    obj.insert(
-                        "name".to_string(),
-                        p.get("name")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::String(String::new())),
-                    );
-                    obj.insert(
-                        "description".to_string(),
-                        p.get("description")
-                            .cloned()
-                            .unwrap_or(serde_json::Value::String(String::new())),
-                    );
-                    obj.insert(
-                        "required".to_string(),
-                        p.get("required")
-                            .and_then(|v| v.as_bool())
-                            .map(serde_json::Value::Bool)
-                            .unwrap_or(serde_json::Value::Bool(false)),
-                    );
-                    let default_val = p
-                        .get("default")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::String(String::new()));
-                    obj.insert("defaultValue".to_string(), default_val);
-                    serde_json::Value::Object(obj)
-                })
-                .collect();
-            serde_json::to_string(&transformed).unwrap_or_else(|_| "[]".to_string())
-        })
+        .map(|arr| normalize_yaml_parameters(arr))
         .unwrap_or_else(|| "[]".to_string())
 }
 
@@ -1187,9 +1872,21 @@ fn import_scripts_recursive(
     };
 
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            result
+                .errors
+                .push(format!("symlink skipped: {}", entry.path().display()));
+            continue;
+        }
         let path = entry.path();
-        if path.is_dir() {
+        if ft.is_dir() {
             import_scripts_recursive(conn, repo_id, &path, base_dir, language_filter, result);
+            continue;
+        }
+        if !ft.is_file() {
             continue;
         }
 
@@ -1232,7 +1929,7 @@ fn import_scripts_recursive(
                 .unwrap_or_default()
                 .to_string_lossy()
                 .to_string();
-            let id = repo_item_id(repo_id, &relative);
+            let id = repo_item_id(repo_id, "script", &relative);
             let name = meta
                 .get("name")
                 .and_then(|v| v.as_str())
@@ -1286,7 +1983,7 @@ fn import_scripts_recursive(
             .unwrap_or(&path)
             .to_string_lossy()
             .to_string();
-        let id = repo_item_id(repo_id, &relative);
+        let id = repo_item_id(repo_id, "script", &relative);
 
         // Read script content
         let content = match std::fs::read_to_string(&path) {
@@ -1325,38 +2022,58 @@ fn import_scripts_recursive(
         let mut url = String::new();
         let mut platform = "linux".to_string();
 
-        if meta_path.exists() {
-            if let Ok(meta_content) = std::fs::read_to_string(&meta_path) {
-                if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_content) {
-                    if let Some(v) = meta.get("name").and_then(|v| v.as_str()) {
-                        name = v.to_string();
-                    }
-                    if let Some(v) = meta.get("language").and_then(|v| v.as_str()) {
-                        language = v.to_string();
-                    }
-                    if let Some(v) = meta.get("category").and_then(|v| v.as_str()) {
-                        category = v.to_string();
-                    }
-                    if let Some(arr) = meta.get("tags").and_then(|v| v.as_array()) {
-                        if let Ok(s) = serde_json::to_string(arr) {
-                            tags = s;
+        match std::fs::symlink_metadata(&meta_path) {
+            Ok(meta_stat) => {
+                let meta_ft = meta_stat.file_type();
+                if meta_ft.is_symlink() {
+                    result
+                        .errors
+                        .push(format!("symlink skipped: {}", meta_path.display()));
+                } else if !meta_ft.is_file() {
+                    result.errors.push(format!(
+                        "non-regular script metadata skipped: {}",
+                        meta_path.display()
+                    ));
+                } else if let Ok(meta_content) = std::fs::read_to_string(&meta_path) {
+                    if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_content) {
+                        if let Some(v) = meta.get("name").and_then(|v| v.as_str()) {
+                            name = v.to_string();
                         }
+                        if let Some(v) = meta.get("language").and_then(|v| v.as_str()) {
+                            language = v.to_string();
+                        }
+                        if let Some(v) = meta.get("category").and_then(|v| v.as_str()) {
+                            category = v.to_string();
+                        }
+                        if let Some(arr) = meta.get("tags").and_then(|v| v.as_array()) {
+                            if let Ok(s) = serde_json::to_string(arr) {
+                                tags = s;
+                            }
+                        }
+                        if let Some(v) = meta.get("risk").and_then(|v| v.as_str()) {
+                            risk = v.to_string();
+                        }
+                        if let Some(v) = meta.get("description").and_then(|v| v.as_str()) {
+                            description = v.to_string();
+                        }
+                        if let Some(v) = meta.get("url").and_then(|v| v.as_str()) {
+                            url = v.to_string();
+                        }
+                        // Transform parameters from repo format to frontend format:
+                        // repo: {name, description, required, default}
+                        // frontend: {name, description, required, defaultValue}
+                        parameters = script_parameters_from_meta(&meta);
+                        platform = script_platform_from_meta(&meta, &platform);
                     }
-                    if let Some(v) = meta.get("risk").and_then(|v| v.as_str()) {
-                        risk = v.to_string();
-                    }
-                    if let Some(v) = meta.get("description").and_then(|v| v.as_str()) {
-                        description = v.to_string();
-                    }
-                    if let Some(v) = meta.get("url").and_then(|v| v.as_str()) {
-                        url = v.to_string();
-                    }
-                    // Transform parameters from repo format to frontend format:
-                    // repo: {name, description, required, default}
-                    // frontend: {name, description, required, defaultValue}
-                    parameters = script_parameters_from_meta(&meta);
-                    platform = script_platform_from_meta(&meta, &platform);
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                result.errors.push(format!(
+                    "stat script metadata {}: {}",
+                    meta_path.display(),
+                    e
+                ));
             }
         }
 
@@ -1393,10 +2110,19 @@ fn import_quick_actions(
     };
 
     for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_file() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            result
+                .errors
+                .push(format!("symlink skipped: {}", entry.path().display()));
             continue;
         }
+        if !ft.is_file() {
+            continue;
+        }
+        let path = entry.path();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         if ext != "json" {
             continue;
@@ -1410,7 +2136,7 @@ fn import_quick_actions(
             .unwrap_or(&path)
             .to_string_lossy()
             .to_string();
-        let id = repo_item_id(repo_id, &relative);
+        let id = repo_item_id(repo_id, "quick-action", &relative);
 
         let raw = match std::fs::read_to_string(&path) {
             Ok(c) => c,
@@ -1453,7 +2179,7 @@ fn import_quick_actions(
             .to_string();
 
         // Resolve steps into a single command string
-        let command = resolve_quick_action_steps(&qa, repo_path, language);
+        let command = resolve_quick_action_steps(&qa, repo_path, language, result);
 
         if command.is_empty() {
             result
@@ -1477,11 +2203,12 @@ fn import_quick_actions(
 }
 
 /// Resolve a quick-action's `steps` into a single command string by reading
-/// referenced command YAML and script files from the repo.
+/// referenced command YAML and script files from the repo (rejecting traversal/symlinks).
 fn resolve_quick_action_steps(
     qa: &serde_json::Value,
     repo_path: &Path,
     language: LibraryLanguage,
+    result: &mut PullResult,
 ) -> String {
     let steps = match qa.get("steps").and_then(|v| v.as_array()) {
         Some(s) => s,
@@ -1499,7 +2226,16 @@ fn resolve_quick_action_steps(
             _ => continue,
         };
 
-        let full_path = repo_path.join(ref_path);
+        let full_path = match safe_repo_join(repo_path, ref_path) {
+            Ok(p) => p,
+            Err(err) => {
+                result.errors.push(format!(
+                    "quick-action step rejected ({}): {}",
+                    ref_path, err
+                ));
+                continue;
+            }
+        };
         if !path_has_language_suffix(&full_path, language) {
             continue;
         }
@@ -1510,8 +2246,21 @@ fn resolve_quick_action_steps(
                     // URL-based command: generate curl download-and-execute
                     if let Some(url) = yaml.get("url").and_then(|v| v.as_str()) {
                         if !url.is_empty() {
-                            if let Ok(quoted_url) = ops_core::security::shell_quote(url) {
-                                commands.push(format!("curl -sSL {} | bash", quoted_url));
+                            match crate::params::validate_remote_script_url(url) {
+                                Ok(valid_url) => {
+                                    if let Ok(quoted_url) =
+                                        ops_core::security::shell_quote(valid_url)
+                                    {
+                                        commands
+                                            .push(format!("curl -sSL -- {} | bash", quoted_url));
+                                    }
+                                }
+                                Err(err) => {
+                                    result.errors.push(format!(
+                                        "quick-action URL rejected ({}): {}",
+                                        ref_path, err
+                                    ));
+                                }
                             }
                         }
                     } else if let Some(cmd) = yaml.get("command").and_then(|v| v.as_str()) {
@@ -1568,9 +2317,35 @@ fn sync_library_from_repo(
     )
     .unwrap_or(0);
 
+    let check_repo_subdir = |dir: &Path, label: &str, result: &mut PullResult| -> bool {
+        match std::fs::symlink_metadata(dir) {
+            Ok(meta) => {
+                let ft = meta.file_type();
+                if ft.is_symlink() {
+                    result
+                        .errors
+                        .push(format!("symlink directory rejected: {}", label));
+                    false
+                } else if !ft.is_dir() {
+                    result
+                        .errors
+                        .push(format!("non-directory entry rejected: {}", label));
+                    false
+                } else {
+                    true
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                result.errors.push(format!("stat dir {}: {}", label, e));
+                false
+            }
+        }
+    };
+
     // Import commands from YAML files
     let commands_dir = repo_path.join("commands");
-    if commands_dir.exists() {
+    if check_repo_subdir(&commands_dir, "commands", result) {
         import_commands_recursive(
             conn,
             repo_id,
@@ -1585,7 +2360,7 @@ fn sync_library_from_repo(
 
     // OpsBatch-Library 仓库的 Docker 命令位于 docker-commands/ 目录
     let docker_dir = repo_path.join("docker-commands");
-    if docker_dir.exists() {
+    if check_repo_subdir(&docker_dir, "docker-commands", result) {
         import_commands_recursive(
             conn,
             repo_id,
@@ -1600,13 +2375,13 @@ fn sync_library_from_repo(
 
     // Import scripts (with .meta.json metadata)
     let scripts_dir = repo_path.join("scripts");
-    if scripts_dir.exists() {
+    if check_repo_subdir(&scripts_dir, "scripts", result) {
         import_scripts_recursive(conn, repo_id, &scripts_dir, &scripts_dir, language, result);
     }
 
     // Import quick actions
     let qa_dir = repo_path.join("quick-actions");
-    if qa_dir.exists() {
+    if check_repo_subdir(&qa_dir, "quick-actions", result) {
         import_quick_actions(conn, repo_id, &qa_dir, repo_path, language, result);
     }
 
@@ -1662,30 +2437,32 @@ pub async fn update_startup_repos(
     };
 
     let mut results = Vec::new();
-    let language = {
-        let conn = pool.get().map_err(|e| e.to_string())?;
-        repo_sync_library_language(&conn)
-    };
 
     for (repo_id, url) in &repos {
         // 逐仓库在阻塞线程内同步，避免阻塞主线程；各仓库间串行执行。
         let data_dir_clone = data_dir.clone();
         let repo_id_clone = repo_id.clone();
-        let language_value = Some(language.app_language().to_string());
         let pool_clone = pool.clone();
         let pull_result = tokio::task::spawn_blocking(move || {
-            pull_repo_blocking(pool_clone, data_dir_clone, repo_id_clone, language_value)
+            pull_repo_blocking(pool_clone, data_dir_clone, repo_id_clone, None)
         })
         .await
         .map_err(|e| e.to_string());
 
         match pull_result {
-            Ok(Ok(_pull_result)) => {
+            Ok(Ok(pull_result)) => {
+                let failed = pull_result.added.is_empty()
+                    && pull_result.updated.is_empty()
+                    && !pull_result.errors.is_empty();
                 results.push(StartupUpdateResult {
                     repo_id: repo_id.clone(),
                     url: url.clone(),
-                    pulled: true,
-                    message: "同步成功".to_string(),
+                    pulled: !failed,
+                    message: if failed {
+                        format!("同步失败: {}", pull_result.errors.join("; "))
+                    } else {
+                        "同步成功".to_string()
+                    },
                 });
             }
             Ok(Err(e)) => results.push(StartupUpdateResult {
@@ -1713,4 +2490,33 @@ pub async fn run_startup_repo_updates(
     let results = update_startup_repos(core.data_dir().to_path_buf(), pool).await?;
     log_startup_repo_update_summary(core, &results);
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalize_yaml_parameters_coerces_bool_and_number_defaults_to_strings() {
+        let arr = vec![serde_json::json!({
+            "name": "verbose",
+            "description": 42,
+            "required": true,
+            "default": false
+        })];
+        let json_str = normalize_yaml_parameters(&arr);
+        let parsed: Vec<serde_json::Value> = serde_json::from_str(&json_str).unwrap();
+        assert_eq!(parsed[0]["name"], serde_json::json!("verbose"));
+        assert_eq!(parsed[0]["description"], serde_json::json!("42"));
+        assert_eq!(parsed[0]["required"], serde_json::json!(true));
+        assert_eq!(parsed[0]["defaultValue"], serde_json::json!("false"));
+    }
+
+    #[test]
+    fn repo_cache_dir_distinguishes_branches_for_same_url() {
+        let base = Path::new("/tmp/repos");
+        let d_main = repo_cache_dir(base, "https://github.com/mio/ops.git", "main");
+        let d_dev = repo_cache_dir(base, "https://github.com/mio/ops.git", "dev");
+        assert_ne!(d_main, d_dev);
+    }
 }

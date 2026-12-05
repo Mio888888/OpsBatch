@@ -192,6 +192,7 @@ pub(crate) struct FenceBlock {
     pub language: String,
     pub code: String,
     pub start_index: usize,
+    pub end_index: usize,
 }
 
 struct CommandPlanCandidate {
@@ -208,8 +209,6 @@ static PLAN_OPEN_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)<COMMAND_PLAN\s*>?").unwrap());
 static PLAN_CLOSE_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)</COMMAND_PLAN?>?").unwrap());
-static FENCE_END_RE: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?:\r?\n)?(?:```|~~~)[ \t]*(\r?\n|$)").unwrap());
 static TRAILING_PUNCT_RE: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#"^\s*["'}\])]*[。.!！]*\s*$"#).unwrap());
 static STRIP_PLAN_FULL: LazyLock<Regex> =
@@ -457,7 +456,7 @@ fn extract_command_plan_candidate(content: &str) -> Option<CommandPlanCandidate>
         return Some(CommandPlanCandidate {
             raw_plan: block.code.trim().to_string(),
             start_index: block.start_index,
-            end_index: find_fence_end(content, block.start_index),
+            end_index: block.end_index,
         });
     }
     None
@@ -467,14 +466,6 @@ fn looks_like_command_plan_json(raw: &str) -> bool {
     serde_json::from_str::<serde_json::Value>(raw)
         .map(|v| v.get("steps").is_some_and(|s| s.is_array()))
         .unwrap_or(false)
-}
-
-pub(crate) fn find_fence_end(content: &str, fence_start: usize) -> usize {
-    let rest = &content[fence_start..];
-    match FENCE_END_RE.captures(rest) {
-        Some(caps) => fence_start + caps.get(1).unwrap().start(),
-        None => content.len(),
-    }
 }
 
 fn remove_command_plan_from_display(content: &str, candidate: &CommandPlanCandidate) -> String {
@@ -684,6 +675,7 @@ fn try_fence_at(content: &str, m: usize) -> Option<(FenceBlock, usize)> {
                             language: normalize_fence_language(info),
                             code: content[body_start..i].to_string(),
                             start_index: m,
+                            end_index: k,
                         },
                         k,
                     ));
@@ -1023,5 +1015,13 @@ mod tests {
     fn unterminated_fence_is_ignored() {
         let result = parse_ai_pending_actions("```bash\nls -la");
         assert!(result.actions.is_empty());
+    }
+
+    #[test]
+    fn tilde_json_fence_containing_backticks_strips_full_block() {
+        let content = "说明前\n~~~json\n{\"version\":1,\"summary\":\"检查\",\"steps\":[{\"description\":\"查看\",\"command\":\"echo ```demo```\",\"intent\":\"observe\",\"expectedOutcome\":\"ok\"}]}\n~~~\n说明后";
+        let result = parse_ai_pending_actions_with_plan(content, true);
+        assert_eq!(result.actions.len(), 1);
+        assert_eq!(result.display_content, "说明前\n\n说明后");
     }
 }

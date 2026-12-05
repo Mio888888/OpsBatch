@@ -381,6 +381,8 @@ pub fn save_prefs(db: &Database, prefs: &AiPrefs) -> Result<(), String> {
         )
         .map_err(|e| e.to_string())?;
     }
+    // 配置变更后清理隐私脱敏会话缓存，确保关闭或变更规则立即生效
+    privacy::clear_sessions();
     sync_legacy_config(db, &prefs)
 }
 

@@ -4,7 +4,7 @@ use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{h_flex, v_flex, Icon};
@@ -53,6 +53,8 @@ pub struct GeneralSection {
     minimize: bool,
     loaded: bool,
     saving: bool,
+    load_seq: u64,
+    dirty: bool,
     _subs: Vec<Subscription>,
 }
 
@@ -68,7 +70,7 @@ impl GeneralSection {
         ];
         let current = crate::language::current_mode(cx).as_str();
         let language = cx.new(|cx| new_select(modes, current, window, cx));
-        let subs = vec![cx.subscribe_in(&language, window, |_, _, ev, window, cx| {
+        let mut subs = vec![cx.subscribe_in(&language, window, |_, _, ev, window, cx| {
             if let Some(mode) = confirmed_value(ev).and_then(|v| LanguageMode::parse(&v)) {
                 if mode != crate::language::current_mode(cx) {
                     crate::language::set_mode(mode, cx);
@@ -79,14 +81,26 @@ impl GeneralSection {
         let number = |window: &mut Window, cx: &mut Context<Self>, v: u32| {
             cx.new(|cx| InputState::new(window, cx).default_value(v.to_string()))
         };
+        let concurrency = number(window, cx, DEFAULT_CONCURRENCY);
+        let timeout = number(window, cx, DEFAULT_TIMEOUT);
+        let retention = number(window, cx, DEFAULT_RETENTION_DAYS);
+        for input in [&concurrency, &timeout, &retention] {
+            subs.push(cx.subscribe(input, |this, _, ev: &InputEvent, _| {
+                if this.loaded && matches!(ev, InputEvent::Change) {
+                    this.dirty = true;
+                }
+            }));
+        }
         let mut this = Self {
             language,
-            concurrency: number(window, cx, DEFAULT_CONCURRENCY),
-            timeout: number(window, cx, DEFAULT_TIMEOUT),
-            retention: number(window, cx, DEFAULT_RETENTION_DAYS),
+            concurrency,
+            timeout,
+            retention,
             minimize: true,
             loaded: false,
             saving: false,
+            load_seq: 0,
+            dirty: false,
             _subs: subs,
         };
         this.load(window, cx);
@@ -94,15 +108,20 @@ impl GeneralSection {
     }
 
     fn load(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let map = ops_core::rt::run(async move {
-                ops_core::settings::get_general_settings(&ctx.db).await
+                ops_core::settings::get_general_settings(&core.db).await
             })
             .await
             .and_then(|r| r)
             .unwrap_or_default();
             let _ = this.update_in(cx, |this, window, cx| {
+                if this.load_seq != seq || this.dirty || this.saving {
+                    return;
+                }
                 let get = |k: &str, min, max, d| {
                     clamp_number(map.get(k).map(String::as_str).unwrap_or(""), min, max, d)
                 };
@@ -111,6 +130,8 @@ impl GeneralSection {
                     get("defaultTimeout", 1, 3600, DEFAULT_TIMEOUT),
                     get("logRetentionDays", 7, 365, DEFAULT_RETENTION_DAYS),
                 );
+                // 先临时置位 loaded=false，避免填充初始值触发 dirty 标记
+                this.loaded = false;
                 this.concurrency
                     .update(cx, |s, cx| s.set_value(c.to_string(), window, cx));
                 this.timeout
@@ -121,7 +142,9 @@ impl GeneralSection {
                     .get("minimizeToTray")
                     .map(|v| v != "false")
                     .unwrap_or(true);
+                crate::ui_state::set_minimize_to_tray(this.minimize, cx);
                 this.loaded = true;
+                this.dirty = false;
                 cx.notify();
             });
         })
@@ -138,6 +161,7 @@ impl GeneralSection {
 
     pub fn set_minimize_to_tray(&mut self, on: bool, cx: &mut Context<Self>) {
         self.minimize = on;
+        self.dirty = true;
         cx.notify();
     }
 
@@ -158,26 +182,39 @@ impl GeneralSection {
             read(&self.retention, 7, 365, DEFAULT_RETENTION_DAYS, cx),
         );
         // show the clamped values the user actually gets
+        let was_loaded = self.loaded;
+        self.loaded = false;
         self.concurrency
             .update(cx, |s, cx| s.set_value(c.to_string(), window, cx));
         self.timeout
             .update(cx, |s, cx| s.set_value(t.to_string(), window, cx));
         self.retention
             .update(cx, |s, cx| s.set_value(r.to_string(), window, cx));
-        let map = general_map(c, t, self.minimize, r);
-        let ctx = crate::services::ctx(cx);
+        self.loaded = was_loaded;
+        let minimize = self.minimize;
+        let map = general_map(c, t, minimize, r);
+        let core = crate::services::core(cx);
+        self.load_seq = self.load_seq.wrapping_add(1);
         self.saving = true;
         cx.notify();
+        let app = cx.to_async();
         cx.spawn_in(window, async move |this, cx| {
             let res = ops_core::rt::run(async move {
-                ops_core::settings::save_general_settings(&ctx.db, map).await
+                ops_core::settings::save_general_settings(&core.db, map).await
             })
             .await
             .and_then(|r| r);
+            if res.is_ok() {
+                // 不依赖设置窗口实体是否仍存活，落盘成功后立即同步全局托盘状态。
+                app.update(|cx| crate::ui_state::set_minimize_to_tray(minimize, cx));
+            }
             let _ = this.update_in(cx, |this, window, cx| {
                 this.saving = false;
                 match res {
-                    Ok(()) => toast::success(window, cx, t!("settings.generalSaved")),
+                    Ok(()) => {
+                        this.dirty = false;
+                        toast::success(window, cx, t!("settings.generalSaved"));
+                    }
                     Err(e) => toast::error(window, cx, t!("common.operationFailed", error = e)),
                 }
                 cx.notify();

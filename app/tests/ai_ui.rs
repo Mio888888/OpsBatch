@@ -231,7 +231,8 @@ fn ai_fixture(
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    std::thread::sleep(Duration::from_millis(600));
+    let pane = active_pane(cx);
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
     win(cx, &fx, |w, cx| {
         w.render_frame(cx);
@@ -538,10 +539,11 @@ fn inline_panel_generates_a_command_and_puts_it_on_the_prompt_without_running_it
     wait_until(cx, "command text on the prompt", |cx| {
         active_pane(cx).read_with(cx, |p, _| p.buffer_text().contains("ls -la"))
     });
-    std::thread::sleep(Duration::from_millis(500));
     cx.run_until_parked();
     assert!(
-        !active_pane(cx).read_with(cx, |p, _| p.buffer_text().contains("drwx")),
+        active_pane(cx).read_with(cx, |p, _| {
+            p.engine().cursor_line_text().contains("ls -la") && !p.buffer_text().contains("drwx")
+        }),
         "no Enter was sent"
     );
 
@@ -658,7 +660,7 @@ fn confirm_mode_waits_for_the_click_and_a_matching_grant_skips_it(cx: &mut TestA
     send_text(cx, &fx, &panel, "检查磁盘");
     wait_idle(cx, &sid);
     wait_until(cx, "plan assessed", |cx| pending_with_assessment(cx, &sid));
-    std::thread::sleep(Duration::from_millis(300));
+    ops_core::rt::block_on(tokio::task::yield_now());
     cx.run_until_parked();
     assert!(!executed(cx, &sid), "nothing runs before the click");
 
@@ -705,9 +707,10 @@ fn confirm_mode_waits_for_the_click_and_a_matching_grant_skips_it(cx: &mut TestA
 fn observer_mode_and_the_blocklist_refuse_commands(cx: &mut TestAppContext) {
     let _s = serial();
     let (fx, _mock, _tp, panel, sid) = ai_fixture(cx);
-    set_prefs(&fx, |p| {
+    let prefs = set_prefs(&fx, |p| {
         p.global_permission_mode = ops_ai::prefs::PermissionMode::Observer
     });
+    cx.update(|cx| opsbatch_app::ai::runtime::set(cx, ops_ai::prefs::RuntimeLimits::from(prefs)));
     send_text(cx, &fx, &panel, "检查磁盘");
     wait_idle(cx, &sid);
     wait_until(cx, "plan assessed", |cx| pending_with_assessment(cx, &sid));
@@ -943,4 +946,177 @@ fn search_runs_the_query_and_sends_the_results_as_context(cx: &mut TestAppContex
         )
     });
     assert_eq!(text_of(cx, &panel), "");
+}
+
+#[gpui_kit::test]
+#[cfg_attr(windows, ignore = "types POSIX shell syntax into the local shell")]
+fn context_scoped_permission_grants_stay_isolated_by_session_and_host(cx: &mut TestAppContext) {
+    use ops_ai::client::apply_prefs_policy_with_context;
+    use ops_ai::prefs::{PermissionGrantRule, RuntimeLimits};
+
+    let _s = serial();
+    let (fx, _mock, _tp, panel, sid) = ai_fixture(cx);
+
+    // Direct policy checks across host, session and unsafe redirect boundaries.
+    let mut limits = RuntimeLimits::default();
+    limits.permission_grants.push(PermissionGrantRule {
+        id: "g-host".into(),
+        capability_id: "terminal.execute".into(),
+        session_pattern: "host:prod-1".into(),
+        command_pattern: Some("echo *".into()),
+        ..Default::default()
+    });
+    limits.permission_grants.push(PermissionGrantRule {
+        id: "g-sess".into(),
+        capability_id: "terminal.execute".into(),
+        session_pattern: sid.clone(),
+        command_pattern: Some("echo ai-mark-42".into()),
+        ..Default::default()
+    });
+    let safe_cmd = ai_assess_action(&fx.ctx.db, "echo ai-mark-42".into()).unwrap();
+    assert_eq!(
+        apply_prefs_policy_with_context(
+            safe_cmd.clone(),
+            "echo ai-mark-42",
+            &limits,
+            Some("sess-a"),
+            Some("prod-1"),
+        )
+        .decision,
+        AiActionDecision::Safe
+    );
+    assert_eq!(
+        apply_prefs_policy_with_context(
+            safe_cmd.clone(),
+            "echo ai-mark-42",
+            &limits,
+            Some("sess-a"),
+            Some("staging-2"),
+        )
+        .decision,
+        AiActionDecision::Confirm
+    );
+    assert_eq!(
+        apply_prefs_policy_with_context(
+            safe_cmd.clone(),
+            "echo ai-mark-42",
+            &limits,
+            None,
+            Some("prod-1"),
+        )
+        .decision,
+        AiActionDecision::Confirm
+    );
+    let redirect = ai_assess_action(&fx.ctx.db, "echo ai-mark-42 > /tmp/pwn".into()).unwrap();
+    assert_ne!(
+        apply_prefs_policy_with_context(
+            redirect,
+            "echo ai-mark-42 > /tmp/pwn",
+            &limits,
+            Some("sess-a"),
+            Some("prod-1"),
+        )
+        .decision,
+        AiActionDecision::Safe
+    );
+    assert_eq!(
+        apply_prefs_policy_with_context(
+            safe_cmd.clone(),
+            "echo ai-mark-42",
+            &limits,
+            Some(&sid),
+            None
+        )
+        .decision,
+        AiActionDecision::Safe
+    );
+    assert_eq!(
+        apply_prefs_policy_with_context(
+            safe_cmd,
+            "echo ai-mark-42",
+            &limits,
+            Some("other-sess"),
+            None
+        )
+        .decision,
+        AiActionDecision::Confirm
+    );
+
+    // Through the live AiStore + panel: non-matching session/host grants still require confirmation.
+    let prefs = set_prefs(&fx, |p| {
+        p.permission_grants = vec![
+            PermissionGrantRule {
+                id: "g-other-sess".into(),
+                capability_id: "terminal.execute".into(),
+                session_pattern: "other-session-only".into(),
+                command_pattern: Some("echo ai-mark-42".into()),
+                ..Default::default()
+            },
+            PermissionGrantRule {
+                id: "g-other-host".into(),
+                capability_id: "terminal.execute".into(),
+                session_pattern: "host:prod-1".into(),
+                command_pattern: Some("echo ai-mark-42".into()),
+                ..Default::default()
+            },
+        ];
+    });
+    cx.update(|cx| opsbatch_app::ai::runtime::set(cx, RuntimeLimits::from(prefs)));
+
+    send_text(cx, &fx, &panel, "检查磁盘");
+    wait_idle(cx, &sid);
+    wait_until(cx, "plan assessed", |cx| pending_with_assessment(cx, &sid));
+    ops_core::rt::block_on(tokio::task::yield_now());
+    cx.run_until_parked();
+    assert!(
+        !executed(cx, &sid),
+        "mismatched grants must not auto-execute"
+    );
+    cx.update(|cx| {
+        let action = ai_store(cx)
+            .read(cx)
+            .session(&sid)
+            .unwrap()
+            .pending_actions()[0]
+            .clone();
+        assert_eq!(
+            action.assessment.unwrap().decision,
+            AiActionDecision::Confirm
+        );
+    });
+    win(cx, &fx, |w, cx| {
+        w.render_frame(cx);
+        w.click("ai-reject-0", cx);
+    });
+
+    // Adding a grant scoped to the active session lifts confirmation to PERMISSION_GRANT.
+    let prefs = set_prefs(&fx, |p| {
+        p.permission_grants.push(PermissionGrantRule {
+            id: "g-this-sess".into(),
+            capability_id: "terminal.execute".into(),
+            session_pattern: sid.clone(),
+            command_pattern: Some("echo ai-mark-42".into()),
+            ..Default::default()
+        });
+    });
+    cx.update(|cx| opsbatch_app::ai::runtime::set(cx, RuntimeLimits::from(prefs)));
+
+    send_text(cx, &fx, &panel, "检查磁盘");
+    wait_until(cx, "session-scoped grant ran command", |cx| {
+        executed(cx, &sid)
+    });
+    cx.update(|cx| {
+        let rule = ai_store(cx)
+            .read(cx)
+            .session(&sid)
+            .unwrap()
+            .executed_actions()[0]
+            .assessment
+            .as_ref()
+            .unwrap()
+            .matched_rule
+            .clone();
+        assert_eq!(rule, "PERMISSION_GRANT");
+    });
+    wait_idle(cx, &sid);
 }

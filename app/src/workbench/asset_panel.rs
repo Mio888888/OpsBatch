@@ -1,6 +1,9 @@
 //! Left sidebar with the host tree (port of the asset panel in MainLayout.tsx, read/select side; editing dialogs,
 //! context menus and drag & drop arrive with M3).
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
@@ -10,6 +13,7 @@ use gpui_kit::component::menu::ContextMenuExt as _;
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use ops_cloud::HostCloudLinkInfo;
 use ops_i18n::t;
 
 use crate::asset_menu::{self, MenuEnv};
@@ -55,6 +59,15 @@ impl Render for DragPreview {
     }
 }
 
+struct CachedAssetTree {
+    query: String,
+    default_name: String,
+    lang: ops_i18n::Language,
+    rows: Arc<Vec<TreeRow>>,
+    visible: usize,
+    auto: Arc<std::collections::HashSet<String>>,
+}
+
 pub struct AssetPanel {
     assets: Entity<AssetsStore>,
     search: Entity<InputState>,
@@ -62,7 +75,13 @@ pub struct AssetPanel {
     expand: ExpandState,
     /// "Recent connections" block above the tree (open by default).
     recent_open: bool,
+    cached_tree: Option<CachedAssetTree>,
+    /// 已纳管主机对应的云实例关联缓存（`host_id -> HostCloudLinkInfo`）。
+    cloud_links: HashMap<String, HostCloudLinkInfo>,
+    cloud_links_loading: bool,
+    links_seq: u64,
     _subs: Vec<Subscription>,
+    _cloud_links_task: Option<Task<()>>,
 }
 
 impl EventEmitter<AssetPanelEvent> for AssetPanel {}
@@ -72,27 +91,105 @@ impl AssetPanel {
         let search =
             cx.new(|cx| InputState::new(window, cx).placeholder(t!("assets.searchPlaceholder")));
         let subs = vec![
-            cx.observe(&assets, |_, _, cx| cx.notify()),
-            cx.subscribe(&assets, |_, _, _: &AssetsEvent, cx| cx.notify()),
+            cx.observe(&assets, |this: &mut Self, _, cx| {
+                this.cached_tree = None;
+                cx.notify();
+            }),
+            cx.subscribe(&assets, |this: &mut Self, _, ev: &AssetsEvent, cx| {
+                this.cached_tree = None;
+                if matches!(ev, AssetsEvent::Loaded) {
+                    this.reload_cloud_links(cx);
+                }
+                cx.notify();
+            }),
             cx.subscribe_in(
                 &search,
                 window,
                 |this: &mut Self, state, ev: &InputEvent, _window, cx| {
                     if matches!(ev, InputEvent::Change) {
                         this.query = state.read(cx).value().to_string();
+                        this.cached_tree = None;
                         cx.notify();
                     }
                 },
             ),
         ];
-        Self {
+        let _cloud_links_task = cx
+            .try_global::<crate::services::Services>()
+            .map(|services| {
+                let rx = services
+                    .core
+                    .events
+                    .subscribe(crate::cloud::CLOUD_LINKS_CHANGED_TOPIC);
+                cx.spawn(async move |this, cx| {
+                    while rx.recv_async().await.is_ok() {
+                        if this
+                            .update(cx, |this, cx| this.reload_cloud_links(cx))
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                })
+            });
+        let mut this = Self {
             assets,
             search,
             query: String::new(),
             expand: ExpandState::default(),
             recent_open: true,
+            cached_tree: None,
+            cloud_links: HashMap::new(),
+            cloud_links_loading: false,
+            links_seq: 0,
             _subs: subs,
-        }
+            _cloud_links_task,
+        };
+        this.reload_cloud_links(cx);
+        this
+    }
+
+    /// 异步从数据库刷新主机与云实例的纳管关联缓存，使用递增序号防止并发响应乱序覆盖。
+    pub fn reload_cloud_links(&mut self, cx: &mut Context<Self>) {
+        let Some(services) = cx.try_global::<crate::services::Services>() else {
+            return;
+        };
+        let core = services.core.clone();
+        self.links_seq += 1;
+        let seq = self.links_seq;
+        self.cloud_links_loading = true;
+
+        cx.spawn(async move |this, cx| {
+            let res = ops_core::rt::run_blocking(move || {
+                ops_cloud::service::list_host_cloud_links(&core.db)
+            })
+            .await;
+
+            let _ = this.update(cx, |this, cx| {
+                if seq != this.links_seq {
+                    return;
+                }
+                this.cloud_links_loading = false;
+                if let Ok(Ok(links)) = res {
+                    this.cloud_links = links
+                        .into_iter()
+                        .map(|item| (item.host_id.clone(), item))
+                        .collect();
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// 查询指定主机的云端关联信息（若有）。
+    pub fn cloud_link(&self, host_id: &str) -> Option<&HostCloudLinkInfo> {
+        self.cloud_links.get(host_id)
+    }
+
+    /// 返回云关联信息是否仍在后台加载中。
+    pub fn cloud_links_loading(&self) -> bool {
+        self.cloud_links_loading
     }
 
     pub fn query(&self) -> &str {
@@ -294,39 +391,63 @@ impl Render for AssetPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let ui = crate::theme::ui(cx);
-        let store = self.assets.read(cx);
-        let default_name = if store.default_group_name.trim().is_empty() {
-            t!("assets.defaultGroup")
-        } else {
-            store.default_group_name.clone()
+        let (default_name, total, selected_count, loading, linux_targets, error, lang) = {
+            let store = self.assets.read(cx);
+            let default_name = if store.default_group_name.trim().is_empty() {
+                t!("assets.defaultGroup")
+            } else {
+                store.default_group_name.clone()
+            };
+            (
+                default_name,
+                store.hosts.len(),
+                store.selected.len(),
+                store.loading,
+                store.selected_linux_host_ids(),
+                store.error.clone(),
+                ops_i18n::current_language(),
+            )
         };
-        let rows = build_rows(
-            &store.hosts,
-            &store.groups,
-            &self.query,
-            &default_name,
-            &self.expand,
-            &store.selected,
-        );
-        let total = store.hosts.len();
-        let visible = store
-            .hosts
-            .iter()
-            .filter(|h| host_matches(h, &self.query))
-            .count();
-        let selected_count = store.selected.len();
-        let loading = store.loading;
+        let cache_hit = self.cached_tree.as_ref().is_some_and(|c| {
+            c.query == self.query && c.default_name == default_name && c.lang == lang
+        });
+        if !cache_hit {
+            let store = self.assets.read(cx);
+            let rows = build_rows(
+                &store.hosts,
+                &store.groups,
+                &self.query,
+                &default_name,
+                &self.expand,
+                &store.selected,
+            );
+            let visible = store
+                .hosts
+                .iter()
+                .filter(|h| host_matches(h, &self.query))
+                .count();
+            let auto = auto_expanded_groups(&store.hosts, &store.groups);
+            self.cached_tree = Some(CachedAssetTree {
+                query: self.query.clone(),
+                default_name,
+                lang,
+                rows: Arc::new(rows),
+                visible,
+                auto: Arc::new(auto),
+            });
+        }
+        let cached = self.cached_tree.as_ref().expect("asset tree cached");
+        let rows = Arc::clone(&cached.rows);
+        let visible = cached.visible;
+        let auto = Arc::clone(&cached.auto);
         let has_selection = selected_count > 0;
-        let linux_targets = store.selected_linux_host_ids();
-        let auto = auto_expanded_groups(&store.hosts, &store.groups);
-        let error = store.error.clone();
         let env = MenuEnv {
             store: self.assets.clone(),
             panel: cx.entity().downgrade(),
         };
 
         let mut list = Vec::with_capacity(rows.len());
-        for (index, row) in rows.into_iter().enumerate() {
+        for (index, row) in rows.iter().enumerate() {
             match row {
                 TreeRow::Group {
                     id,
@@ -338,9 +459,14 @@ impl Render for AssetPanel {
                 } => {
                     let toggle_id = id.clone();
                     let check_id = id.clone();
-                    let auto = auto.clone();
+                    let auto = Arc::clone(&auto);
                     let drop_id = id.clone();
                     let menu_id = id.clone();
+                    let name = name.clone();
+                    let depth = *depth;
+                    let host_count = *host_count;
+                    let expanded = *expanded;
+                    let check = *check;
                     let menu_env = env.clone();
                     let drop_env = env.clone();
                     list.push(
@@ -367,6 +493,7 @@ impl Render for AssetPanel {
                             }))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 this.expand.toggle(&toggle_id, &auto);
+                                this.cached_tree = None;
                                 cx.notify();
                             }))
                             .child(
@@ -430,7 +557,9 @@ impl Render for AssetPanel {
                     );
                 }
                 TreeRow::Host { id, depth, checked } => {
-                    let Some(host) = self.assets.read(cx).host(&id).cloned() else {
+                    let depth = *depth;
+                    let checked = *checked;
+                    let Some(host) = self.assets.read(cx).host(id).cloned() else {
                         continue;
                     };
                     let kind = HostKind::of(&host);
@@ -450,6 +579,7 @@ impl Render for AssetPanel {
                     let del_env = env.clone();
                     let drag_id = id.clone();
                     let drag_name = host.name.clone();
+                    let cloud_link = self.cloud_links.get(id).cloned();
                     let open_icon = if kind == HostKind::Linux {
                         IconName::Code
                     } else {
@@ -553,12 +683,68 @@ impl Render for AssetPanel {
                                     .gap(px(2.))
                                     .line_height(relative(1.25))
                                     .child(
-                                        div()
-                                            .truncate()
-                                            .text_size(px(12.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(ui.text)
-                                            .child(host.name.clone()),
+                                        h_flex()
+                                            .gap(px(4.))
+                                            .items_center()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .min_w_0()
+                                                    .truncate()
+                                                    .text_size(px(12.))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(ui.text)
+                                                    .child(host.name.clone()),
+                                            )
+                                            .when_some(cloud_link, |d, link| {
+                                                let badge_color = if link.gone {
+                                                    theme.danger
+                                                } else {
+                                                    ui.primary
+                                                };
+                                                let provider =
+                                                    crate::cloud::provider_label(link.provider);
+                                                let badge_tip = if link.gone {
+                                                    t!(
+                                                        "assets.cloudBadgeGoneTooltip",
+                                                        provider = provider,
+                                                        account = link.account_name.clone(),
+                                                        instance = link.instance_id.clone()
+                                                    )
+                                                } else {
+                                                    t!(
+                                                        "assets.cloudBadgeTooltip",
+                                                        provider = provider,
+                                                        account = link.account_name.clone(),
+                                                        region = link.region.clone(),
+                                                        instance = link.instance_id.clone()
+                                                    )
+                                                };
+                                                d.child(
+                                                    div()
+                                                        .id(("asset-cloud-badge", index))
+                                                        .test_support()
+                                                        .flex_none()
+                                                        .flex()
+                                                        .items_center()
+                                                        .justify_center()
+                                                        .px(px(3.))
+                                                        .py(px(1.))
+                                                        .rounded(px(4.))
+                                                        .bg(badge_color.opacity(0.14))
+                                                        .tooltip(move |window, cx| {
+                                                            gpui_kit::component::tooltip::Tooltip::new(
+                                                                badge_tip.clone(),
+                                                            )
+                                                            .build(window, cx)
+                                                        })
+                                                        .child(
+                                                            Icon::new(IconName::Cloud)
+                                                                .size_3()
+                                                                .text_color(badge_color),
+                                                        ),
+                                                )
+                                            }),
                                     )
                                     .child(
                                         div()
@@ -752,21 +938,6 @@ impl Render for AssetPanel {
                                 false,
                                 |this, window, cx| {
                                     HostDialog::open(this.assets.clone(), None, None, window, cx)
-                                },
-                                cx,
-                            ))
-                            .child(self.action_button(
-                                "assets-cloud",
-                                IconName::Server,
-                                t!("assets.cloudImport"),
-                                false,
-                                false,
-                                |this, window, cx| {
-                                    crate::cloud_dialog::CloudImportDialog::open(
-                                        this.assets.clone(),
-                                        window,
-                                        cx,
-                                    )
                                 },
                                 cx,
                             ))

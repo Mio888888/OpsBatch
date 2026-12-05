@@ -1,6 +1,6 @@
 //! Hosts, groups and the multi-selection used by every batch action (port of `stores/assets.ts`, read side).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 
 use gpui_kit::{App, Context, Entity, EventEmitter, Global, Task};
 use ops_ssh::groups::HostGroup;
@@ -25,6 +25,7 @@ pub fn shared(cx: &App) -> Option<Entity<AssetsStore>> {
 
 pub struct AssetsStore {
     pub hosts: Vec<Host>,
+    host_index: HashMap<String, usize>,
     pub groups: Vec<HostGroup>,
     pub selected: BTreeSet<String>,
     pub loading: bool,
@@ -66,6 +67,7 @@ impl AssetsStore {
     pub fn new() -> Self {
         Self {
             hosts: Vec::new(),
+            host_index: HashMap::new(),
             groups: Vec::new(),
             selected: BTreeSet::new(),
             loading: false,
@@ -77,9 +79,17 @@ impl AssetsStore {
         }
     }
 
+    fn rebuild_host_index(&mut self) {
+        self.host_index.clear();
+        self.host_index.reserve(self.hosts.len());
+        for (ix, host) in self.hosts.iter().enumerate() {
+            self.host_index.insert(host.id.clone(), ix);
+        }
+    }
+
     /// (Re)load hosts, groups and the default group name from the database. Stale responses are ignored.
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         self.load_seq += 1;
         let seq = self.load_seq;
         self.loading = true;
@@ -87,9 +97,9 @@ impl AssetsStore {
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                let hosts = ops_ssh::hosts::list_hosts(&ctx.db).await?;
-                let groups = ops_ssh::groups::list_groups(&ctx.db).await?;
-                let settings = ops_core::settings::get_general_settings(&ctx.db)
+                let hosts = ops_ssh::hosts::list_hosts(&core.db).await?;
+                let groups = ops_ssh::groups::list_groups(&core.db).await?;
+                let settings = ops_core::settings::get_general_settings(&core.db)
                     .await
                     .unwrap_or_default();
                 Ok::<_, String>((
@@ -115,6 +125,7 @@ impl AssetsStore {
                         let live: BTreeSet<&str> = hosts.iter().map(|h| h.id.as_str()).collect();
                         this.selected.retain(|id| live.contains(id.as_str()));
                         this.hosts = hosts;
+                        this.rebuild_host_index();
                         this.groups = groups;
                         this.default_group_name = default_name;
                         this.recent = recent;
@@ -138,7 +149,7 @@ impl AssetsStore {
     pub fn record_recent(&mut self, id: &str, cx: &mut Context<Self>) {
         push_recent(&mut self.recent, id, RECENT_HOSTS_MAX);
         cx.notify();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let value = serde_json::to_string(&self.recent).unwrap_or_else(|_| "[]".into());
         self.recent_saves.0 += 1;
         let (seq, written) = (self.recent_saves.0, self.recent_saves.1.clone());
@@ -148,7 +159,7 @@ impl AssetsStore {
                 if seq > *last {
                     *last = seq;
                     let _ = ops_core::settings::save_general_settings(
-                        &ctx.db,
+                        &core.db,
                         std::collections::HashMap::from([(RECENT_HOSTS_KEY.to_string(), value)]),
                     )
                     .await;
@@ -262,18 +273,22 @@ impl AssetsStore {
     pub fn set_default_group_name(&mut self, name: String, cx: &mut Context<Self>) {
         self.default_group_name = name.clone();
         cx.notify();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         ops_core::rt::spawn(async move {
             let mut m = std::collections::HashMap::new();
             m.insert(DEFAULT_GROUP_NAME_KEY.to_string(), name);
-            if let Err(error) = ops_core::settings::save_general_settings(&ctx.db, m).await {
+            if let Err(error) = ops_core::settings::save_general_settings(&core.db, m).await {
                 log::warn!("could not save default group name: {error}");
             }
         });
     }
 
     pub fn host(&self, id: &str) -> Option<&Host> {
-        self.hosts.iter().find(|h| h.id == id)
+        self.host_index
+            .get(id)
+            .and_then(|&ix| self.hosts.get(ix))
+            .filter(|h| h.id == id)
+            .or_else(|| self.hosts.iter().find(|h| h.id == id))
     }
 
     pub fn set_selected(&mut self, ids: impl IntoIterator<Item = String>, cx: &mut Context<Self>) {

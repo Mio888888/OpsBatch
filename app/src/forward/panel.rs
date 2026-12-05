@@ -13,7 +13,7 @@ use ops_i18n::t;
 use ops_ssh::forward::{ForwardConfig, ForwardEntry, ForwardStatus, ForwardType};
 
 use super::{form_is_complete, format_bytes};
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 use crate::widgets::choice::{confirmed_value, new_select, Choice, ChoiceSelect};
 use crate::widgets::toast;
 

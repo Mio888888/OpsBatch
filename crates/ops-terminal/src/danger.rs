@@ -1,5 +1,7 @@
 //! Dangerous-command guard: pre-compiled regex rules checked when the user presses Enter in a terminal.
 
+use std::sync::OnceLock;
+
 use regex::Regex;
 
 pub use ops_core::settings::DangerRule;
@@ -8,6 +10,40 @@ pub use ops_core::settings::DangerRule;
 pub struct CompiledDangerRule {
     pub name: String,
     pub regex: Regex,
+}
+
+fn ansi_or_control_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+            .expect("valid static ANSI/control regex")
+    })
+}
+
+/// Strip terminal escape sequences (including bracketed paste markers) and non-newline control characters,
+/// then normalize trivial shell evasions (redundant whitespace, backslashes/quotes inside command names)
+/// so multi-line or pasted dangerous commands cannot bypass regex rules.
+fn normalize_command_for_danger_check(cmd: &str) -> String {
+    let stripped = ansi_or_control_re().replace_all(cmd, "");
+    let mut out = String::with_capacity(stripped.len());
+    for (idx, line) in stripped.split(['\r', '\n']).enumerate() {
+        if idx > 0 {
+            out.push('\n');
+        }
+        let mut prev_ws = false;
+        for ch in line.trim().chars() {
+            if ch == ' ' || ch == '\t' {
+                if !prev_ws {
+                    out.push(' ');
+                    prev_ws = true;
+                }
+            } else {
+                out.push(ch);
+                prev_ws = false;
+            }
+        }
+    }
+    out
 }
 
 /// Compile enabled rules once (call again only when rules change). Invalid patterns are skipped.
@@ -24,11 +60,70 @@ pub fn compile_danger_rules(rules: &[DangerRule]) -> Vec<CompiledDangerRule> {
         .collect()
 }
 
-/// Names of all rules the command matches.
+/// 剥离 shell 命令中成对的引号混淆与转义反斜杠（例如 `\rm`、`r'm'`、`r"m"`、`'rm'`、`rm -'r'f`）。
+fn deobfuscate_shell_quotes(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        match chars[i] {
+            '\'' => {
+                if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '\'') {
+                    for &inner in &chars[i + 1..i + 1 + rel_end] {
+                        out.push(inner);
+                    }
+                    i += rel_end + 2;
+                    continue;
+                }
+                out.push('\'');
+            }
+            '"' => {
+                let mut j = i + 1;
+                let mut content = String::new();
+                let mut closed = false;
+                while j < chars.len() {
+                    if chars[j] == '\\' && j + 1 < chars.len() {
+                        content.push(chars[j + 1]);
+                        j += 2;
+                        continue;
+                    }
+                    if chars[j] == '"' {
+                        closed = true;
+                        break;
+                    }
+                    content.push(chars[j]);
+                    j += 1;
+                }
+                if closed {
+                    out.push_str(&content);
+                    i = j + 1;
+                    continue;
+                }
+                out.push('"');
+            }
+            '\\' if i + 1 < chars.len() => {
+                out.push(chars[i + 1]);
+                i += 2;
+                continue;
+            }
+            c => out.push(c),
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Names of all rules the command matches (checks both raw and control-stripped/normalized lines).
 pub fn check_dangerous_command(compiled: &[CompiledDangerRule], cmd: &str) -> Vec<String> {
+    let normalized = normalize_command_for_danger_check(cmd);
+    let deobfuscated = deobfuscate_shell_quotes(&normalized);
     compiled
         .iter()
-        .filter(|r| r.regex.is_match(cmd))
+        .filter(|r| {
+            r.regex.is_match(cmd)
+                || r.regex.is_match(&normalized)
+                || r.regex.is_match(&deobfuscated)
+        })
         .map(|r| r.name.clone())
         .collect()
 }
@@ -39,25 +134,37 @@ const DEFAULT_PATTERNS: &[(&str, &str, &str)] = &[
     (
         "builtin-rm-rf-danger",
         "rm -rf (危险路径)",
-        r#"rm\s+-rf\s+[/.*~]"#,
+        r#"(?:^|[\s;|&(])(?:sudo\s+)?(?:/usr/bin/|/bin/)?rm\s+(?:--?[a-zA-Z0-9_-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive))(?:\s+--?[a-zA-Z0-9_-]+)*\s+['"]?[/.*~]"#,
     ),
     (
         "builtin-fork-bomb",
         "fork bomb",
         r#":\(\)\{\s*:\|:\&\s*\}\s*;"#,
     ),
-    ("builtin-dd", "dd overwrite", r#"dd\s+if="#),
-    ("builtin-mkfs", "mkfs", r#"mkfs\."#),
-    ("builtin-dev-sda", "/dev/sda redirect", r#">\s*/dev/sda"#),
+    (
+        "builtin-dd",
+        "dd overwrite",
+        r#"\bdd\s+(?:[^\n;|&]*\s)?(?:if=|of=/dev/)"#,
+    ),
+    ("builtin-mkfs", "mkfs", r#"\bmkfs(?:\.|\s+-t\s+)"#),
+    (
+        "builtin-dev-sda",
+        "/dev/sda redirect",
+        r#"(?:>|tee\s+(?:-a\s+)?)\s*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z]|xvd[a-z])"#,
+    ),
     (
         "builtin-chmod-777",
         "chmod 777 /",
-        r#"chmod\s+-R\s+777\s+/"#,
+        r#"\bchmod\s+(?:-R\s+0?777|0?777\s+-R|-R\s+a\+rwx)\s+/"#,
     ),
-    ("builtin-chown-root", "chown /", r#"chown\s+-R\s+\w+\s+/"#),
-    ("builtin-shutdown", "shutdown", r#"shutdown\s+"#),
-    ("builtin-reboot", "reboot", r#"reboot\b"#),
-    ("builtin-init", "init 0/6", r#"init\s+[06]\b"#),
+    (
+        "builtin-chown-root",
+        "chown /",
+        r#"\bchown\s+-R\s+[\w.:-]+\s+/"#,
+    ),
+    ("builtin-shutdown", "shutdown", r#"\bshutdown\s+"#),
+    ("builtin-reboot", "reboot", r#"\breboot\b"#),
+    ("builtin-init", "init 0/6", r#"\binit\s+[06]\b"#),
     (
         "builtin-drop-db",
         "drop database",
@@ -71,24 +178,28 @@ const DEFAULT_PATTERNS: &[(&str, &str, &str)] = &[
     (
         "builtin-systemctl-critical",
         "systemctl stop critical",
-        r#"systemctl\s+(?:stop|disable|mask)\s+(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b"#,
+        r#"\bsystemctl\s+(?:stop|disable|mask)\s+(?:--now\s+)?(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b"#,
     ),
     (
         "builtin-iptables-flush",
         "iptables flush",
-        r#"iptables\s+-F"#,
+        r#"\b(?:iptables\s+(?:-F|--flush)|nft\s+flush\s+ruleset)"#,
     ),
     (
         "builtin-rm-var-log",
         "rm -rf var/log",
-        r#"rm\s+-rf\s+/var/log"#,
+        r#"(?:^|[\s;|&(])(?:sudo\s+)?(?:/usr/bin/|/bin/)?rm\s+(?:--?[a-zA-Z0-9_-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive))(?:\s+--?[a-zA-Z0-9_-]+)*\s+/var/log"#,
     ),
-    ("builtin-wipefs", "wipefs", r#"wipefs\s+-a"#),
-    ("builtin-passwd", "> /etc/passwd", r#">\s*/etc/passwd"#),
+    ("builtin-wipefs", "wipefs", r#"\bwipefs\s+-a"#),
+    (
+        "builtin-passwd",
+        "> /etc/passwd",
+        r#"(?:>|tee\s+(?:-a\s+)?)\s*/etc/passwd"#,
+    ),
     (
         "builtin-mv-devnull",
         "mv /* /dev/null",
-        r#"mv\s+/\S*\s+/dev/null"#,
+        r#"\bmv\s+/\S*\s+/dev/null"#,
     ),
 ];
 
@@ -190,5 +301,38 @@ mod tests {
             vec!["custom".to_string()]
         );
         assert!(check_dangerous_command(&compiled, "foo").is_empty());
+    }
+
+    #[test]
+    fn catches_common_evasion_variants_and_control_sequences() {
+        for cmd in [
+            "rm -fr /",
+            "rm -r -f /",
+            "rm --recursive --force /",
+            "/bin/rm -rf /",
+            "\\rm -rf /",
+            "chown -R root:root /",
+            "dd of=/dev/sda if=/dev/zero",
+            "echo x > /dev/nvme0n1",
+            "chmod 777 -R /",
+            "systemctl disable --now sshd",
+            "mkfs -t ext4 /dev/sdb1",
+            "iptables --flush",
+            "\x1b[200~rm -rf /\x1b[201~",
+            "ls -la\nrm -rf /",
+            "rm -Rf /",
+            "rm -fR /",
+            "rm -R -f /",
+            "rm -rf --no-preserve-root /",
+            "rm --no-preserve-root -rf /",
+            "rm -rf -v /",
+            "r'm' -rf /",
+            "r\"m\" -rf /",
+            "'rm' -rf /",
+            "rm -'r'f /",
+            "rm -Rf /var/log",
+        ] {
+            assert!(!hits(cmd).is_empty(), "expected {cmd:?} to be flagged");
+        }
     }
 }

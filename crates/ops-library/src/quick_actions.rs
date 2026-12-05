@@ -119,14 +119,16 @@ pub async fn delete_quick_action(db: &Database, id: String) -> Result<(), String
 pub async fn reorder_quick_actions(db: &Database, ids: Vec<String>) -> Result<(), String> {
     let pool = db.pool.clone();
     tokio::task::spawn_blocking(move || {
-        let conn = pool.get().map_err(|e| e.to_string())?;
+        let mut conn = pool.get().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
         for (i, id) in ids.iter().enumerate() {
-            conn.execute(
+            tx.execute(
                 "UPDATE quick_actions SET sort_order=?1 WHERE id=?2",
                 params![i as i32, id],
             )
             .map_err(|e| e.to_string())?;
         }
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     })
     .await

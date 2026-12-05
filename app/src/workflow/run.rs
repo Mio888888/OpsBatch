@@ -30,6 +30,8 @@ pub enum RunEvent {
     Finished,
 }
 
+const MAX_WORKFLOW_LOGS: usize = 2000;
+
 struct PendingConfirm {
     name: String,
     description: String,
@@ -103,6 +105,7 @@ impl WorkflowRun {
         self.workflow_name = workflow.name.clone();
         self.logs.clear();
         self.statuses.clear();
+        self.tasks.clear();
         self.collapsed = false;
         self.running = true;
         self.cancelled = Arc::new(AtomicBool::new(false));
@@ -173,6 +176,10 @@ impl WorkflowRun {
         if let Some(entry) = create_log_entry(&event, labels, chrono::Utc::now().timestamp_millis())
         {
             self.logs.push(entry);
+            if self.logs.len() > MAX_WORKFLOW_LOGS {
+                let excess = self.logs.len() - MAX_WORKFLOW_LOGS;
+                self.logs.drain(..excess);
+            }
         }
         cx.notify();
     }

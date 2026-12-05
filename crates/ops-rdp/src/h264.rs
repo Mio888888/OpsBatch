@@ -7,58 +7,97 @@ use openh264::formats::YUVSource;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 
-use super::frame::build_region_frame_message;
-use super::types::{RdpBitmapFrame, RdpEncodedVideoCodec, RdpEncodedVideoFrame};
+use super::frame::{encode_frame_header, FRAME_HEADER_LEN};
+#[cfg(test)]
+use super::types::RdpBitmapFrame;
+use super::types::{RdpEncodedVideoCodec, RdpEncodedVideoFrame};
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
+/// 解码线程输入队列有界上限，防慢解码时编码帧无限堆积导致 OOM。
+const H264_DECODE_QUEUE_CAPACITY: usize = 64;
+/// 发往 UI 的 FrameChannel 积压上限，慢 UI 时暂停发帧并保留 diff 基线防 OOM。
+pub(super) const MAX_UI_FRAME_BACKLOG: usize = 32;
 
 pub(super) struct H264Decoder {
     decoder: Option<Decoder>,
+    /// 复用 RGBA 像素解码缓冲区，避免每帧重新分配与零初始化整屏内存。
+    rgba_scratch: Vec<u8>,
+    /// 复用 AVC->AnnexB 转换缓冲区，减少每帧编码数据堆分配。
+    annex_b_scratch: Vec<u8>,
 }
 
 impl H264Decoder {
     pub(super) fn new() -> Self {
-        Self { decoder: None }
+        Self {
+            decoder: None,
+            rgba_scratch: Vec::new(),
+            annex_b_scratch: Vec::new(),
+        }
     }
 
-    /// Decode one sample; `None` while the decoder is still waiting for a keyframe / parameter sets.
-    pub(super) fn decode(
+    pub(super) fn reset(&mut self) {
+        self.decoder = None;
+    }
+
+    fn prepare_annex_b<'a>(
+        annex_b_scratch: &'a mut Vec<u8>,
+        frame: &'a RdpEncodedVideoFrame,
+    ) -> Result<&'a [u8], String> {
+        match frame.codec {
+            RdpEncodedVideoCodec::H264AnnexB => Ok(&frame.bytes),
+            RdpEncodedVideoCodec::H264AvcLengthPrefixed => {
+                avc_to_annex_b_into(&frame.bytes, annex_b_scratch)?;
+                Ok(annex_b_scratch.as_slice())
+            }
+        }
+    }
+
+    /// 仅推进 H.264 参考帧状态，跳过 YUV→RGBA 转换与大块 RGBA 缓冲分配（用于积压丢帧）。
+    pub(super) fn decode_skip_rgba(&mut self, frame: &RdpEncodedVideoFrame) -> Result<(), String> {
+        let annex_b = Self::prepare_annex_b(&mut self.annex_b_scratch, frame)?;
+        if self.decoder.is_none() {
+            self.decoder =
+                Some(Decoder::new().map_err(|e| format!("初始化 H.264 解码器失败: {e}"))?);
+        }
+        let decoder = self.decoder.as_mut().expect("just created");
+        decoder
+            .decode(annex_b)
+            .map_err(|e| format!("H.264 解码失败: {e}"))?;
+        Ok(())
+    }
+
+    /// 解码一帧并写入复用缓冲区，返回 `(width, height, rgba_slice)`，零整屏中间克隆。
+    pub(super) fn decode_into_scratch(
         &mut self,
         frame: &RdpEncodedVideoFrame,
-    ) -> Result<Option<RdpBitmapFrame>, String> {
-        let annex_b = match frame.codec {
-            RdpEncodedVideoCodec::H264AnnexB => frame.bytes.clone(),
-            RdpEncodedVideoCodec::H264AvcLengthPrefixed => avc_to_annex_b(&frame.bytes)?,
-        };
+    ) -> Result<Option<(u16, u16, &[u8])>, String> {
+        let annex_b = Self::prepare_annex_b(&mut self.annex_b_scratch, frame)?;
         if self.decoder.is_none() {
             self.decoder =
                 Some(Decoder::new().map_err(|e| format!("初始化 H.264 解码器失败: {e}"))?);
         }
         let decoder = self.decoder.as_mut().expect("just created");
         let Some(yuv) = decoder
-            .decode(&annex_b)
+            .decode(annex_b)
             .map_err(|e| format!("H.264 解码失败: {e}"))?
         else {
             return Ok(None);
         };
         let (w, h) = yuv.dimensions();
-        let (width, height) = (
-            u16::try_from(w).map_err(|_| "H.264 画面过宽")?,
-            u16::try_from(h).map_err(|_| "H.264 画面过高")?,
-        );
-        let mut rgba = vec![0u8; w * h * 4];
-        yuv.write_rgba8(&mut rgba);
-        Ok(Some(RdpBitmapFrame {
-            session_id: frame.session_id.clone(),
-            surface_id: 0,
-            width,
-            height,
-            x: 0,
-            y: 0,
-            region_width: width,
-            region_height: height,
-            rgba,
-        }))
+        let (width, height) = u32::try_from(w)
+            .ok()
+            .zip(u32::try_from(h).ok())
+            .and_then(|(w, h)| super::validate_desktop_dimensions(w, h))
+            .ok_or_else(|| format!("H.264 画面分辨率非法或超限: {w}x{h}"))?;
+        let rgba_len = usize::from(width)
+            .checked_mul(usize::from(height))
+            .and_then(|px| px.checked_mul(4))
+            .ok_or("H.264 RGBA 缓冲大小溢出")?;
+        if self.rgba_scratch.len() != rgba_len {
+            self.rgba_scratch.resize(rgba_len, 0);
+        }
+        yuv.write_rgba8(&mut self.rgba_scratch);
+        Ok(Some((width, height, &self.rgba_scratch)))
     }
 }
 
@@ -72,8 +111,98 @@ pub(super) struct DiffState {
 }
 
 impl DiffState {
+    pub(super) fn reset(&mut self) {
+        self.width = 0;
+        self.height = 0;
+        self.rgba.clear();
+    }
+
+    /// 计算与上一帧的变化边界，直接构造带 16B 帧头的消息，彻底消除 `copy_within` 整帧搬移与冗余拷贝。
+    pub(super) fn diff_to_message(
+        &mut self,
+        width: u16,
+        height: u16,
+        rgba: &[u8],
+    ) -> Result<Option<Vec<u8>>, String> {
+        const BPP: usize = 4;
+        let (w, h) = (usize::from(width), usize::from(height));
+        let full_len = w * h * BPP;
+        if rgba.len() != full_len {
+            return Err(format!(
+                "H.264 RGBA 帧长度不匹配: expected={}, actual={}",
+                full_len,
+                rgba.len()
+            ));
+        }
+        if self.width != width || self.height != height || self.rgba.len() != full_len {
+            self.width = width;
+            self.height = height;
+            self.rgba.clear();
+            self.rgba.extend_from_slice(rgba);
+            let rgba_len_u32 =
+                u32::try_from(full_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
+            let header =
+                encode_frame_header(width, height, 0, 0, width, height, rgba_len_u32);
+            let mut message = Vec::with_capacity(FRAME_HEADER_LEN + full_len);
+            message.extend_from_slice(&header);
+            message.extend_from_slice(rgba);
+            return Ok(Some(message));
+        }
+        let stride = w * BPP;
+        let top = (0..h).find(|&y| {
+            let range = y * stride..(y + 1) * stride;
+            self.rgba[range.clone()] != rgba[range]
+        });
+        let Some(top) = top else {
+            return Ok(None);
+        };
+        let bottom = (top..h)
+            .rev()
+            .find(|&y| {
+                let range = y * stride..(y + 1) * stride;
+                self.rgba[range.clone()] != rgba[range]
+            })
+            .unwrap_or(top);
+        let (mut left, mut right) = (w, 0usize);
+        for y in top..=bottom {
+            let range = y * stride..(y + 1) * stride;
+            let (old, new) = (&self.rgba[range.clone()], &rgba[range]);
+            if old == new {
+                continue;
+            }
+            let (old_px, _) = old.as_chunks::<BPP>();
+            let (new_px, _) = new.as_chunks::<BPP>();
+            let first = (0..w).find(|&x| old_px[x] != new_px[x]).unwrap_or(0);
+            let last = (first..w).rev().find(|&x| old_px[x] != new_px[x]).unwrap_or(first);
+            left = left.min(first);
+            right = right.max(last);
+        }
+        let (rw, rh) = (right - left + 1, bottom - top + 1);
+        let region_len = rw * rh * BPP;
+        let region_len_u32 =
+            u32::try_from(region_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
+        let header = encode_frame_header(
+            width,
+            height,
+            left as u16,
+            top as u16,
+            rw as u16,
+            rh as u16,
+            region_len_u32,
+        );
+        let mut message = Vec::with_capacity(FRAME_HEADER_LEN + region_len);
+        message.extend_from_slice(&header);
+        for y in top..=bottom {
+            let range = y * stride + left * BPP..y * stride + (right + 1) * BPP;
+            message.extend_from_slice(&rgba[range.clone()]);
+            self.rgba[range.clone()].copy_from_slice(&rgba[range]);
+        }
+        Ok(Some(message))
+    }
+
     /// The changed region of `frame` (the whole frame when the size changed or nothing was sent yet), or `None`
     /// when it is identical to the last one. The state then holds `frame`.
+    #[cfg(test)]
     pub(super) fn diff(&mut self, frame: RdpBitmapFrame) -> Option<RdpBitmapFrame> {
         const BPP: usize = 4;
         let (w, h) = (usize::from(frame.width), usize::from(frame.height));
@@ -115,7 +244,7 @@ impl DiffState {
             right = right.max(last);
         }
         let (rw, rh) = (right - left + 1, bottom - top + 1);
-        let mut region = Vec::with_capacity(rw * rh * BPP);
+        let mut region = Vec::with_capacity(FRAME_HEADER_LEN + rw * rh * BPP);
         for y in top..=bottom {
             let range = y * stride + left * BPP..y * stride + (right + 1) * BPP;
             region.extend_from_slice(&frame.rgba[range.clone()]);
@@ -144,20 +273,29 @@ pub(super) struct H264Counters {
     pub sent_bytes: AtomicU64,
 }
 
+enum H264Command {
+    Frame(RdpEncodedVideoFrame),
+    Reset,
+}
+
 /// Decoding happens on its own thread so a slow frame never delays reading the network or sending input. Samples are
-/// decoded in order; when several are waiting only the newest picture is converted and sent.
+/// decoded in order; when several are waiting, intermediate dropped frames skip YUV→RGBA conversion and only the
+/// newest picture is converted and sent.
 pub(super) struct H264Pipeline {
-    tx: mpsc::Sender<RdpEncodedVideoFrame>,
+    tx: mpsc::SyncSender<H264Command>,
     pub counters: Arc<H264Counters>,
     error: Arc<Mutex<Option<String>>>,
+    /// 队列满时作为无损兜底重置信号，避免 ResetGraphics 时丢失重置。
+    reset_pending: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H264Pipeline {
     pub(super) fn spawn(frames: super::FrameChannel) -> Self {
-        let (tx, rx) = mpsc::channel::<RdpEncodedVideoFrame>();
+        let (tx, rx) = mpsc::sync_channel::<H264Command>(H264_DECODE_QUEUE_CAPACITY);
         let counters = Arc::new(H264Counters::default());
         let error = Arc::new(Mutex::new(None));
-        let (c, e) = (counters.clone(), error.clone());
+        let reset_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c, e, r) = (counters.clone(), error.clone(), reset_pending.clone());
         std::thread::Builder::new()
             .name("rdp-h264".into())
             .spawn(move || {
@@ -168,22 +306,48 @@ impl H264Pipeline {
                     while let Ok(next) = rx.try_recv() {
                         batch.push(next);
                     }
-                    let mut latest = None;
-                    for sample in batch {
-                        match decoder.decode(&sample) {
-                            Ok(Some(picture)) => latest = Some(picture),
-                            Ok(None) => {}
-                            Err(error) => {
-                                *e.lock().unwrap() = Some(error);
-                                return;
+
+                    // 找到本批最后一个有效视频帧下标：若出现 Reset 或积压重置信号，重置前的帧全部跳过转换。
+                    let last_frame_idx = batch
+                        .iter()
+                        .rposition(|cmd| matches!(cmd, H264Command::Frame(_)));
+                    let last_reset_idx = batch
+                        .iter()
+                        .rposition(|cmd| matches!(cmd, H264Command::Reset));
+                    let force_reset = r.swap(false, Ordering::AcqRel);
+                    let start_idx = last_reset_idx.unwrap_or(0);
+                    if last_reset_idx.is_some() || force_reset {
+                        decoder.reset();
+                        diff.reset();
+                    }
+
+                    let mut latest: Option<(u16, u16)> = None;
+                    let ui_overloaded = frames.len() >= MAX_UI_FRAME_BACKLOG;
+                    for (idx, cmd) in batch.into_iter().enumerate().skip(start_idx) {
+                        let H264Command::Frame(sample) = cmd else {
+                            continue;
+                        };
+                        let should_convert = !ui_overloaded && last_frame_idx == Some(idx);
+                        if should_convert {
+                            match decoder.decode_into_scratch(&sample) {
+                                Ok(Some((w, h, _))) => latest = Some((w, h)),
+                                Ok(None) => {}
+                                Err(error) => {
+                                    *e.lock().unwrap() = Some(error);
+                                    return;
+                                }
                             }
+                        } else if let Err(error) = decoder.decode_skip_rgba(&sample) {
+                            *e.lock().unwrap() = Some(error);
+                            return;
                         }
                     }
-                    let Some(region) = latest.and_then(|picture| diff.diff(picture)) else {
+
+                    let Some((w, h)) = latest else {
                         continue;
                     };
-                    match build_region_frame_message(&region) {
-                        Ok(message) => {
+                    match diff.diff_to_message(w, h, &decoder.rgba_scratch) {
+                        Ok(Some(message)) => {
                             c.sent.fetch_add(1, Ordering::Relaxed);
                             c.sent_bytes
                                 .fetch_add(message.len() as u64, Ordering::Relaxed);
@@ -191,6 +355,7 @@ impl H264Pipeline {
                                 return;
                             }
                         }
+                        Ok(None) => {}
                         Err(error) => {
                             *e.lock().unwrap() = Some(error);
                             return;
@@ -203,15 +368,28 @@ impl H264Pipeline {
             tx,
             counters,
             error,
+            reset_pending,
         }
     }
 
     pub(super) fn submit(&self, frame: RdpEncodedVideoFrame) -> Result<(), String> {
         self.counters.submitted.fetch_add(1, Ordering::Relaxed);
-        self.tx.send(frame).map_err(|_| {
-            self.take_error()
-                .unwrap_or_else(|| "H.264 解码线程已退出".to_string())
-        })
+        match self.tx.try_send(H264Command::Frame(frame)) {
+            Ok(()) => Ok(()),
+            Err(mpsc::TrySendError::Full(_)) => {
+                // 有界队列已满，丢弃以避免慢消费 OOM
+                Ok(())
+            }
+            Err(mpsc::TrySendError::Disconnected(_)) => Err(self
+                .take_error()
+                .unwrap_or_else(|| "H.264 解码线程已退出".to_string())),
+        }
+    }
+
+    pub(super) fn reset(&self) {
+        if self.tx.try_send(H264Command::Reset).is_err() {
+            self.reset_pending.store(true, Ordering::Release);
+        }
     }
 
     pub(super) fn take_error(&self) -> Option<String> {
@@ -219,9 +397,13 @@ impl H264Pipeline {
     }
 }
 
-/// Replace 4-byte big-endian NAL length prefixes by Annex-B start codes.
-pub(super) fn avc_to_annex_b(data: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::with_capacity(data.len() + 8);
+/// Replace 4-byte big-endian NAL length prefixes by Annex-B start codes into a reusable buffer.
+fn avc_to_annex_b_into(data: &[u8], out: &mut Vec<u8>) -> Result<(), String> {
+    out.clear();
+    let needed = data.len() + 8;
+    if out.capacity() < needed {
+        out.reserve(needed - out.capacity());
+    }
     let mut pos = 0;
     while pos < data.len() {
         let header = data.get(pos..pos + 4).ok_or("AVC 样本长度前缀被截断")?;
@@ -232,6 +414,14 @@ pub(super) fn avc_to_annex_b(data: &[u8]) -> Result<Vec<u8>, String> {
         out.extend_from_slice(nal);
         pos += len;
     }
+    Ok(())
+}
+
+/// Replace 4-byte big-endian NAL length prefixes by Annex-B start codes.
+#[cfg(test)]
+pub(super) fn avc_to_annex_b(data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    avc_to_annex_b_into(data, &mut out)?;
     Ok(out)
 }
 
@@ -308,6 +498,51 @@ mod tests {
         // a different size is sent whole again
         let resized = diff.diff(picture(8, 8, base)).unwrap();
         assert_eq!((resized.region_width, resized.region_height), (8, 8));
+        // reset forces next frame to be sent whole even for same dimensions
+        diff.reset();
+        let after_reset = diff.diff(picture(8, 8, base)).unwrap();
+        assert_eq!(
+            (after_reset.region_width, after_reset.region_height),
+            (8, 8)
+        );
+    }
+
+    #[test]
+    fn diff_to_message_produces_valid_frame_payload_without_full_copy() {
+        let mut diff = DiffState::default();
+        let base_pic = picture(16, 12, |x, y| [x as u8, y as u8, 7, 255]);
+        let msg1 = diff
+            .diff_to_message(16, 12, &base_pic.rgba)
+            .unwrap()
+            .expect("first frame emits full");
+        let f1 = crate::frame::decode_frame_payload(&msg1).unwrap();
+        assert_eq!(
+            (f1.width, f1.height, f1.x, f1.y, f1.region_width, f1.region_height),
+            (16, 12, 0, 0, 16, 12)
+        );
+        assert!(diff.diff_to_message(16, 12, &base_pic.rgba).unwrap().is_none());
+
+        let changed_pic = picture(16, 12, |x, y| {
+            if (x, y) == (3, 2) || (x, y) == (9, 6) {
+                [1, 2, 3, 255]
+            } else {
+                [x as u8, y as u8, 7, 255]
+            }
+        });
+        let msg2 = diff
+            .diff_to_message(16, 12, &changed_pic.rgba)
+            .unwrap()
+            .expect("changed frame emits sub-rect");
+        let f2 = crate::frame::decode_frame_payload(&msg2).unwrap();
+        assert_eq!(
+            (f2.x, f2.y, f2.region_width, f2.region_height),
+            (3, 2, 7, 5)
+        );
+        assert_eq!(&f2.rgba[0..4], &[1, 2, 3, 255]);
+        assert_eq!(
+            &f2.rgba[(4 * 7 + 6) * 4..(4 * 7 + 6) * 4 + 4],
+            &[1, 2, 3, 255]
+        );
     }
 
     #[test]

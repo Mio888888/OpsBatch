@@ -9,8 +9,8 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::parser::{
-    extract_fence_blocks, find_fence_end, slice_balanced_json, ActionKind, ActionSource,
-    ParsedPendingAction, RdpOperation,
+    extract_fence_blocks, slice_balanced_json, ActionKind, ActionSource, ParsedPendingAction,
+    RdpOperation,
 };
 
 const RDP_PLAN_MAX_STEPS: usize = 12;
@@ -258,7 +258,7 @@ fn extract_candidate(content: &str) -> Option<Candidate> {
         return Some(Candidate {
             raw_plan: block.code.trim().to_string(),
             start: block.start_index,
-            end: find_fence_end(content, block.start_index),
+            end: block.end_index,
             source: Source::Fence,
             extract_error: None,
         });
@@ -1370,5 +1370,20 @@ mod tests {
         let c = r#"<RDP_PLAN>{"version":1,"summary":"点击"开始"按钮","steps":[{"description":"d","operations":[{"type":"key","keys":["Enter"]}]}]}</RDP_PLAN>"#;
         let r = parse_rdp_actions(c, MAX).unwrap();
         assert_eq!(r.parse_error, None);
+    }
+
+    #[test]
+    fn untagged_and_tilde_fence_plans_are_fully_stripped_from_display() {
+        let body = r#"{"version":1,"summary":"s","steps":[{"description":"d","intent":"key","operations":[{"type":"key","keys":["Enter"]}]}]}"#;
+        let untagged = format!("先说明\n```\n{body}\n```\n后续说明");
+        let r = parse_rdp_actions(&untagged, MAX).unwrap();
+        assert_eq!(r.parse_error, None);
+        assert_eq!(r.display_content, "先说明\n\n后续说明");
+        assert_eq!(strip_rdp_plan_block(&untagged), "先说明\n\n后续说明");
+
+        let tilde_with_ticks = "前缀\n~~~json\n{\"version\":1,\"summary\":\"含```反引号\",\"steps\":[{\"description\":\"输入\",\"intent\":\"type\",\"operations\":[{\"type\":\"type\",\"text\":\"```\"}]}]}\n~~~\n后缀";
+        let r2 = parse_rdp_actions(tilde_with_ticks, MAX).unwrap();
+        assert_eq!(r2.parse_error, None);
+        assert_eq!(r2.display_content, "前缀\n\n后缀");
     }
 }

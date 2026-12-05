@@ -6,8 +6,8 @@
 #   TAURI_SIGNING_PRIVATE_KEY=<key text> [TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...] scripts/sign-updates.sh <file>...
 #
 # Without TAURI_SIGNING_PRIVATE_KEY nothing is signed (builds from forks and pull requests have no secrets).
-set -e
-if [ -z "$TAURI_SIGNING_PRIVATE_KEY" ]; then
+set -eu
+if [ -z "${TAURI_SIGNING_PRIVATE_KEY:-}" ]; then
   echo "TAURI_SIGNING_PRIVATE_KEY is not set - not signing" >&2
   exit 0
 fi

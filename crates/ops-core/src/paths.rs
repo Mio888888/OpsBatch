@@ -63,11 +63,11 @@ pub fn run_data_dir() -> PathBuf {
 }
 
 pub fn database_path() -> PathBuf {
-    app_data_dir().join("opsbatch.db")
+    run_data_dir().join("opsbatch.db")
 }
 
 pub fn diagnostics_log_path() -> PathBuf {
-    app_data_dir().join("opsbatch-diagnostics.log")
+    run_data_dir().join("opsbatch-diagnostics.log")
 }
 
 #[cfg(test)]

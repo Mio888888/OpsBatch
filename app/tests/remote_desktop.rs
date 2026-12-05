@@ -341,14 +341,18 @@ fn pasting_sends_the_local_clipboard_first_and_releases_command_chords(cx: &mut 
     let v_down = [4u8, 1, 0, 0, 0, 0, 0, 0x76];
     let v_up = [4u8, 0, 0, 0, 0, 0, 0, 0x76];
     let ctrl_up = [4u8, 0, 0, 0, 0, 0, 0xff, 0xe3];
-    wait_until(cx, "clipboard and the Ctrl+V chord reach the server", |_| {
-        sent.extend(drain(&mock.received));
-        contains(&sent, b"from the mac")
-            && contains(&sent, &ctrl_down)
-            && contains(&sent, &v_down)
-            && contains(&sent, &v_up)
-            && contains(&sent, &ctrl_up)
-    });
+    wait_until(
+        cx,
+        "clipboard and the Ctrl+V chord reach the server",
+        |_| {
+            sent.extend(drain(&mock.received));
+            contains(&sent, b"from the mac")
+                && contains(&sent, &ctrl_down)
+                && contains(&sent, &v_down)
+                && contains(&sent, &v_up)
+                && contains(&sent, &ctrl_up)
+        },
+    );
     let at = |needle: &[u8]| {
         sent.windows(needle.len())
             .position(|w| w == needle)
@@ -364,10 +368,7 @@ fn pasting_sends_the_local_clipboard_first_and_releases_command_chords(cx: &mut 
         "clipboard precedes full Ctrl+V press and release: cut={cut_at}, ctrl_down={cd_at}, v_down={vd_at}, v_up={vu_at}, ctrl_up={cu_at}"
     );
     // a ClientCutText message: type 6, three padding bytes, the length
-    assert_eq!(
-        &sent[cut_at - 8..cut_at],
-        &[6, 0, 0, 0, 0, 0, 0, 12]
-    );
+    assert_eq!(&sent[cut_at - 8..cut_at], &[6, 0, 0, 0, 0, 0, 0, 12]);
 
     // The same text is not sent twice by the poll afterwards.
     cx.executor().advance_clock(Duration::from_millis(1200));
@@ -394,7 +395,9 @@ fn pasting_sends_the_local_clipboard_first_and_releases_command_chords(cx: &mut 
     let mut resync = Vec::new();
     wait_until(cx, "forced clipboard sync on repeat paste", |_| {
         resync.extend(drain(&mock.received));
-        contains(&resync, b"from the mac") && contains(&resync, &v_down) && contains(&resync, &ctrl_up)
+        contains(&resync, b"from the mac")
+            && contains(&resync, &v_down)
+            && contains(&resync, &ctrl_up)
     });
 
     win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
@@ -425,10 +428,14 @@ fn vnc_window_auto_focuses_and_syncs_utf8_clipboard(cx: &mut TestAppContext) {
     win(cx, handle, |w, cx| w.press("cmd-v", cx));
     let mut sent = Vec::new();
     let want = "你好VNC世界".as_bytes();
-    wait_until(cx, "UTF-8 clipboard and Ctrl+V sent without clicking stage", |_| {
-        sent.extend(drain(&mock.received));
-        contains(&sent, want) && contains(&sent, &[4, 1, 0, 0, 0, 0, 0, 0x76])
-    });
+    wait_until(
+        cx,
+        "UTF-8 clipboard and Ctrl+V sent without clicking stage",
+        |_| {
+            sent.extend(drain(&mock.received));
+            contains(&sent, want) && contains(&sent, &[4, 1, 0, 0, 0, 0, 0, 0x76])
+        },
+    );
 
     // 服务端下发 UTF-8 中文 CutText，本地剪贴板能正确解码同步。
     mock.cut_text.send("服务端回传\r\n测试".into()).unwrap();
@@ -460,9 +467,7 @@ fn vnc_clipboard_panel_pastes_types_and_copies_remote_text(cx: &mut TestAppConte
     let _ = drain(&mock.received);
 
     // 1. 从外部粘贴进去：打开顶部「剪贴板」面板应自动载入本机文本，点击「粘贴到远端」发出剪贴板与 Ctrl+V。
-    cx.update(|cx| {
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hello 远程".into()))
-    });
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hello 远程".into())));
     win(cx, handle, |w, cx| {
         w.click("vnc-clipboard-toggle", cx);
         w.render_frame(cx);
@@ -796,8 +801,10 @@ fn vnc_pointer_moves_go_out_at_once_and_only_changed_tiles_are_rebuilt(cx: &mut 
         }
         out
     };
-    std::thread::sleep(Duration::from_millis(300));
-    cx.run_until_parked();
+    win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
+    wait_until(cx, "socket closed after pointer moves", |_| {
+        mock.closed.try_recv().is_ok()
+    });
     sent.extend(drain(&mock.received));
     let xs = positions(&sent);
     assert!(!xs.is_empty() && xs.len() <= 20, "{xs:?}");
@@ -810,7 +817,6 @@ fn vnc_pointer_moves_go_out_at_once_and_only_changed_tiles_are_rebuilt(cx: &mut 
         xs.windows(2).all(|w| w[0] <= w[1]),
         "positions only move forward: {xs:?}"
     );
-    win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
 }
 
 #[gpui_kit::test]
@@ -835,8 +841,10 @@ fn vnc_view_only_hosts_never_send_input(cx: &mut TestAppContext) {
         w.press("a", cx);
         w.click("vnc-cad", cx); // disabled
     });
-    std::thread::sleep(Duration::from_millis(300));
-    cx.run_until_parked();
+    win(cx, handle, |w, cx| w.click("vnc-disconnect", cx));
+    wait_until(cx, "socket closed cleanly after view-only inputs", |_| {
+        mock.closed.try_recv().is_ok()
+    });
     let got = drain(&mock.received);
     assert!(
         !contains(&got, &[5, 1]) && !contains(&got, &[4, 1]),
@@ -2315,5 +2323,88 @@ fn closing_a_failed_remote_window_asks_for_the_asset_manager(cx: &mut TestAppCon
     win(cx, handle, |w, cx| w.click("rdp-open-assets", cx));
     wait_until(cx, "sidebar requested", |cx| {
         workbench.read_with(cx, |w, _| w.asset_panel_visible())
+    });
+}
+
+#[gpui_kit::test]
+fn rdp_file_transfer_events_and_nonexistent_shared_folder_are_handled_safely(
+    cx: &mut TestAppContext,
+) {
+    let _s = serial();
+    let fx = common::setup(cx, |_| {});
+    let port = free_port();
+    let nonexistent =
+        std::env::temp_dir().join(format!("opsbatch-rdp-no-share-{}", uuid::Uuid::new_v4()));
+    let settings = serde_json::json!({
+        "protocol": "rdp",
+        "mapDisk": true,
+        "diskPath": nonexistent,
+        "enableClipboard": false
+    })
+    .to_string();
+    let id = add_host(
+        &fx,
+        NewHost {
+            port: Some(port as i32),
+            ..new_remote_host("win-share", "windows", Some(settings), Some("secret"))
+        },
+    );
+    let (handle, view) = open_rdp(cx, &id);
+    wait_until(cx, "rdp connection fails", |cx| {
+        view.read_with(cx, |v, _| {
+            v.state() == RdpState::Error && v.session_id().is_some()
+        })
+    });
+    assert!(
+        !nonexistent.exists(),
+        "missing shared folder must not be auto-created"
+    );
+    let sid = view.read_with(cx, |v, _| v.session_id().unwrap().to_string());
+    assert!(opsbatch_app::rdp::global_manager()
+        .upload_files(&sid, vec!["/tmp/nope.txt".into()], None)
+        .is_err());
+
+    // An empty file-transfer event must not pop an empty toast.
+    fx.ctx.core.emit(
+        &format!("rdp-file-transfer-{sid}"),
+        serde_json::json!({"completed": [], "failed": [], "downloadDir": "/tmp/rdp-dl"}),
+    );
+    cx.run_until_parked();
+    view.read_with(cx, |v, _| assert!(v.toast().is_none()));
+    win(cx, handle, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("rdp-toast").is_none());
+    });
+
+    // A completed/failed summary shows the download directory and counts, then auto-dismisses.
+    fx.ctx.core.emit(
+        &format!("rdp-file-transfer-{sid}"),
+        serde_json::json!({
+            "completed": ["a.txt", "b.txt"],
+            "failed": ["c.txt"],
+            "downloadDir": "/tmp/rdp-dl"
+        }),
+    );
+    wait_until(cx, "transfer toast shown", |cx| {
+        view.read_with(cx, |v, _| v.toast().is_some())
+    });
+    view.read_with(cx, |v, _| {
+        let toast = v.toast().unwrap();
+        assert!(
+            toast.contains("2") && toast.contains("/tmp/rdp-dl") && toast.contains("1"),
+            "{toast:?}"
+        );
+    });
+    win(cx, handle, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("rdp-toast").is_some());
+    });
+
+    wait_ticking(cx, "transfer toast expires", |cx| {
+        view.read_with(cx, |v, _| v.toast().is_none())
+    });
+    win(cx, handle, |w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("rdp-toast").is_none());
     });
 }

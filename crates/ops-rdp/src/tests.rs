@@ -331,7 +331,7 @@ fn h264_direct_connect_initial_advertises_rdpgfx_early_capability() {
 
 #[test]
 fn h264_direct_egfx_advertises_modern_avc_capabilities_before_fallback() {
-    let (mut egfx_client, _, _, _) = RdpEgfxBridge::new("rdp-egfx-capabilities".to_string());
+    let (mut egfx_client, _, _, _, _) = RdpEgfxBridge::new("rdp-egfx-capabilities".to_string());
 
     let messages = egfx_client.start(6).unwrap();
 
@@ -379,7 +379,7 @@ fn egfx_diagnostics_reports_v81_without_avc420_as_non_h264() {
 
 #[test]
 fn egfx_non_avc_confirmation_reports_h264_direct_unavailable() {
-    let (mut egfx_client, _encoded_rx, _bitmap_rx, mut status_rx) =
+    let (mut egfx_client, _encoded_rx, _bitmap_rx, mut status_rx, _resize_rx) =
         RdpEgfxBridge::new("rdp-egfx-non-avc".to_string());
     let confirm =
         GfxPdu::CapabilitiesConfirm(CapabilitiesConfirmPdu::from_typed(&CapabilitySet::V8_1 {
@@ -406,10 +406,12 @@ fn egfx_non_avc_confirmation_reports_h264_direct_unavailable() {
 
 #[test]
 fn egfx_bitmap_update_is_forwarded_as_canvas_frame() {
-    let (bitmap_tx, mut bitmap_rx) = mpsc::unbounded_channel();
-    let mut bridge = RdpEgfxBridge::new_for_tests("rdp-egfx-bitmap".to_string(), bitmap_tx);
+    let (bitmap_tx, mut bitmap_rx) = mpsc::channel(16);
+    let (mut bridge, mut resize_rx) =
+        RdpEgfxBridge::new_for_tests("rdp-egfx-bitmap".to_string(), bitmap_tx);
 
     bridge.on_reset_graphics(1280, 720);
+    assert_eq!(resize_rx.try_recv().unwrap(), (1280, 720));
     let mut client = ironrdp_egfx::client::GraphicsPipelineClient::new(Box::new(bridge), None);
     client
         .handle_pdu_for_tests(GfxPdu::CreateSurface(CreateSurfacePdu {
@@ -451,6 +453,10 @@ fn egfx_bitmap_update_is_forwarded_as_canvas_frame() {
     assert_eq!(frame.region_width, 2);
     assert_eq!(frame.region_height, 1);
     assert_eq!(frame.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+    assert!(
+        frame.rgba.capacity() >= super::frame::FRAME_HEADER_LEN + frame.rgba.len(),
+        "EGFX 帧缓冲应预留 16 字节帧头容量"
+    );
 }
 
 #[test]
@@ -769,4 +775,21 @@ fn queued_mouse_moves_collapse_to_the_last_one_of_each_run() {
     ];
     assert_eq!(collapse_mouse_moves(keys.clone()), keys);
     assert!(collapse_mouse_moves(Vec::new()).is_empty());
+}
+
+#[test]
+fn rdp_manager_drop_cleans_up_background_sessions() {
+    let manager = RdpManager::new();
+    let rx = manager.register_test_session("drop-check");
+    assert!(manager.has_session("drop-check"));
+    drop(manager);
+    // Drop 后后台任务被终止，事件通道发送端关闭
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    while std::time::Instant::now() < deadline {
+        if matches!(rx.try_recv(), Err(flume::TryRecvError::Disconnected)) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    panic!("dropping RdpManager did not terminate background session");
 }

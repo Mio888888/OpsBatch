@@ -156,17 +156,34 @@ impl InlinePanel {
     fn categories(&self, cx: &App) -> Vec<String> {
         let s = self.store.read(cx);
         let set: BTreeSet<String> = match self.kind {
-            InlineKind::Commands => s.commands.iter().map(|c| c.category.clone()).collect(),
+            InlineKind::Commands => s
+                .commands
+                .iter()
+                .map(|c| crate::library::model::canonical_category(&c.category))
+                .filter(|c| !c.is_empty())
+                .collect(),
             InlineKind::Docker => s
                 .commands
                 .iter()
                 .filter(|c| c.kind == Kind::Docker)
-                .map(|c| c.category.clone())
-                .filter(|c| !c.trim().is_empty())
+                .map(|c| crate::library::model::canonical_category(&c.category))
+                .filter(|c| !c.is_empty())
                 .collect(),
-            InlineKind::Scripts => s.scripts.iter().map(|c| c.category.clone()).collect(),
+            InlineKind::Scripts => s
+                .scripts
+                .iter()
+                .map(|c| crate::library::model::canonical_category(&c.category))
+                .filter(|c| !c.is_empty())
+                .collect(),
         };
-        set.into_iter().collect()
+        let mut out: Vec<String> = set.into_iter().collect();
+        out.sort_by(|a, b| {
+            crate::library::model::category_label(a)
+                .to_lowercase()
+                .cmp(&crate::library::model::category_label(b).to_lowercase())
+                .then_with(|| a.cmp(b))
+        });
+        out
     }
 
     pub fn set_search(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -317,11 +334,15 @@ impl Render for InlinePanel {
                                 Button::new((id_prefix, i + 1))
                                     .ghost()
                                     .xsmall()
-                                    .label(cat.clone())
-                                    .selected(self.category.as_deref() == Some(cat.as_str()))
+                                    .label(crate::library::model::category_label(&cat))
+                                    .selected(self.category.as_deref().is_some_and(|sel| {
+                                        crate::library::model::category_matches(&cat, sel)
+                                    }))
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.category =
-                                            if this.category.as_deref() == Some(c2.as_str()) {
+                                            if this.category.as_deref().is_some_and(|sel| {
+                                                crate::library::model::category_matches(&c2, sel)
+                                            }) {
                                                 None
                                             } else {
                                                 Some(c2.clone())
@@ -331,115 +352,114 @@ impl Render for InlinePanel {
                             })),
                     ),
             )
-            .child(
+            .child({
+                let visible: Vec<_> = rows
+                    .into_iter()
+                    .filter(|r| {
+                        self.category
+                            .as_deref()
+                            .is_none_or(|c| crate::library::model::category_matches(&r.category, c))
+                    })
+                    .collect();
                 v_flex()
                     .id((id_prefix, 9000usize))
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .when(rows.is_empty(), |d| d.child(empty_state(empty, cx)))
-                    .children(
-                        rows.into_iter()
-                            .filter(|r| self.category.as_deref().is_none_or(|c| r.category == c))
-                            .enumerate()
-                            .map(|(ix, r)| {
-                                let (w_star, w_run) = (weak.clone(), weak.clone());
-                                let (id_star, id_run) = (r.id.clone(), r.id.clone());
-                                v_flex()
-                                    .id((id_prefix, 1000 + ix))
-                                    .test_support()
-                                    .px_3()
-                                    .py_2()
-                                    .gap_1()
-                                    .border_b_1()
-                                    .border_color(theme.border)
-                                    .child(
-                                        h_flex()
-                                            .gap_2()
-                                            .items_center()
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_size(px(13.))
-                                                    .child(r.name.clone()),
-                                            )
-                                            .when_some(r.language.clone(), |d, l| {
-                                                d.child(tag_chip(l, cx))
-                                            })
-                                            .when(kind == InlineKind::Docker, |d| {
-                                                d.child(tag_chip(
-                                                    if r.category.is_empty() {
-                                                        "Docker".to_string()
-                                                    } else {
-                                                        r.category.clone()
-                                                    },
-                                                    cx,
-                                                ))
-                                            })
-                                            .child(risk_chip(r.risk, cx))
-                                            .when(r.remote, |d| {
-                                                d.child(tag_chip(t!("library.remote"), cx))
-                                            })
-                                            .when(r.has_params, |d| {
-                                                d.child(tag_chip(t!("inlinePanel.params"), cx))
-                                            })
-                                            .when(kind != InlineKind::Docker, |d| {
-                                                d.child(act_button(
-                                                    (id_prefix, 5000 + ix),
-                                                    if r.starred {
-                                                        IconName::StarFill
-                                                    } else {
-                                                        IconName::Star
-                                                    },
-                                                    if r.starred {
-                                                        t!("inlinePanel.unstar")
-                                                    } else {
-                                                        t!("inlinePanel.star")
-                                                    },
-                                                    move |_, _, cx| {
-                                                        let id = id_star.clone();
-                                                        let _ = w_star.update(cx, |this, cx| {
-                                                            this.toggle_star(id, cx)
-                                                        });
-                                                    },
-                                                ))
-                                            })
-                                            .child(act_button(
-                                                (id_prefix, 7000 + ix),
-                                                IconName::CirclePlay,
-                                                if kind == InlineKind::Docker {
-                                                    t!("docker.tooltip.insert")
-                                                } else {
-                                                    t!("inlinePanel.insertTerminal")
-                                                },
-                                                move |_, window, cx| {
-                                                    let id = id_run.clone();
-                                                    let _ = w_run.update(cx, |this, cx| {
-                                                        drop(this.run(&id, window, cx))
-                                                    });
-                                                },
-                                            )),
-                                    )
+                    .when(visible.is_empty(), |d| d.child(empty_state(empty, cx)))
+                    .children(visible.into_iter().enumerate().map(|(ix, r)| {
+                        let (w_star, w_run) = (weak.clone(), weak.clone());
+                        let (id_star, id_run) = (r.id.clone(), r.id.clone());
+                        v_flex()
+                            .id((id_prefix, 1000 + ix))
+                            .test_support()
+                            .px_3()
+                            .py_2()
+                            .gap_1()
+                            .border_b_1()
+                            .border_color(theme.border)
+                            .child(
+                                h_flex()
+                                    .gap_2()
+                                    .items_center()
                                     .child(
                                         div()
-                                            .text_size(px(11.))
-                                            .text_color(theme.muted_foreground)
-                                            .child(r.description.clone()),
-                                    )
-                                    .child(
-                                        div()
+                                            .flex_1()
                                             .min_w_0()
                                             .truncate()
-                                            .font_family("Menlo")
-                                            .text_size(px(11.))
-                                            .child(r.code.clone()),
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_size(px(13.))
+                                            .child(r.name.clone()),
                                     )
-                            }),
-                    ),
-            )
+                                    .when_some(r.language.clone(), |d, l| d.child(tag_chip(l, cx)))
+                                    .when(kind == InlineKind::Docker, |d| {
+                                        d.child(tag_chip(
+                                            if r.category.trim().is_empty() {
+                                                "Docker".to_string()
+                                            } else {
+                                                crate::library::model::category_label(&r.category)
+                                            },
+                                            cx,
+                                        ))
+                                    })
+                                    .child(risk_chip(r.risk, cx))
+                                    .when(r.remote, |d| d.child(tag_chip(t!("library.remote"), cx)))
+                                    .when(r.has_params, |d| {
+                                        d.child(tag_chip(t!("inlinePanel.params"), cx))
+                                    })
+                                    .when(kind != InlineKind::Docker, |d| {
+                                        d.child(act_button(
+                                            (id_prefix, 5000 + ix),
+                                            if r.starred {
+                                                IconName::StarFill
+                                            } else {
+                                                IconName::Star
+                                            },
+                                            if r.starred {
+                                                t!("inlinePanel.unstar")
+                                            } else {
+                                                t!("inlinePanel.star")
+                                            },
+                                            move |_, _, cx| {
+                                                let id = id_star.clone();
+                                                let _ = w_star.update(cx, |this, cx| {
+                                                    this.toggle_star(id, cx)
+                                                });
+                                            },
+                                        ))
+                                    })
+                                    .child(act_button(
+                                        (id_prefix, 7000 + ix),
+                                        IconName::CirclePlay,
+                                        if kind == InlineKind::Docker {
+                                            t!("docker.tooltip.insert")
+                                        } else {
+                                            t!("inlinePanel.insertTerminal")
+                                        },
+                                        move |_, window, cx| {
+                                            let id = id_run.clone();
+                                            let _ = w_run.update(cx, |this, cx| {
+                                                drop(this.run(&id, window, cx))
+                                            });
+                                        },
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.))
+                                    .text_color(theme.muted_foreground)
+                                    .child(r.description.clone()),
+                            )
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .truncate()
+                                    .font_family(crate::theme::mono_font())
+                                    .text_size(px(11.))
+                                    .child(r.code.clone()),
+                            )
+                    }))
+            })
     }
 }
 
@@ -647,7 +667,7 @@ impl Render for RunDialog {
                     .p_3()
                     .max_h(px(240.))
                     .overflow_y_scroll()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono_font())
                     .text_size(px(11.))
                     .child(highlighted(text, &theme))
                     .into_any_element(),
@@ -664,7 +684,7 @@ impl Render for RunDialog {
                 .p_3()
                 .max_h(px(240.))
                 .overflow_y_scroll()
-                .font_family("Menlo")
+                .font_family(crate::theme::mono_font())
                 .text_size(px(12.))
                 .child(highlighted(&resolved, &theme))
                 .into_any_element()

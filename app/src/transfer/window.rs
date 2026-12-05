@@ -16,7 +16,7 @@ use ops_ssh::hosts::Host;
 use ops_ssh::transfer::TransferRequest;
 
 use super::{format_size, merge_results, summarize, HostResult, QUICK_FILLS};
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 use crate::widgets::toast;
 use crate::window::{self, WindowKind};
 
@@ -65,10 +65,10 @@ impl BatchTransferWindow {
             .into_iter()
             .collect::<Vec<_>>();
 
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let ids = host_ids.clone();
         let load = cx.spawn(async move |this, cx| {
-            let all = ops_core::rt::run(async move { ops_ssh::hosts::list_hosts(&ctx.db).await })
+            let all = ops_core::rt::run(async move { ops_ssh::hosts::list_hosts(&core.db).await })
                 .await
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
@@ -154,6 +154,14 @@ impl BatchTransferWindow {
             toast::warning(window, cx, t!("batchTransfer.msgFillPaths"));
             return;
         }
+        let concurrency: usize = self
+            .concurrency
+            .read(cx)
+            .value()
+            .trim()
+            .parse()
+            .unwrap_or(5)
+            .clamp(1, 20);
         let timeout: u64 = self
             .timeout
             .read(cx)
@@ -181,6 +189,7 @@ impl BatchTransferWindow {
             remote_path: remote,
             remote_paths: None,
             timeout: Some(timeout),
+            concurrency: Some(concurrency),
         };
         let c = ctx.clone();
         cx.spawn_in(window, async move |this, cx| {
@@ -443,13 +452,21 @@ impl Render for BatchTransferWindow {
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .child(div().font_family("Menlo").child("{host}"))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono_font())
+                                            .child("{host}"),
+                                    )
                                     .child(t!("batchTransfer.varHost")),
                             )
                             .child(
                                 h_flex()
                                     .gap_1()
-                                    .child(div().font_family("Menlo").child("{firstdir:path}"))
+                                    .child(
+                                        div()
+                                            .font_family(crate::theme::mono_font())
+                                            .child("{firstdir:path}"),
+                                    )
                                     .child(t!("batchTransfer.varFirstDir")),
                             ),
                     ),

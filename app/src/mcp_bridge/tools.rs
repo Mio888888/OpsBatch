@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use super::activity::{Decision, Status};
 use super::{activity, tail, vault, window, ConnState, Session};
 use crate::ai::prefs_store;
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 
 const DEFAULT_READ_BYTES: u64 = 256 * 1024;
 const MAX_READ_BYTES: u64 = 1024 * 1024;
@@ -40,7 +40,19 @@ pub(super) fn handles(tool: &str) -> bool {
             | "portforward_delete"
             | "portforward_update"
             | "portforward_duplicate"
-    ) || vault::handles(tool)
+    ) || is_cloud_tool(tool)
+        || vault::handles(tool)
+}
+
+/// 判断是否为多云管理 MCP 工具。
+fn is_cloud_tool(tool: &str) -> bool {
+    matches!(
+        tool,
+        "cloud_list_accounts"
+            | "cloud_list_instances"
+            | "cloud_instance_action"
+            | "cloud_create_snapshot"
+    )
 }
 
 /// The grantable capability a changing tool needs (`None` for the read-only ones).
@@ -58,6 +70,9 @@ fn capability_of(tool: &str) -> Option<&'static str> {
         "portforward_delete" => "portforward.rules.delete",
         "portforward_update" => "portforward.rules.update",
         "portforward_duplicate" => "portforward.rules.duplicate",
+        "cloud_list_accounts" | "cloud_list_instances" => return None,
+        "cloud_instance_action" => "cloud.instance.action",
+        "cloud_create_snapshot" => "cloud.snapshot.create",
         other => return vault::capability_of(other),
     })
 }
@@ -95,6 +110,7 @@ fn summary_of(tool: &str, args: &Value) -> String {
         "sftp_upload" => format!("{} → {}", arg(args, "local_path"), arg(args, "remote_path")),
         "sftp_download" => format!("{} → {}", arg(args, "remote_path"), arg(args, "local_path")),
         "sftp_chmod" => format!("{} {}", arg(args, "mode"), arg(args, "path")),
+        other if is_cloud_tool(other) => cloud_summary(other, args),
         other if vault::handles(other) => vault::summary_of(other, args),
         "portforward_list" => String::new(),
         _ => arg(args, "path"),
@@ -200,6 +216,28 @@ fn detail_of(tool: &str, outcome: &ToolOutcome) -> String {
         ("vault_list_scripts", Some(n)) => t!("mcpwin.detail.scripts", count = n),
         ("vault_list_groups", Some(n)) => t!("mcpwin.detail.groups", count = n),
         ("portforward_list", Some(n)) => t!("mcpwin.detail.forwards", count = n),
+        ("cloud_list_accounts", Some(n)) => t!("mcpwin.detail.cloudAccounts", count = n),
+        ("cloud_list_instances", Some(n)) => t!("mcpwin.detail.cloudInstances", count = n),
+        ("cloud_instance_action" | "cloud_create_snapshot", _) => {
+            match value.as_ref().and_then(|v| {
+                let msg = v.get("message").and_then(Value::as_str)?.trim();
+                let req = v
+                    .get("request_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if msg.is_empty() {
+                    None
+                } else if req.is_empty() {
+                    Some(msg.to_string())
+                } else {
+                    Some(format!("{msg} (RequestId: {req})"))
+                }
+            }) {
+                Some(line) => tail(&line, 300),
+                None => tail(outcome.text.lines().next().unwrap_or(""), 300),
+            }
+        }
         ("sftp_read", _) => t!("mcpwin.detail.bytes", count = outcome.text.len()),
         ("vault_run_script" | "vault_get_script_run", _) => match value.as_ref().and_then(|v| {
             v.get("status").and_then(Value::as_str).map(|s| {
@@ -248,10 +286,26 @@ async fn run(
             "group_id",
             "script_id",
             "name",
+            "account_id",
+            "region",
+            "action",
+            "kind",
+            "disk_id",
         ] {
             let v = arg(args, key);
             if !v.is_empty() {
                 policy_args.insert(key.to_string(), v);
+            }
+        }
+        if let Some(arr) = args.get("instance_ids").and_then(Value::as_array) {
+            let joined: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !joined.is_empty() {
+                policy_args.insert("instance_ids".to_string(), joined.join(","));
             }
         }
         let named = cx.update(|cx| crate::services::ctx(cx));
@@ -270,6 +324,7 @@ async fn run(
     }
     let ctx = cx.update(|cx| crate::services::ctx(cx));
     match tool {
+        t if is_cloud_tool(t) => run_cloud(t, args, &ctx).await,
         t if vault::handles(t) => vault::run(t, args, &ctx, cx, false).await,
         "portforward_list" => list_forwards(cx).await,
         "portforward_start" => match target {
@@ -303,6 +358,7 @@ async fn validate(
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     match tool {
+        t if is_cloud_tool(t) => validate_cloud(t, args, ctx).await,
         t if vault::handles(t) => {
             let checked = vault::run(t, args, ctx, cx, true).await;
             if checked.is_error {
@@ -325,7 +381,7 @@ async fn validate(
             }
             Ok(())
         }
-        t => validate_sftp(t, args),
+        t => validate_sftp(t, args).await,
     }
 }
 
@@ -372,11 +428,30 @@ async fn authorize(
         Ok(Decision::Approve) => Ok(()),
         Ok(Decision::AlwaysAllow) => {
             let capability = capability.to_string();
+            let policy_args = ctx.args.clone();
             cx.update(|cx| {
                 prefs_store::shared(cx).update(cx, |s, cx| {
                     s.update(cx, |p| {
                         let mut rule = new_grant();
-                        rule.capability_id = capability;
+                        rule.capability_id = capability.clone();
+                        // 高危云写操作按账号/动作或账号/区域收敛授权范围，防止跨账号跨环境越权放行
+                        if capability == "cloud.instance.action" {
+                            if let Some(account_id) = policy_args.get("account_id") {
+                                rule.args_pattern
+                                    .insert("account_id".into(), account_id.clone());
+                            }
+                            if let Some(action) = policy_args.get("action") {
+                                rule.args_pattern.insert("action".into(), action.clone());
+                            }
+                        } else if capability == "cloud.snapshot.create" {
+                            if let Some(account_id) = policy_args.get("account_id") {
+                                rule.args_pattern
+                                    .insert("account_id".into(), account_id.clone());
+                            }
+                            if let Some(region) = policy_args.get("region") {
+                                rule.args_pattern.insert("region".into(), region.clone());
+                            }
+                        }
                         rule.note = Some("MCP".into());
                         p.permission_grants.push(rule);
                     })
@@ -395,7 +470,7 @@ async fn authorize(
 // ---------------------------------------------------------------------------
 
 /// The checks of an SFTP call that need no connection: required arguments and the local side of a transfer.
-fn validate_sftp(tool: &str, args: &Value) -> Result<(), String> {
+async fn validate_sftp(tool: &str, args: &Value) -> Result<(), String> {
     let need = |key: &str| {
         if arg(args, key).trim().is_empty() {
             Err(format!("`{key}` is required."))
@@ -425,35 +500,40 @@ fn validate_sftp(tool: &str, args: &Value) -> Result<(), String> {
             if !std::path::Path::new(&local).is_absolute() {
                 return Err("`local_path` must be an absolute path.".into());
             }
-            match std::fs::metadata(&local) {
+            blocking(move || match std::fs::metadata(&local) {
                 Ok(m) if m.is_file() => Ok(()),
                 Ok(_) => {
                     Err("`local_path` is not a regular file (folders cannot be uploaded).".into())
                 }
                 Err(e) => Err(format!("Cannot read `local_path`: {e}")),
-            }
+            })
+            .await
         }
         "sftp_download" => {
             need("remote_path")?;
             let local = arg(args, "local_path");
-            let target = std::path::Path::new(&local);
-            if !target.is_absolute() {
+            if !std::path::Path::new(&local).is_absolute() {
                 return Err("`local_path` must be an absolute path.".into());
             }
-            if target.exists()
-                && !args
-                    .get("overwrite")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false)
-            {
-                return Err(
-                    "`local_path` already exists; pass overwrite=true to replace it.".into(),
-                );
-            }
-            if target.is_dir() || !target.parent().is_some_and(|p| p.is_dir()) {
-                return Err("`local_path` must be a file path inside an existing folder.".into());
-            }
-            Ok(())
+            let overwrite = args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            blocking(move || {
+                let target = std::path::Path::new(&local);
+                if target.exists() && !overwrite {
+                    return Err(
+                        "`local_path` already exists; pass overwrite=true to replace it.".into(),
+                    );
+                }
+                if target.is_dir() || !target.parent().is_some_and(|p| p.is_dir()) {
+                    return Err(
+                        "`local_path` must be a file path inside an existing folder.".into(),
+                    );
+                }
+                Ok(())
+            })
+            .await
         }
         // list, stat, read, mkdir, delete
         _ => need("path"),
@@ -466,7 +546,7 @@ async fn sftp(
     host_id: &str,
     args: &Value,
 ) -> ToolOutcome {
-    if let Err(e) = validate_sftp(tool, args) {
+    if let Err(e) = validate_sftp(tool, args).await {
         return ToolOutcome::error(e);
     }
     // opens the SFTP channel of the session's host (reuses the one the SFTP panel may already hold)
@@ -547,9 +627,14 @@ async fn sftp(
         }
         "sftp_upload" => {
             let (local, remote) = (arg(args, "local_path"), arg(args, "remote_path"));
-            let size = std::fs::metadata(&local).map(|m| m.len()).unwrap_or(0);
             let (c2, h, l, r) = (c.clone(), host, local, remote);
             ops_core::rt::run(async move {
+                let l_size = l.clone();
+                let size = tokio::task::spawn_blocking(move || {
+                    std::fs::metadata(&l_size).map(|m| m.len()).unwrap_or(0)
+                })
+                .await
+                .unwrap_or(0);
                 ops_ssh::sftp::sftp_upload(c2, h, l, r.clone(), uuid::Uuid::new_v4().to_string())
                     .await
                     .map(|_| format!("Uploaded {size} bytes to {r}"))
@@ -798,7 +883,9 @@ async fn end_forward(
         Ok(()) if remove => ToolOutcome::ok(format!("Removed forward {forward_id}")),
         Ok(()) => {
             // the forward task reports its new state asynchronously
-            std::thread::sleep(std::time::Duration::from_millis(150));
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(150))
+                .await;
             let (c, h) = (ctx.clone(), host_id);
             let now = blocking(move || ops_ssh::forward::forward_list(&c.forwards, h))
                 .await
@@ -868,6 +955,9 @@ async fn describe(
     ctx: &std::sync::Arc<ops_ssh::Ctx>,
     cx: &mut AsyncApp,
 ) -> Option<String> {
+    if is_cloud_tool(tool) {
+        return describe_cloud(tool, args, ctx).await;
+    }
     if vault::handles(tool) {
         return vault::describe(tool, args, ctx).await;
     }
@@ -894,9 +984,480 @@ async fn describe(
     None
 }
 
+// ---------------------------------------------------------------------------
+// 多云管理 MCP 工具实现
+// ---------------------------------------------------------------------------
+
+/// 解析后的云实例生命周期操作参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudInstanceActionArgs {
+    account_id: String,
+    region: String,
+    instance_ids: Vec<String>,
+    action: ops_cloud::InstanceAction,
+    kind: ops_cloud::InstanceKind,
+}
+
+/// 解析后的云盘快照创建参数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CloudSnapshotArgs {
+    account_id: String,
+    region: String,
+    disk_id: String,
+    name: Option<String>,
+}
+
+/// 格式化字符串数组参数用于日志摘要（超过 3 项折叠计数，不含敏感信息）。
+fn format_id_list(args: &Value, key: &str) -> String {
+    let ids: Vec<&str> = args
+        .get(key)
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+    if ids.len() <= 3 {
+        ids.join(", ")
+    } else {
+        format!("{}, {} (+{})", ids[0], ids[1], ids.len() - 2)
+    }
+}
+
+/// 为多云工具生成简洁且不含任何密钥的操作摘要。
+fn cloud_summary(tool: &str, args: &Value) -> String {
+    match tool {
+        "cloud_list_accounts" => String::new(),
+        "cloud_list_instances" => {
+            let parts: Vec<String> = [
+                ("account", "account_id"),
+                ("region", "region"),
+                ("status", "status"),
+                ("query", "query"),
+            ]
+            .into_iter()
+            .filter_map(|(label, key)| {
+                let v = arg(args, key);
+                let trimmed = v.trim();
+                (!trimmed.is_empty()).then(|| format!("{label}={trimmed}"))
+            })
+            .collect();
+            parts.join(" ")
+        }
+        "cloud_instance_action" => {
+            let action = arg(args, "action");
+            let region = arg(args, "region");
+            let account_id = arg(args, "account_id");
+            let ids = format_id_list(args, "instance_ids");
+            let mut head = [action.trim(), region.trim()]
+                .into_iter()
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !ids.is_empty() {
+                if !head.is_empty() {
+                    head.push(' ');
+                }
+                head.push_str(&format!("[{ids}]"));
+            }
+            if !account_id.trim().is_empty() {
+                if !head.is_empty() {
+                    head.push_str(" · ");
+                }
+                head.push_str(account_id.trim());
+            }
+            head
+        }
+        "cloud_create_snapshot" => {
+            let region = arg(args, "region");
+            let disk_id = arg(args, "disk_id");
+            let name = arg(args, "name");
+            let account_id = arg(args, "account_id");
+            let mut parts = vec!["snapshot".to_string()];
+            if !region.trim().is_empty() {
+                parts.push(region.trim().to_string());
+            }
+            if !disk_id.trim().is_empty() {
+                parts.push(disk_id.trim().to_string());
+            }
+            let mut text = parts.join(" ");
+            if !name.trim().is_empty() {
+                text.push_str(&format!(" ({})", name.trim()));
+            }
+            if !account_id.trim().is_empty() {
+                text.push_str(&format!(" · {}", account_id.trim()));
+            }
+            text
+        }
+        _ => String::new(),
+    }
+}
+
+/// 读取必填的非空字符串参数；若缺失、非字符串或空白则返回错误。
+fn require_str_arg(args: &Value, key: &str) -> Result<String, String> {
+    match args.get(key) {
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Err(format!("`{key}` is required."))
+            } else {
+                Ok(t.to_string())
+            }
+        }
+        Some(Value::Null) | None => Err(format!("`{key}` is required.")),
+        Some(_) => Err(format!("`{key}` must be a string.")),
+    }
+}
+
+/// 读取可选的字符串参数；空串或 `null` 视为 `None`。
+fn opt_str_arg(args: &Value, key: &str) -> Result<Option<String>, String> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let t = s.trim();
+            Ok((!t.is_empty()).then(|| t.to_string()))
+        }
+        Some(_) => Err(format!("`{key}` must be a string.")),
+    }
+}
+
+const DEFAULT_CLOUD_LIST_LIMIT: usize = 200;
+const MAX_CLOUD_LIST_LIMIT: usize = 1000;
+const MAX_CLOUD_ACTION_INSTANCES: usize = 100;
+const MAX_CLOUD_INSTANCE_ID_LEN: usize = 128;
+
+/// 从参数构造缓存云实例筛选器与返回上限。
+fn build_cloud_instance_filter(args: &Value) -> Result<(ops_cloud::InstanceFilter, usize), String> {
+    let region = opt_str_arg(args, "region")?;
+    if let Some(ref r) = region {
+        ops_cloud::validate_cloud_region(r)?;
+    }
+    let limit = match args.get("limit") {
+        None | Some(Value::Null) => DEFAULT_CLOUD_LIST_LIMIT,
+        Some(v) => {
+            let n = v
+                .as_u64()
+                .ok_or("`limit` must be an integer between 1 and 1000.")?;
+            if n == 0 || n > MAX_CLOUD_LIST_LIMIT as u64 {
+                return Err("`limit` must be between 1 and 1000.".into());
+            }
+            n as usize
+        }
+    };
+    Ok((
+        ops_cloud::InstanceFilter {
+            account_id: opt_str_arg(args, "account_id")?,
+            region,
+            status: opt_str_arg(args, "status")?,
+            search: opt_str_arg(args, "query")?,
+            ..Default::default()
+        },
+        limit,
+    ))
+}
+
+/// 解析并校验 `cloud_instance_action` 参数（不检查 `read_only`，保留给服务层拦截并记审计）。
+fn parse_cloud_instance_action_args(args: &Value) -> Result<CloudInstanceActionArgs, String> {
+    let account_id = require_str_arg(args, "account_id")?;
+    let region = require_str_arg(args, "region")?;
+    ops_cloud::validate_cloud_region(&region)?;
+
+    let list = args
+        .get("instance_ids")
+        .and_then(Value::as_array)
+        .ok_or("`instance_ids` must be an array of instance IDs.")?;
+    let mut instance_ids = Vec::new();
+    for item in list {
+        let id = item
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or("`instance_ids` must contain non-empty strings.")?;
+        if id.len() > MAX_CLOUD_INSTANCE_ID_LEN || id.chars().any(|c| c.is_control()) {
+            return Err("`instance_ids` contains an invalid instance ID.".into());
+        }
+        if !instance_ids.iter().any(|existing| existing == id) {
+            instance_ids.push(id.to_string());
+        }
+    }
+    if instance_ids.is_empty() {
+        return Err("`instance_ids` needs at least one instance ID.".into());
+    }
+    if instance_ids.len() > MAX_CLOUD_ACTION_INSTANCES {
+        return Err(format!(
+            "`instance_ids` cannot exceed {MAX_CLOUD_ACTION_INSTANCES} instances per call."
+        ));
+    }
+
+    let action_raw = require_str_arg(args, "action")?;
+    let action = match action_raw.to_ascii_lowercase().as_str() {
+        "start" => ops_cloud::InstanceAction::Start,
+        "stop" => ops_cloud::InstanceAction::Stop,
+        "reboot" => ops_cloud::InstanceAction::Reboot,
+        other => {
+            return Err(format!(
+                "`action` must be start, stop or reboot (got \"{other}\")."
+            ))
+        }
+    };
+
+    let kind = match opt_str_arg(args, "kind")? {
+        None => ops_cloud::InstanceKind::Vm,
+        Some(raw) => match raw.to_ascii_lowercase().as_str() {
+            "vm" => ops_cloud::InstanceKind::Vm,
+            "lighthouse" => ops_cloud::InstanceKind::Lighthouse,
+            "swas" => ops_cloud::InstanceKind::Swas,
+            other => {
+                return Err(format!(
+                    "`kind` must be vm, lighthouse or swas (got \"{other}\")."
+                ))
+            }
+        },
+    };
+
+    Ok(CloudInstanceActionArgs {
+        account_id,
+        region,
+        instance_ids,
+        action,
+        kind,
+    })
+}
+
+/// 解析并校验 `cloud_create_snapshot` 参数（`name` 可选，执行时默认自动生成时间戳名称）。
+fn parse_cloud_snapshot_args(args: &Value) -> Result<CloudSnapshotArgs, String> {
+    let account_id = require_str_arg(args, "account_id")?;
+    let region = require_str_arg(args, "region")?;
+    ops_cloud::validate_cloud_region(&region)?;
+    let disk_id = require_str_arg(args, "disk_id")?;
+    let name = opt_str_arg(args, "name")?;
+
+    Ok(CloudSnapshotArgs {
+        account_id,
+        region,
+        disk_id,
+        name,
+    })
+}
+
+/// 在后台线程池校验云账号存在性（不暴露任何凭据）。
+async fn ensure_cloud_account_exists(
+    ctx: &std::sync::Arc<ops_ssh::Ctx>,
+    account_id: &str,
+) -> Result<(), String> {
+    let c = ctx.clone();
+    let aid = account_id.to_string();
+    blocking(move || match ops_cloud::service::get_account(&c.db, &aid) {
+        Ok(_) => Ok(()),
+        Err(err) => {
+            let msg = err.to_string();
+            if msg.contains("未找到云账号") {
+                Err(format!(
+                    "Unknown account_id: {aid}. Use cloud_list_accounts to see the configured accounts."
+                ))
+            } else {
+                Err(msg)
+            }
+        }
+    })
+    .await
+}
+
+/// 审批前校验云写操作的参数合法性与目标账号是否存在（故意放行 `read_only` 账号以便由 `ops_cloud::service` 强制拦截并记录审计）。
+async fn validate_cloud(
+    tool: &str,
+    args: &Value,
+    ctx: &std::sync::Arc<ops_ssh::Ctx>,
+) -> Result<(), String> {
+    let account_id = match tool {
+        "cloud_instance_action" => parse_cloud_instance_action_args(args)?.account_id,
+        "cloud_create_snapshot" => parse_cloud_snapshot_args(args)?.account_id,
+        other => return Err(format!("Unknown cloud tool: {other}")),
+    };
+    ensure_cloud_account_exists(ctx, &account_id).await
+}
+
+/// 为审批卡片解析云账号可读名称与环境标签（绝不含密钥）。
+async fn describe_cloud(
+    tool: &str,
+    args: &Value,
+    ctx: &std::sync::Arc<ops_ssh::Ctx>,
+) -> Option<String> {
+    let account_id = arg(args, "account_id");
+    let account_id = account_id.trim().to_string();
+    if account_id.is_empty() {
+        return None;
+    }
+    let c = ctx.clone();
+    let account = blocking(move || {
+        ops_cloud::service::get_account(&c.db, &account_id).map_err(|e| e.to_string())
+    })
+    .await
+    .ok()?;
+    let acc_label = if account.env.trim().is_empty() {
+        format!("{} ({})", account.name, account.provider)
+    } else {
+        format!(
+            "{} [{}] ({})",
+            account.name,
+            account.env.trim(),
+            account.provider
+        )
+    };
+    let region = arg(args, "region");
+    match tool {
+        "cloud_instance_action" => {
+            let action = arg(args, "action");
+            let ids = format_id_list(args, "instance_ids");
+            Some(format!(
+                "{} · {} · {} · [{}]",
+                action.trim(),
+                acc_label,
+                region.trim(),
+                ids
+            ))
+        }
+        "cloud_create_snapshot" => {
+            let disk_id = arg(args, "disk_id");
+            let name = arg(args, "name");
+            let suffix = if name.trim().is_empty() {
+                String::new()
+            } else {
+                format!(" ({})", name.trim())
+            };
+            Some(format!(
+                "snapshot · {} · {} · {}{}",
+                acc_label,
+                region.trim(),
+                disk_id.trim(),
+                suffix
+            ))
+        }
+        _ => None,
+    }
+}
+
+/// 将 `ops_cloud::CloudError` 转换为 MCP `ToolOutcome`；只读拦截以 `Refused by OpsBatch:` 为前缀，便于活动窗口标记为已拒绝。
+fn cloud_error_outcome(err: ops_cloud::CloudError) -> ToolOutcome {
+    match err {
+        ops_cloud::CloudError::ReadOnlyBlocked(_) => {
+            ToolOutcome::error(format!("Refused by OpsBatch: {err}"))
+        }
+        other => ToolOutcome::error(other.to_string()),
+    }
+}
+
+/// 执行多云管理只读查询与受控写操作（写操作统一传 `source = "ai"`，受 `read_only` 拦截与审计约束）。
+async fn run_cloud(tool: &str, args: &Value, ctx: &std::sync::Arc<ops_ssh::Ctx>) -> ToolOutcome {
+    let c = ctx.clone();
+    match tool {
+        "cloud_list_accounts" => {
+            match blocking(move || {
+                ops_cloud::service::list_accounts(&c.db).map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(accounts) => {
+                    ToolOutcome::ok(serde_json::to_string_pretty(&accounts).unwrap_or_default())
+                }
+                Err(e) => ToolOutcome::error(e),
+            }
+        }
+        "cloud_list_instances" => {
+            let (filter, limit) = match build_cloud_instance_filter(args) {
+                Ok(v) => v,
+                Err(e) => return ToolOutcome::error(e),
+            };
+            match blocking(move || {
+                ops_cloud::service::list_cached_instances(&c.db, &filter).map_err(|e| e.to_string())
+            })
+            .await
+            {
+                Ok(mut instances) => {
+                    let total = instances.len();
+                    if total > limit {
+                        instances.truncate(limit);
+                        let payload = json!({
+                            "instances": instances,
+                            "total": total,
+                            "truncated": true,
+                        });
+                        ToolOutcome::ok(serde_json::to_string_pretty(&payload).unwrap_or_default())
+                    } else {
+                        ToolOutcome::ok(
+                            serde_json::to_string_pretty(&instances).unwrap_or_default(),
+                        )
+                    }
+                }
+                Err(e) => ToolOutcome::error(e),
+            }
+        }
+        "cloud_instance_action" => {
+            let parsed = match parse_cloud_instance_action_args(args) {
+                Ok(p) => p,
+                Err(e) => return ToolOutcome::error(e),
+            };
+            let res = ops_core::rt::run_blocking(move || {
+                ops_cloud::service::execute_instance_action(
+                    &c.db,
+                    &parsed.account_id,
+                    &parsed.region,
+                    parsed.kind,
+                    &parsed.instance_ids,
+                    parsed.action,
+                    "ai",
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(op)) => {
+                    ToolOutcome::ok(serde_json::to_string_pretty(&op).unwrap_or_default())
+                }
+                Ok(Err(err)) => cloud_error_outcome(err),
+                Err(e) => ToolOutcome::error(e),
+            }
+        }
+        "cloud_create_snapshot" => {
+            let parsed = match parse_cloud_snapshot_args(args) {
+                Ok(p) => p,
+                Err(e) => return ToolOutcome::error(e),
+            };
+            let snapshot_name = parsed
+                .name
+                .unwrap_or_else(|| format!("ai-{}", chrono::Local::now().format("%Y%m%d-%H%M%S")));
+            let res = ops_core::rt::run_blocking(move || {
+                ops_cloud::service::create_snapshot(
+                    &c.db,
+                    &parsed.account_id,
+                    &parsed.region,
+                    &parsed.disk_id,
+                    &snapshot_name,
+                    "ai",
+                )
+            })
+            .await;
+            match res {
+                Ok(Ok(op)) => {
+                    ToolOutcome::ok(serde_json::to_string_pretty(&op).unwrap_or_default())
+                }
+                Ok(Err(err)) => cloud_error_outcome(err),
+                Err(e) => ToolOutcome::error(e),
+            }
+        }
+        other => ToolOutcome::error(format!("Unknown cloud tool: {other}")),
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{capability_of, decode_text, handles, parse_mode, summary_of, valid_address};
+    use super::{
+        build_cloud_instance_filter, capability_of, decode_text, handles,
+        parse_cloud_instance_action_args, parse_cloud_snapshot_args, parse_mode, summary_of,
+        valid_address,
+    };
     use serde_json::json;
 
     #[test]
@@ -911,10 +1472,14 @@ mod tests {
             "vault_list_groups",
             "vault_get_script",
             "vault_get_script_run",
+            "cloud_list_accounts",
+            "cloud_list_instances",
         ] {
             assert!(capability_of(tool).is_none(), "{tool}");
         }
         for tool in [
+            "cloud_instance_action",
+            "cloud_create_snapshot",
             "sftp_write",
             "sftp_mkdir",
             "sftp_rename",
@@ -1004,5 +1569,93 @@ mod tests {
         for bad in ["", "64", "888", "rwx", "07777", "-644"] {
             assert!(parse_mode(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn cloud_tool_arguments_and_summaries_are_validated_without_secrets() {
+        assert_eq!(summary_of("cloud_list_accounts", &json!({})), "");
+        assert_eq!(
+            summary_of(
+                "cloud_list_instances",
+                &json!({"account_id": "acc-1", "region": "cn-hangzhou", "status": "running", "query": "web"})
+            ),
+            "account=acc-1 region=cn-hangzhou status=running query=web"
+        );
+        assert_eq!(
+            summary_of(
+                "cloud_instance_action",
+                &json!({"account_id": "acc-1", "region": "cn-hangzhou", "instance_ids": ["i-1", "i-2"], "action": "reboot"})
+            ),
+            "reboot cn-hangzhou [i-1, i-2] · acc-1"
+        );
+        assert_eq!(
+            summary_of(
+                "cloud_create_snapshot",
+                &json!({"account_id": "acc-1", "region": "us-east-1", "disk_id": "vol-1", "name": "bk-1"})
+            ),
+            "snapshot us-east-1 vol-1 (bk-1) · acc-1"
+        );
+
+        let (filter, limit) = build_cloud_instance_filter(&json!({
+            "account_id": " acc-1 ",
+            "region": "",
+            "status": "stopped",
+            "query": "db"
+        }))
+        .unwrap();
+        assert_eq!(filter.account_id.as_deref(), Some("acc-1"));
+        assert_eq!(filter.region, None);
+        assert_eq!(filter.status.as_deref(), Some("stopped"));
+        assert_eq!(filter.search.as_deref(), Some("db"));
+        assert_eq!(limit, super::DEFAULT_CLOUD_LIST_LIMIT);
+        assert!(build_cloud_instance_filter(&json!({"query": 123})).is_err());
+        assert!(build_cloud_instance_filter(&json!({"limit": 0})).is_err());
+        assert!(build_cloud_instance_filter(&json!({"limit": 1001})).is_err());
+        assert!(build_cloud_instance_filter(&json!({"region": "bad/region"})).is_err());
+
+        let parsed_action = parse_cloud_instance_action_args(&json!({
+            "account_id": "acc-1",
+            "region": "cn-hangzhou",
+            "instance_ids": ["i-1", "i-1", "i-2"],
+            "action": "reboot",
+            "kind": "swas"
+        }))
+        .unwrap();
+        assert_eq!(parsed_action.instance_ids, vec!["i-1", "i-2"]);
+        assert_eq!(parsed_action.action, ops_cloud::InstanceAction::Reboot);
+        assert_eq!(parsed_action.kind, ops_cloud::InstanceKind::Swas);
+
+        for bad in [
+            json!({"region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "start"}),
+            json!({"account_id": "a", "region": "bad/region", "instance_ids": ["i-1"], "action": "start"}),
+            json!({"account_id": "a", "region": "cn-hangzhou", "instance_ids": [], "action": "start"}),
+            json!({"account_id": "a", "region": "cn-hangzhou", "instance_ids": [""], "action": "start"}),
+            json!({"account_id": "a", "region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "terminate"}),
+            json!({"account_id": "a", "region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "start", "kind": "unknown"}),
+        ] {
+            assert!(parse_cloud_instance_action_args(&bad).is_err(), "{bad}");
+        }
+
+        let snap = parse_cloud_snapshot_args(&json!({
+            "account_id": "acc-1",
+            "region": "us-east-1",
+            "disk_id": "vol-1",
+            "name": "pre-upgrade"
+        }))
+        .unwrap();
+        assert_eq!(snap.name.as_deref(), Some("pre-upgrade"));
+        assert!(parse_cloud_snapshot_args(&json!({
+            "account_id": "acc-1",
+            "region": "us-east-1",
+            "disk_id": ""
+        }))
+        .is_err());
+        assert!(parse_cloud_snapshot_args(&json!({
+            "account_id": "acc-1",
+            "region": "us-east-1",
+            "disk_id": "vol-1",
+            "name": 42
+        }))
+        .is_err());
     }
 }

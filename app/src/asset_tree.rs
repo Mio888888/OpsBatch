@@ -28,6 +28,9 @@ impl HostKind {
 }
 
 fn rdp_protocol_is_vnc(rdp_settings: &str) -> bool {
+    if rdp_settings.is_empty() || rdp_settings == "{}" || !rdp_settings.contains("vnc") {
+        return false;
+    }
     serde_json::from_str::<serde_json::Value>(rdp_settings)
         .ok()
         .and_then(|v| {

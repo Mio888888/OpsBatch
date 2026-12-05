@@ -89,6 +89,7 @@ fn run(source: UpdateSource, dir: &std::path::Path) -> Result<std::path::PathBuf
     ops_core::rt::block_on(download_update(
         &source,
         TAG,
+        "0.1.0",
         "macos",
         "aarch64",
         dir,
@@ -101,16 +102,19 @@ fn a_valid_signature_is_accepted_and_everything_else_is_rejected() {
     let asset = installer_asset_name(TAG, "macos", "aarch64").unwrap();
     let key = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
     let other = minisign::KeyPair::generate_unencrypted_keypair().unwrap();
-    let sign = |pair: &minisign::KeyPair, data: &[u8]| {
+    let sign_with_comment = |pair: &minisign::KeyPair, data: &[u8], comment: &str| {
         let sig = minisign::sign(
             Some(&pair.pk),
             &pair.sk,
             Cursor::new(data),
-            Some("opsbatch"),
+            Some(comment),
             None,
         )
         .unwrap();
         b64(sig.to_string().as_bytes())
+    };
+    let sign = |pair: &minisign::KeyPair, data: &[u8]| {
+        sign_with_comment(pair, data, &format!("timestamp:1700000000\tfile:{asset}"))
     };
     let public = |pair: &minisign::KeyPair| b64(pair.pk.to_box().unwrap().to_string().as_bytes());
     let dir = std::env::temp_dir().join(format!("opsbatch-sig-{}", std::process::id()));
@@ -129,7 +133,11 @@ fn a_valid_signature_is_accepted_and_everything_else_is_rejected() {
     let err = run(source, &dir).unwrap_err();
     assert!(err.contains("签名"), "{err}");
     assert!(
-        !dir.join(format!("{asset}.part")).exists(),
+        std::fs::read_dir(&dir)
+            .map(|d| d
+                .filter_map(Result::ok)
+                .all(|e| !e.file_name().to_string_lossy().ends_with(".part")))
+            .unwrap_or(true),
         "no partial file is left behind"
     );
 
@@ -144,6 +152,49 @@ fn a_valid_signature_is_accepted_and_everything_else_is_rejected() {
     let mut source = UpdateSource::with_base(&base);
     source.pubkey = Some(public(&key));
     assert!(run(source, &dir).unwrap_err().contains("签名"));
+
+    // 异名 file: 绑定或缺乏 file: 注释均必须拒绝防回滚替换
+    let base = start(
+        asset.clone(),
+        Some(sign_with_comment(
+            &key,
+            &payload(),
+            "timestamp:1700000000\tfile:OpsBatch-0.1.0-macos-aarch64.dmg",
+        )),
+    );
+    let mut source = UpdateSource::with_base(&base);
+    source.pubkey = Some(public(&key));
+    assert!(run(source, &dir).unwrap_err().contains("文件名"));
+
+    let base = start(
+        asset.clone(),
+        Some(sign_with_comment(&key, &payload(), "opsbatch")),
+    );
+    let mut source = UpdateSource::with_base(&base);
+    source.pubkey = Some(public(&key));
+    assert!(run(source.clone(), &dir).unwrap_err().contains("file:"));
+
+    // 禁止降级、同版本安装与非法 tag
+    assert!(ops_core::rt::block_on(download_update(
+        &source,
+        "v0.1.0",
+        "0.1.0",
+        "macos",
+        "aarch64",
+        &dir,
+        |_, _| {}
+    ))
+    .is_err());
+    assert!(ops_core::rt::block_on(download_update(
+        &source,
+        "v9.9.9/../bad",
+        "0.1.0",
+        "macos",
+        "aarch64",
+        &dir,
+        |_, _| {}
+    ))
+    .is_err());
 
     // without a configured key the checksum listing alone decides, as before
     let base = start(asset, None);

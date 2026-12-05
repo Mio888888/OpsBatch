@@ -30,11 +30,11 @@ impl DangerSection {
     }
 
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let rules =
                 ops_core::rt::run(
-                    async move { ops_core::settings::list_danger_rules(&ctx.db).await },
+                    async move { ops_core::settings::list_danger_rules(&core.db).await },
                 )
                 .await
                 .and_then(|r| r)
@@ -68,10 +68,10 @@ impl DangerSection {
             r.enabled = enabled;
         }
         cx.notify();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let r = ops_core::rt::run(async move {
-                ops_core::settings::toggle_danger_rule(&ctx.db, id, enabled).await
+                ops_core::settings::toggle_danger_rule(&core.db, id, enabled).await
             })
             .await
             .and_then(|r| r);
@@ -86,10 +86,10 @@ impl DangerSection {
     }
 
     pub fn delete(&mut self, id: String, window: &mut Window, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let r = ops_core::rt::run(async move {
-                ops_core::settings::delete_danger_rule(&ctx.db, id).await
+                ops_core::settings::delete_danger_rule(&core.db, id).await
             })
             .await
             .and_then(|r| r);
@@ -202,7 +202,7 @@ impl Render for DangerSection {
                                     .min_w_0()
                                     .px(px(8.))
                                     .truncate()
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::mono_font())
                                     .text_size(px(12.))
                                     .child(rule.pattern.clone()),
                             )
@@ -331,10 +331,10 @@ impl RuleDialog {
         }
         self.saving = true;
         cx.notify();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
             let r = ops_core::rt::run(async move {
-                ops_core::settings::add_danger_rule(&ctx.db, name, pattern).await
+                ops_core::settings::add_danger_rule(&core.db, name, pattern).await
             })
             .await
             .and_then(|r| r);

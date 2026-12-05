@@ -109,13 +109,15 @@ fn assets(cx: &mut TestAppContext) -> Entity<AssetsStore> {
 }
 
 #[gpui_kit::test]
-fn main_window_has_the_three_mode_tabs_and_switching_updates_ui_state(cx: &mut TestAppContext) {
+fn main_window_has_all_four_mode_tabs_and_switching_updates_ui_state(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fx = setup(cx, ops_i18n::LanguageMode::ZhCn);
+    assert_eq!(Mode::ALL.len(), 4);
     cx.update_window(fx.handle.into(), |_, window, cx| {
         for id in [
             "mode-terminal",
             "mode-workflow",
+            "mode-cloud",
             "mode-github",
             "tool-mcp",
             "tool-log",
@@ -132,10 +134,54 @@ fn main_window_has_the_three_mode_tabs_and_switching_updates_ui_state(cx: &mut T
             Mode::Workflow,
             "kept for a reopened window"
         );
+        window.click("mode-cloud", cx);
+        window.render_frame(cx);
+        assert_eq!(fx.workbench.read(cx).mode(), Mode::Cloud);
+        assert_eq!(cx.global::<UiState>().mode, Mode::Cloud);
+        assert!(
+            fx.workbench.read(cx).cloud_page().is_some(),
+            "切换到 Mode::Cloud 后应惰性创建 CloudPage"
+        );
+        assert!(
+            window.try_find("cloud-page").is_some(),
+            "切换到 Mode::Cloud 后应渲染 cloud-page"
+        );
         window.click("mode-github", cx);
         assert_eq!(fx.workbench.read(cx).mode(), Mode::Github);
+        assert_eq!(cx.global::<UiState>().mode, Mode::Github);
+        window.click("mode-terminal", cx);
+        assert_eq!(fx.workbench.read(cx).mode(), Mode::Terminal);
+        assert_eq!(cx.global::<UiState>().mode, Mode::Terminal);
     })
     .unwrap();
+
+    // 确认 Mode::ALL 中全部 4 个模式都可通过点击标签正常来回切换
+    cx.update_window(fx.handle.into(), |_, window, cx| {
+        for mode in Mode::ALL {
+            window.click(mode.id(), cx);
+            window.render_frame(cx);
+            assert_eq!(fx.workbench.read(cx).mode(), mode);
+            assert_eq!(cx.global::<UiState>().mode, mode);
+            if mode == Mode::Cloud {
+                assert!(window.try_find("cloud-page").is_some());
+            }
+        }
+    })
+    .unwrap();
+
+    // 等待惰性创建的 CloudPage 初始加载任务收尾，避免临时数据库提前析构
+    let cloud_store = cx.update(|cx| {
+        fx.workbench
+            .read(cx)
+            .cloud_page()
+            .expect("cloud page created")
+            .read(cx)
+            .store()
+            .clone()
+    });
+    wait_until(cx, "cloud page initial reload finished", |cx| {
+        cx.update(|cx| !cloud_store.read(cx).loading)
+    });
 }
 
 #[gpui_kit::test]
@@ -143,15 +189,18 @@ fn tab_labels_follow_the_language(cx: &mut TestAppContext) {
     let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
     let fx = setup(cx, ops_i18n::LanguageMode::EnUs);
     cx.update_window(fx.handle.into(), |_, window, _| {
-        let tab = window.find("mode-workflow");
-        let label = tab.label().map(str::to_string).unwrap_or_default();
-        let _ = label;
+        for m in opsbatch_app::workbench::Mode::ALL {
+            let tab = window.find(m.id());
+            assert!(tab.bounds().size.width > gpui_kit::px(0.));
+        }
     })
     .unwrap();
     assert_eq!(ops_i18n::current_language(), ops_i18n::Language::EnUs);
     assert_eq!(ops_i18n::t!("nav.terminal"), "Terminal");
+    assert_eq!(ops_i18n::t!("nav.cloud"), "Cloud");
     cx.update(|cx| opsbatch_app::language::set_mode(ops_i18n::LanguageMode::ZhCn, cx));
     assert_eq!(ops_i18n::t!("nav.terminal"), "终端");
+    assert_eq!(ops_i18n::t!("nav.cloud"), "云管理");
 }
 
 #[gpui_kit::test]

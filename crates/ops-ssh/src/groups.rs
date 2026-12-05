@@ -88,17 +88,34 @@ pub async fn update_group(db: &Database, group: HostGroup) -> Result<HostGroup, 
 }
 pub async fn delete_group(db: &Database, id: String) -> Result<(), String> {
     let conn = db.pool.clone();
-    tokio::task::spawn_blocking(move || {
-        let conn = conn.get().map_err(|e| e.to_string())?;
-        conn.execute(
+    ops_core::rt::run_blocking(move || {
+        let mut conn = conn.get().map_err(|e| e.to_string())?;
+        let tx = conn
+            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let parent_id: Option<String> = tx
+            .query_row(
+                "SELECT parent_id FROM host_groups WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .ok()
+            .flatten();
+        // 删除父分组前先将直接子分组提升至祖父分组（或根节点），避免子分组及其下属主机变成孤儿隐藏
+        tx.execute(
+            "UPDATE host_groups SET parent_id=?1 WHERE parent_id=?2",
+            params![parent_id, id],
+        )
+        .map_err(|e| e.to_string())?;
+        tx.execute(
             "UPDATE hosts SET group_id=NULL WHERE group_id=?1",
             params![id],
         )
         .map_err(|e| e.to_string())?;
-        conn.execute("DELETE FROM host_groups WHERE id=?1", params![id])
+        tx.execute("DELETE FROM host_groups WHERE id=?1", params![id])
             .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
         Ok(())
     })
-    .await
-    .map_err(|e| e.to_string())?
+    .await?
 }

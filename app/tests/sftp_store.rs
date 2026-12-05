@@ -168,10 +168,14 @@ fn sftp_store_browses_edits_and_transfers_files(cx: &mut TestAppContext) {
     );
     cx.update(|cx| {
         let s = st.read(cx);
-        assert!(s
-            .transfers
-            .iter()
-            .all(|t| t.file_size > 0 && t.duration_ms.is_some() || t.file_size > 0));
+        assert!(s.transfers.iter().all(|t| {
+            t.file_size > 0
+                && t.error.is_none()
+                && match t.duration_ms {
+                    Some(d) => d > 0 && t.speed > 0.0,
+                    None => t.speed == 0.0,
+                }
+        }));
         assert_eq!(s.active_transfers(), 0);
     });
     wait_until(cx, "listings refreshed after transfers", |cx| {
@@ -259,13 +263,13 @@ fn sftp_store_browses_edits_and_transfers_files(cx: &mut TestAppContext) {
         })
     });
     cx.update(|cx| assert_eq!(st.read(cx).bookmarks.len(), 2));
-    std::thread::sleep(std::time::Duration::from_millis(300));
     let core_ctx = cx.update(|cx| opsbatch_app::services::ctx(cx));
-    let saved =
-        ops_core::rt::block_on(ops_core::settings::get_general_settings(&core_ctx.db)).unwrap();
-    assert!(saved
-        .get("sftpBookmarks")
-        .is_some_and(|s| s.contains(&remote_dir_s)));
+    wait_until(cx, "sftp bookmarks persisted", |_| {
+        ops_core::rt::block_on(ops_core::settings::get_general_settings(&core_ctx.db))
+            .ok()
+            .and_then(|m| m.get("sftpBookmarks").cloned())
+            .is_some_and(|s| s.contains(&remote_dir_s))
+    });
     let first = cx.update(|cx| st.read(cx).bookmarks[0].id.clone());
     cx.update(|cx| st.update(cx, |s, cx| s.remove_bookmark(&first, cx)));
     cx.update(|cx| assert_eq!(st.read(cx).bookmarks.len(), 1));

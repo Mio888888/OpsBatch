@@ -279,16 +279,33 @@ impl TerminalWorkspace {
         .and_then(|r| r)
     }
 
+    fn clear_ai_session(session_id: &str, cx: &mut App) {
+        if let Some(ai) = cx
+            .try_global::<crate::ai::store::AiChatHandle>()
+            .map(|h| h.0.clone())
+        {
+            ai.update(cx, |s, cx| s.clear_session(session_id, cx));
+        }
+    }
+
     fn start_connect(&mut self, key: &str, cx: &mut Context<Self>) {
         let attempt = new_key("attempt");
         let Some(tab) = self.tab_mut(key) else { return };
         let old = tab.pane.take().map(|p| p.read(cx).session_id.clone());
+        let old_split = tab
+            .split
+            .take()
+            .and_then(|s| s.pane.map(|p| p.read(cx).session_id.clone()));
         let host_id = tab.host_id.clone();
         tab._sub = None;
         tab.attempt = Some(attempt.clone());
         tab.state = ConnState::Connecting;
         tab.error = None;
         if let Some(sid) = old {
+            Self::clear_ai_session(&sid, cx);
+            self.disconnect_session(sid, host_id.clone());
+        }
+        if let Some(sid) = old_split {
             self.disconnect_session(sid, host_id.clone());
         }
         self.active = Some(key.to_string());
@@ -481,7 +498,9 @@ impl TerminalWorkspace {
         }
         for (pane, split, host) in closing {
             if let Some(p) = pane {
-                self.disconnect_session(p.read(cx).session_id.clone(), host.clone());
+                let sid = p.read(cx).session_id.clone();
+                Self::clear_ai_session(&sid, cx);
+                self.disconnect_session(sid, host.clone());
             }
             if let Some(p) = split {
                 self.disconnect_session(p.read(cx).session_id.clone(), host.clone());

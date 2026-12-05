@@ -45,7 +45,24 @@ const MIN_DESKTOP_WIDTH: u16 = 640;
 const MIN_DESKTOP_HEIGHT: u16 = 480;
 const MAX_DESKTOP_WIDTH: u16 = 3840;
 const MAX_DESKTOP_HEIGHT: u16 = 2160;
+const MAX_RUNTIME_FRAME_DIMENSION: u32 = 8192;
+const MAX_RUNTIME_FRAME_RGBA_BYTES: usize = 128 * 1024 * 1024;
 pub(crate) const RDP_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// 校验服务端下发的桌面或视频帧分辨率是否在安全上限内，防止畸形包触发数 GiB 内存分配 OOM。
+pub(crate) fn validate_desktop_dimensions(width: u32, height: u32) -> Option<(u16, u16)> {
+    if width == 0
+        || height == 0
+        || width > MAX_RUNTIME_FRAME_DIMENSION
+        || height > MAX_RUNTIME_FRAME_DIMENSION
+    {
+        return None;
+    }
+    let w = u16::try_from(width).ok()?;
+    let h = u16::try_from(height).ok()?;
+    let rgba = usize::from(w).checked_mul(usize::from(h))?.checked_mul(4)?;
+    (rgba <= MAX_RUNTIME_FRAME_RGBA_BYTES).then_some((w, h))
+}
 
 #[derive(Debug, Default, Clone, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -90,6 +107,16 @@ impl Drop for RdpSessionHandle {
 #[derive(Default)]
 pub struct RdpManager {
     sessions: DashMap<String, RdpSessionHandle>,
+}
+
+impl Drop for RdpManager {
+    fn drop(&mut self) {
+        for entry in self.sessions.iter() {
+            let _ = entry.value().sender.send(RdpSessionCommand::Disconnect);
+            entry.value().task.abort();
+        }
+        self.sessions.clear();
+    }
 }
 
 impl RdpManager {
@@ -187,7 +214,8 @@ impl RdpManager {
         event: RdpInputEvent,
     ) -> Result<(), String> {
         let trace = protocol::input_trace_enabled();
-        let summary = input::input_event_summary(&event);
+        let summary = trace.then(|| input::input_event_summary(&event));
+        let error_summary_fallback = event.clone();
         let result = input::validate_input_event(&event).and_then(|()| {
             self.sessions
                 .get(session_id)
@@ -201,17 +229,24 @@ impl RdpManager {
                 core,
                 "info",
                 "rdp.input",
-                &format!("stage=queued sessionId={session_id} event={summary}"),
+                &format!(
+                    "stage=queued sessionId={session_id} event={}",
+                    summary.as_deref().unwrap_or("")
+                ),
                 "backend",
             ),
             Ok(()) => {}
-            Err(error) => ops_core::log::emit_log(
-                core,
-                "warn",
-                "rdp.input",
-                &format!("stage=queue_failed sessionId={session_id} event={summary} error={error}"),
-                "backend",
-            ),
+            Err(error) => {
+                let summary =
+                    summary.unwrap_or_else(|| input::input_event_summary(&error_summary_fallback));
+                ops_core::log::emit_log(
+                    core,
+                    "warn",
+                    "rdp.input",
+                    &format!("stage=queue_failed sessionId={session_id} event={summary} error={error}"),
+                    "backend",
+                );
+            }
         }
         result
     }

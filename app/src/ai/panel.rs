@@ -44,11 +44,16 @@ pub struct AiChatPanel {
     store: Entity<AiChatStore>,
     target: Option<AiTarget>,
     input: Entity<TextareaState>,
+    input_has_text: bool,
+    input_slash: bool,
     show_history: bool,
     executing: HashSet<String>,
     scroll: ScrollHandle,
     /// User skills offered by the `/` list (read when the list opens).
     skills: Vec<UserSkill>,
+    skills_loaded: bool,
+    skills_loading: bool,
+    skills_seq: u64,
     _subs: Vec<Subscription>,
 }
 
@@ -76,7 +81,6 @@ impl AiChatPanel {
                 this.auto_approve(cx);
                 cx.notify();
             }),
-            cx.observe(&input, |_, _, cx| cx.notify()),
             cx.subscribe_in(
                 &input,
                 window,
@@ -87,10 +91,19 @@ impl AiChatPanel {
                         if text == "/" {
                             this.reload_skills(cx);
                         }
+                        let has_text = !text.trim().is_empty();
+                        let is_slash = quick::slash_query(&text).is_some();
+                        let changed =
+                            has_text != this.input_has_text || is_slash || this.input_slash;
+                        this.input_has_text = has_text;
+                        this.input_slash = is_slash;
                         if let Some(t) = this.target.as_ref() {
                             let sid = t.session_id.clone();
                             this.store
                                 .update(cx, |s, cx| s.set_input_text(&sid, text, cx));
+                        }
+                        if changed {
+                            cx.notify();
                         }
                     }
                     InputEvent::PressEnter { shift: false, .. } => this.send(window, cx),
@@ -98,16 +111,23 @@ impl AiChatPanel {
                 },
             ),
         ];
-        Self {
+        let mut this = Self {
             store,
             target: None,
             input,
+            input_has_text: false,
+            input_slash: false,
             show_history: false,
             executing: HashSet::new(),
             scroll: ScrollHandle::new(),
             skills: Vec::new(),
+            skills_loaded: false,
+            skills_loading: false,
+            skills_seq: 0,
             _subs: subs,
-        }
+        };
+        this.reload_skills(cx);
+        this
     }
 
     pub fn target(&self) -> Option<&AiTarget> {
@@ -146,9 +166,31 @@ impl AiChatPanel {
                 .map(|s| s.input_text.clone())
                 .unwrap_or_default()
         });
-        self.input
-            .update(cx, |i, cx| i.set_value(saved, window, cx));
+        self.set_input_value(saved, false, window, cx);
         cx.notify();
+    }
+
+    /// 统一更新输入框内容并同步 `input_has_text`/`input_slash` 状态（`set_value` 不会触发 `InputEvent::Change`）。
+    fn set_input_value(
+        &mut self,
+        value: String,
+        focus: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.input_has_text = !value.trim().is_empty();
+        self.input_slash = quick::slash_query(&value).is_some();
+        if let Some(t) = self.target.as_ref() {
+            let sid = t.session_id.clone();
+            self.store
+                .update(cx, |s, cx| s.set_input_text(&sid, value.clone(), cx));
+        }
+        self.input.update(cx, |i, cx| {
+            i.set_value(value, window, cx);
+            if focus {
+                i.focus(window, cx);
+            }
+        });
     }
 
     /// "AI analyze error" on a terminal selection: starts a turn in the active session right away.
@@ -170,7 +212,7 @@ impl AiChatPanel {
         let buffer = t
             .pane
             .upgrade()
-            .map(|p| p.read(cx).buffer_text())
+            .map(|p| p.read(cx).tail_text(prompt::MAX_BUFFER_LINES))
             .unwrap_or_default();
         prompt::build_context(
             t.host.as_ref().map(|(n, i)| (n.as_str(), i.as_str())),
@@ -202,8 +244,55 @@ impl AiChatPanel {
                 self.send_with_search(rest.to_string(), window, cx);
                 return;
             }
-            if self.skills.is_empty() {
-                self.reload_skills(cx);
+            if !self.skills_loaded {
+                let slug = slug.to_string();
+                let rest = rest.to_string();
+                let original_text = text.clone();
+                let dir = crate::services::core(cx).data_dir.clone();
+                self.skills_loading = true;
+                self.skills_seq += 1;
+                let seq = self.skills_seq;
+                cx.spawn_in(window, async move |this, cx| {
+                    let skills: Vec<user_skills::UserSkill> = cx
+                        .background_spawn(async move {
+                            user_skills::scan(&dir)
+                                .map(|s| s.skills.into_iter().filter(|k| k.ready).collect())
+                                .unwrap_or_default()
+                        })
+                        .await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        if this.skills_seq == seq {
+                            this.skills_loading = false;
+                            this.skills_loaded = true;
+                            this.skills = skills;
+                        }
+                        if this.target.is_none() {
+                            return;
+                        }
+                        if let Some(skill) = this
+                            .skills
+                            .iter()
+                            .find(|s| s.ready && s.slug == slug)
+                            .cloned()
+                        {
+                            let message = if rest.is_empty() {
+                                t!("ai.useSkill", name = skill.name.clone())
+                            } else {
+                                rest
+                            };
+                            this.dispatch(
+                                message,
+                                Some(format!("[用户技能：{}]\n{}", skill.name, skill.body)),
+                                window,
+                                cx,
+                            );
+                        } else {
+                            this.dispatch(original_text, None, window, cx);
+                        }
+                    });
+                })
+                .detach();
+                return;
             }
             if let Some(skill) = self
                 .skills
@@ -250,7 +339,8 @@ impl AiChatPanel {
             s.send_message(&sid, Some(context), Vec::new(), cx)
         });
         if sent {
-            self.input.update(cx, |i, cx| i.set_value("", window, cx));
+            self.set_input_value(String::new(), false, window, cx);
+            cx.notify();
         }
     }
 
@@ -259,14 +349,14 @@ impl AiChatPanel {
         if query.is_empty() {
             return;
         }
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let q = query.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                let prefs = ops_ai::prefs::load_prefs(&ctx.db)?;
+                let prefs = ops_ai::prefs::load_prefs(&core.db)?;
                 let config = prefs
                     .web_search
-                    .ok_or_else(|| "网页搜索尚未配置".to_string())?;
+                    .ok_or_else(|| t!("ai.webSearchNotConfigured"))?;
                 ops_ai::prefs::search::web_search(&config, &q).await
             })
             .await
@@ -285,10 +375,29 @@ impl AiChatPanel {
     }
 
     fn reload_skills(&mut self, cx: &mut Context<Self>) {
-        let dir = crate::services::ctx(cx).core.data_dir.clone();
-        self.skills = user_skills::scan(&dir)
-            .map(|s| s.skills.into_iter().filter(|k| k.ready).collect())
-            .unwrap_or_default();
+        self.skills_loading = true;
+        self.skills_seq += 1;
+        let seq = self.skills_seq;
+        let dir = crate::services::core(cx).data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let skills = cx
+                .background_spawn(async move {
+                    user_skills::scan(&dir)
+                        .map(|s| s.skills.into_iter().filter(|k| k.ready).collect())
+                        .unwrap_or_default()
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if this.skills_seq != seq {
+                    return;
+                }
+                this.skills_loading = false;
+                this.skills_loaded = true;
+                this.skills = skills;
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// The entries of the `/` list for what is typed after the slash.
@@ -331,10 +440,7 @@ impl AiChatPanel {
                 String::new()
             }
         };
-        self.input.update(cx, |i, cx| {
-            i.set_value(value, window, cx);
-            i.focus(window, cx);
-        });
+        self.set_input_value(value, true, window, cx);
         cx.notify();
     }
 
@@ -483,26 +589,45 @@ impl AiChatPanel {
         }
         let theme = cx.theme();
         let user = msg.role == Role::User;
-        let fallback = if msg.command_plan_notice.is_none() && !msg.streaming && !user {
-            extract_empty_command_plan_notice(&msg.content)
+        let (cached_text, cached_notice) = if !user && !msg.streaming {
+            if let Some(cached) = msg.cached_display.as_deref() {
+                (Some(cached), msg.cached_notice.clone())
+            } else {
+                (None, None)
+            }
         } else {
-            None
+            (None, None)
         };
-        let stripped = if user {
-            msg.content.clone()
-        } else {
-            strip_command_plan_block(&msg.content)
-        };
-        let content = fallback
-            .as_ref()
-            .map(|f| f.display_content.clone())
-            .unwrap_or(stripped);
-        let notice = msg
-            .command_plan_notice
-            .clone()
-            .or_else(|| fallback.and_then(|f| f.command_plan_notice));
+        let owned_content;
+        let (content_str, notice): (&str, Option<ops_ai::parser::CommandPlanNotice>) =
+            if let Some(cached) = cached_text {
+                (cached, cached_notice)
+            } else {
+                let fallback = if msg.command_plan_notice.is_none() && !msg.streaming && !user {
+                    extract_empty_command_plan_notice(&msg.content)
+                } else {
+                    None
+                };
+                owned_content = if let Some(f) = &fallback {
+                    f.display_content.clone()
+                } else if user {
+                    String::new()
+                } else {
+                    strip_command_plan_block(&msg.content)
+                };
+                let slice = if fallback.is_some() || !user {
+                    owned_content.as_str()
+                } else {
+                    msg.content.as_str()
+                };
+                let notice = msg
+                    .command_plan_notice
+                    .clone()
+                    .or_else(|| fallback.and_then(|f| f.command_plan_notice));
+                (slice, notice)
+            };
         let has_actions = msg.pending_actions.iter().any(|a| !a.rejected);
-        let empty = content.trim().is_empty() && notice.is_none();
+        let empty = content_str.trim().is_empty() && notice.is_none();
 
         Some(
             v_flex()
@@ -522,8 +647,8 @@ impl AiChatPanel {
                             t!("ai.roleAI")
                         }),
                 )
-                .when(!content.is_empty(), |d| {
-                    d.child(div().text_size(px(12.)).child(content.clone()))
+                .when(!content_str.is_empty(), |d| {
+                    d.child(div().text_size(px(12.)).child(content_str.to_string()))
                 })
                 .when_some(notice, |d, n| {
                     d.child(
@@ -629,7 +754,7 @@ impl AiChatPanel {
                         .p_1p5()
                         .rounded(px(4.))
                         .bg(theme.muted)
-                        .font_family("Menlo")
+                        .font_family(crate::theme::mono_font())
                         .text_size(px(11.))
                         .child(c),
                 )
@@ -749,33 +874,58 @@ impl Render for AiChatPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         let ui = crate::theme::ui(cx);
-        let store = self.store.read(cx);
-        let session = self
-            .target
-            .as_ref()
-            .and_then(|t| store.session(&t.session_id))
-            .cloned();
-        let conversations = self
-            .target
-            .as_ref()
-            .map(|t| store.conversations_of(&t.session_id).to_vec())
-            .unwrap_or_default();
-        let messages = session
-            .as_ref()
-            .map(|s| s.messages.clone())
-            .unwrap_or_default();
-        let streaming = session.as_ref().is_some_and(|s| s.streaming());
-        let pending: Vec<ParsedPendingAction> = session
-            .as_ref()
-            .map(|s| s.pending_actions().into_iter().cloned().collect())
-            .unwrap_or_default();
-        let done: Vec<ParsedPendingAction> = session
-            .as_ref()
-            .map(|s| s.executed_actions().into_iter().cloned().collect())
-            .unwrap_or_default();
-        let active_conv = session
-            .as_ref()
-            .and_then(|s| s.active_conversation_id.clone());
+        let (messages_view, conversations, streaming, pending, done, active_conv) = {
+            let store = self.store.read(cx);
+            let session = self.target.as_ref().and_then(|t| store.session(&t.session_id));
+            let conversations = if self.show_history {
+                self.target
+                    .as_ref()
+                    .map(|t| store.conversations_of(&t.session_id).to_vec())
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            // 直接在只读借用期内构造消息列表，彻底避免每帧克隆整份 SessionState 与全部历史图片。
+            let messages_view = match session.map(|s| s.messages.as_slice()) {
+                None | Some([]) => v_flex()
+                    .flex_1()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(4.))
+                    .text_color(ui.text_muted)
+                    .child(div().text_size(px(24.)).mb(px(4.)).child("⌨"))
+                    .child(div().text_size(px(11.)).child(t!("ai.emptyPrompt")))
+                    .child(div().text_size(px(10.)).child(t!("ai.emptyHint")))
+                    .into_any_element(),
+                Some(msgs) => v_flex()
+                    .id("ai-messages")
+                    .test_support()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_1()
+                    .p_2()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .children(msgs.iter().enumerate().filter_map(|(i, m)| self.message(i, m, cx)))
+                    .into_any_element(),
+            };
+            let streaming = session.is_some_and(|s| s.streaming());
+            let pending: Vec<ParsedPendingAction> = session
+                .map(|s| s.pending_actions().into_iter().cloned().collect())
+                .unwrap_or_default();
+            let done: Vec<ParsedPendingAction> = session
+                .map(|s| s.executed_actions().into_iter().cloned().collect())
+                .unwrap_or_default();
+            let active_conv = session.and_then(|s| s.active_conversation_id.clone());
+            (
+                messages_view,
+                conversations,
+                streaming,
+                pending,
+                done,
+                active_conv,
+            )
+        };
         let has_text = !self.input.read(cx).value().trim().is_empty();
         let typed = self.input.read(cx).value().to_string();
         let slash_items = quick::slash_query(&typed)
@@ -866,37 +1016,6 @@ impl Render for AiChatPanel {
                 }))
                 .into_any_element()
         });
-
-        let messages_view = if messages.is_empty() {
-            // `.ai-chat-empty`: ⌨ at 24px, two weak lines, 4px apart
-            v_flex()
-                .flex_1()
-                .items_center()
-                .justify_center()
-                .gap(px(4.))
-                .text_color(ui.text_muted)
-                .child(div().text_size(px(24.)).mb(px(4.)).child("⌨"))
-                .child(div().text_size(px(11.)).child(t!("ai.emptyPrompt")))
-                .child(div().text_size(px(10.)).child(t!("ai.emptyHint")))
-                .into_any_element()
-        } else {
-            v_flex()
-                .id("ai-messages")
-                .test_support()
-                .flex_1()
-                .min_h_0()
-                .gap_1()
-                .p_2()
-                .overflow_y_scroll()
-                .track_scroll(&self.scroll)
-                .children(
-                    messages
-                        .iter()
-                        .enumerate()
-                        .filter_map(|(i, m)| self.message(i, m, cx)),
-                )
-                .into_any_element()
-        };
 
         let left = v_flex()
             .flex_1()
@@ -1010,7 +1129,7 @@ impl Render for AiChatPanel {
                                 .child(
                                     div()
                                         .flex_none()
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::mono_font())
                                         .text_color(ui.term_accent)
                                         .child(format!("/{}", item.slug)),
                                 )
@@ -1180,7 +1299,7 @@ impl Render for AiChatPanel {
             .size_full()
             .bg(ui.terminal_panel_bg)
             .text_color(ui.term_fg)
-            .font_family("Menlo")
+            .font_family(crate::theme::mono_font())
             .text_size(px(11.))
             .line_height(relative(1.4))
             .child(left)

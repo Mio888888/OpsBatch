@@ -4,8 +4,6 @@ mod common;
 #[path = "../../crates/ops-ssh/tests/support/mod.rs"]
 mod ssh_support;
 
-use std::time::Duration;
-
 use gpui_kit::test::{TestEventExt as _, TestWindowExt};
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use ops_ssh::hosts::NewHost;
@@ -506,9 +504,8 @@ fn the_canvas_pans_zooms_drags_nodes_and_deletes_with_the_keyboard_and_the_menu(
         w.pointer_up(origin, MouseButton::Right, cx);
         w.click("wf-context-delete", cx);
         assert!(editor.read(cx).graph().node("a").is_none());
-        assert!(
-            w.try_find("wf-canvas-empty").is_none() || editor.read(cx).graph().nodes.len() == 1
-        );
+        assert_eq!(editor.read(cx).graph().nodes.len(), 1);
+        assert!(w.try_find("wf-canvas-empty").is_none());
     });
 }
 
@@ -797,7 +794,6 @@ fn runs_from_the_list_through_ssh_with_branches_confirmation_and_templates(
         (nodes, edges),
         "graph copied untouched"
     );
-    let _ = Duration::from_secs(0);
 }
 
 #[gpui_kit::test]

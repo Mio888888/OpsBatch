@@ -200,9 +200,8 @@ fn _assert_root_is_used(_: Option<Root>) {}
 pub fn request_open_assets(cx: &mut App) {
     cx.global_mut::<crate::ui_state::UiState>()
         .asset_panel_visible = true;
-    let ctx = crate::services::ctx(cx);
-    ctx.core
-        .emit(OPEN_ASSET_MANAGER_TOPIC, serde_json::json!({}));
+    let core = crate::services::core(cx);
+    core.emit(OPEN_ASSET_MANAGER_TOPIC, serde_json::json!({}));
     crate::app::open_main_window(cx);
 }
 

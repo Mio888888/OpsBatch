@@ -175,3 +175,105 @@ fn editing_and_saving_a_remote_file_and_browsing_a_directory(cx: &mut TestAppCon
 
     let _ = std::fs::remove_dir_all(&work);
 }
+
+#[gpui_kit::test]
+fn save_failure_preserves_dirty_state_and_reports_error(cx: &mut TestAppContext) {
+    let _s = serial();
+    let Some(sshd) = ssh_support::Sshd::start() else {
+        eprintln!("SKIP: no sshd");
+        return;
+    };
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let (port, key) = (sshd.port as i32, sshd.private_key.clone());
+    let mut host_id = String::new();
+    let _fx = common::setup(cx, |core| {
+        host_id = ops_core::rt::block_on(ops_ssh::hosts::add_host(
+            &core.db,
+            NewHost {
+                name: "ed-fail".into(),
+                ip: "127.0.0.1".into(),
+                port: Some(port),
+                auth_type: Some("key".into()),
+                username: Some(user.clone()),
+                password: None,
+                private_key: Some(key.clone()),
+                os: Some("linux".into()),
+                tags: None,
+                group_id: None,
+                remark: None,
+                jump_chain: None,
+                rdp_settings: None,
+                proxy_settings: None,
+            },
+        ))
+        .unwrap()
+        .id;
+    });
+    let work = std::env::temp_dir().join(format!("opsbatch-editor-fail-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&work).unwrap();
+    let path = work.join("app.conf");
+    std::fs::write(&path, "port=80\n").unwrap();
+    let file = path.to_string_lossy().to_string();
+
+    let (handle, ed) = open_editor(cx, &host_id, false, &file);
+    wait_until(cx, "file loaded", |cx| {
+        cx.update(|cx| ed.read(cx).current_path().is_some())
+    });
+    let state_id = cx.update(|cx| ed.read(cx).editor_state().unwrap().entity_id());
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click(("input", state_id), cx);
+        w.input("# unsaved-edit\n", cx);
+    })
+    .unwrap();
+    cx.update(|cx| assert!(ed.read(cx).is_dirty()));
+
+    // Replace the remote target with a directory so SFTP open-for-write fails reliably.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.press(
+            if cfg!(target_os = "macos") {
+                "cmd-s"
+            } else {
+                "ctrl-s"
+            },
+            cx,
+        );
+    })
+    .unwrap();
+    wait_until(cx, "save failed and settled", |cx| {
+        cx.update(|cx| !ed.read(cx).is_saving() && ed.read(cx).error().is_some())
+    });
+    cx.update(|cx| {
+        let view = ed.read(cx);
+        assert!(view.is_dirty(), "failed save must keep buffer dirty");
+        assert!(view.text(cx).contains("# unsaved-edit"));
+        assert!(view.error().is_some());
+    });
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        assert!(w.try_find("editor-dirty-dot").is_some());
+        assert!(w.try_find("editor-error").is_some());
+        assert_ne!(w.find("editor-save").disabled(), Some(true));
+    })
+    .unwrap();
+
+    // Removing the obstruction lets the user retry saving without losing edits.
+    std::fs::remove_dir(&path).unwrap();
+    cx.update_window(handle.into(), |_, w, cx| {
+        w.render_frame(cx);
+        w.click("editor-save", cx);
+    })
+    .unwrap();
+    wait_until(cx, "retry save succeeded", |cx| {
+        cx.update(|cx| !ed.read(cx).is_saving() && !ed.read(cx).is_dirty())
+    });
+    cx.update(|cx| assert!(ed.read(cx).error().is_none()));
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains("# unsaved-edit"), "{saved:?}");
+
+    let _ = std::fs::remove_dir_all(&work);
+}

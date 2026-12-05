@@ -4,7 +4,7 @@ use std::sync::Arc;
 
 use ops_ssh::Ctx;
 
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 
 /// Start `command` on `host_ids`. Results arrive as `exec:{task}:*` events; resolves once the task is dispatched.
 pub async fn dispatch(

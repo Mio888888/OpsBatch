@@ -21,12 +21,33 @@ pub struct UpdateSource {
 
 /// The updater key: injected at build time like the original's `__TAURI_UPDATER_PUBKEY__` placeholder, or given at
 /// run time through `OPSBATCH_UPDATER_PUBKEY` (tests, mirrors with their own key).
+fn resolve_pubkey(
+    compile_time: Option<&str>,
+    runtime_env: Option<&str>,
+    release_mode: bool,
+) -> Option<String> {
+    let compiled = compile_time
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    if release_mode {
+        // Release 构建强制仅信任编译期公钥，绝不回退读取运行时环境变量以免被外部注入替换公钥
+        return compiled;
+    }
+    runtime_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or(compiled)
+}
+
 fn configured_pubkey() -> Option<String> {
-    let value = std::env::var("OPSBATCH_UPDATER_PUBKEY")
-        .ok()
-        .or_else(|| option_env!("OPSBATCH_UPDATER_PUBKEY").map(str::to_string))?;
-    let value = value.trim().to_string();
-    (!value.is_empty()).then_some(value)
+    let env_val = std::env::var("OPSBATCH_UPDATER_PUBKEY").ok();
+    resolve_pubkey(
+        option_env!("OPSBATCH_UPDATER_PUBKEY"),
+        env_val.as_deref(),
+        !cfg!(any(debug_assertions, test)),
+    )
 }
 
 fn base64_decode(input: &str) -> Result<Vec<u8>, String> {
@@ -60,6 +81,86 @@ fn decode_minisign_text(b64: &str) -> Result<String, String> {
     String::from_utf8(base64_decode(b64)?).map_err(|_| "minisign 文本无效".to_string())
 }
 
+fn is_disallowed_update_host(host: &str) -> bool {
+    let h = host.trim().trim_start_matches('[').trim_end_matches(']');
+    if h.is_empty() {
+        return true;
+    }
+    let lower = h.to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+        return true;
+    }
+    let Ok(ip) = h.parse::<std::net::IpAddr>() else {
+        return false;
+    };
+    let is_disallowed_v4 = |v4: std::net::Ipv4Addr| {
+        let octets = v4.octets();
+        let is_cgnat = octets[0] == 100 && (64..=127).contains(&octets[1]);
+        v4.is_loopback()
+            || v4.is_private()
+            || v4.is_link_local()
+            || v4.is_unspecified()
+            || v4.is_multicast()
+            || is_cgnat
+    };
+    match ip {
+        std::net::IpAddr::V4(v4) => is_disallowed_v4(v4),
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped) = v6.to_ipv4_mapped() {
+                return is_disallowed_v4(mapped);
+            }
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || v6.is_unique_local()
+                || v6.is_unicast_link_local()
+        }
+    }
+}
+
+fn validate_update_url_for_mode(url: &reqwest::Url, release_mode: bool) -> Result<(), String> {
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("更新 URL 不允许包含 userinfo 凭据".to_string());
+    }
+    let scheme = url.scheme();
+    if release_mode {
+        if scheme != "https" {
+            return Err("Release 模式仅允许 HTTPS 更新源".to_string());
+        }
+        let host = url.host_str().unwrap_or_default();
+        if is_disallowed_update_host(host) {
+            return Err(format!("Release 模式禁止使用内网或本机更新源主机: {host}"));
+        }
+    } else if scheme != "https" && scheme != "http" {
+        return Err(format!("不支持的更新 URL 协议: {scheme}"));
+    }
+    Ok(())
+}
+
+/// 校验 release tag 白名单：仅允许可选 `v`/`V` 前缀加数字开头的语义化版本段，严禁路径分隔符、控制字符及 `..`。
+pub fn validate_release_tag(tag: &str) -> Result<&str, String> {
+    let trimmed = tag.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.chars().any(|c| {
+            c.is_whitespace() || c.is_control() || matches!(c, '/' | '\\' | '?' | '#' | '&' | '\0')
+        })
+    {
+        return Err(format!("无效的版本号标签: {tag}"));
+    }
+    let body = trimmed.trim_start_matches(['v', 'V']);
+    if body.is_empty() || !body.as_bytes()[0].is_ascii_digit() {
+        return Err(format!("无效的版本号标签: {tag}"));
+    }
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+    {
+        return Err(format!("版本号标签包含非法字符: {tag}"));
+    }
+    Ok(trimmed)
+}
+
 impl UpdateSource {
     pub fn github() -> Self {
         Self {
@@ -82,7 +183,23 @@ impl UpdateSource {
 
     pub fn from_env() -> Self {
         match std::env::var("OPSBATCH_UPDATE_BASE") {
-            Ok(base) if !base.trim().is_empty() => Self::with_base(&base),
+            Ok(base) => {
+                let trimmed = base.trim();
+                if trimmed.is_empty() {
+                    return Self::github();
+                }
+                let Ok(parsed) = reqwest::Url::parse(trimmed) else {
+                    log::warn!("忽略格式无效的更新源覆盖: {trimmed}");
+                    return Self::github();
+                };
+                if let Err(reason) =
+                    validate_update_url_for_mode(&parsed, !cfg!(any(debug_assertions, test)))
+                {
+                    log::warn!("忽略不安全的更新源覆盖 ({reason}): {trimmed}");
+                    return Self::github();
+                }
+                Self::with_base(trimmed)
+            }
             _ => Self::github(),
         }
     }
@@ -111,12 +228,100 @@ pub async fn check_app_update(current_version: &str) -> Result<AppUpdateInfo, St
     check_app_update_from(&UpdateSource::from_env(), current_version).await
 }
 
+const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
+const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+
+fn update_http_client() -> &'static reqwest::Client {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    CLIENT.get_or_init(|| {
+        let policy = reqwest::redirect::Policy::custom(|attempt| {
+            if attempt.previous().len() >= 5 {
+                return attempt.error("更新请求重定向次数过多");
+            }
+            let release_mode = !cfg!(any(debug_assertions, test));
+            if release_mode {
+                if let Err(reason) = validate_update_url_for_mode(attempt.url(), true) {
+                    return attempt.error(reason);
+                }
+                if attempt.previous().iter().any(|u| u.scheme() == "https")
+                    && attempt.url().scheme() != "https"
+                {
+                    return attempt.error("禁止从 HTTPS 重定向降级到明文 HTTP");
+                }
+            } else if attempt.url().scheme() != "https" && attempt.url().scheme() != "http" {
+                return attempt.error("不支持的更新重定向协议");
+            }
+            attempt.follow()
+        });
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(15))
+            .timeout(std::time::Duration::from_secs(300))
+            .redirect(policy)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new())
+    })
+}
+
+async fn read_limited_text(
+    mut response: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<String, String> {
+    if let Some(len) = response.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!("{label} 体积超出上限 ({len} > {max_bytes} bytes)"));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| format!("读取{label}失败: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("{label} 体积超出上限 ({max_bytes} bytes)"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("解析{label} UTF-8 失败: {e}"))
+}
+
+fn extract_minisign_trusted_file(comment: &str) -> Option<&str> {
+    comment.split_whitespace().find_map(|token| {
+        let file = token.strip_prefix("file:")?;
+        let trimmed = file.trim();
+        (!trimmed.is_empty()).then_some(trimmed)
+    })
+}
+
+struct UpdatePartGuard {
+    path: Option<PathBuf>,
+}
+
+impl UpdatePartGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn commit(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for UpdatePartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn check_app_update_from(
     source: &UpdateSource,
     current_version: &str,
 ) -> Result<AppUpdateInfo, String> {
     let current_version = current_version.to_string();
-    let response = reqwest::Client::new()
+    let response = update_http_client()
         .get(&source.releases_page_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
         .send()
@@ -142,17 +347,15 @@ pub async fn check_app_update_from(
 }
 
 async fn fetch_release_notes(source: &UpdateSource, tag: &str) -> Result<ReleaseNotes, String> {
-    let feed = reqwest::Client::new()
+    let resp = update_http_client()
         .get(&source.releases_atom_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
         .send()
         .await
         .map_err(|e| format!("获取更新内容失败: {}", e))?
         .error_for_status()
-        .map_err(|e| format!("获取更新内容失败: {}", e))?
-        .text()
-        .await
-        .map_err(|e| format!("读取更新内容失败: {}", e))?;
+        .map_err(|e| format!("获取更新内容失败: {}", e))?;
+    let feed = read_limited_text(resp, MAX_UPDATE_METADATA_BYTES, "更新日志").await?;
 
     parse_release_notes_from_feed(&feed, tag)
         .ok_or_else(|| format!("未找到版本 {} 的更新内容", tag))
@@ -161,18 +364,22 @@ async fn fetch_release_notes(source: &UpdateSource, tag: &str) -> Result<Release
 /// Name of the installer a release publishes for this platform (`version` may carry a leading `v`).
 /// The release workflow in `.github/workflows/release.yml` uses the same names.
 pub fn installer_asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
-    let version = version.trim().trim_start_matches(['v', 'V']);
+    let valid_tag = validate_release_tag(version).ok()?;
+    let version = valid_tag.trim_start_matches(['v', 'V']);
     let arch = match arch {
         "aarch64" | "arm64" => "aarch64",
         "x86_64" | "amd64" => "x86_64",
         _ => return None,
     };
-    match os {
-        "macos" => Some(format!("OpsBatch-{version}-macos-{arch}.dmg")),
-        "windows" => Some(format!("OpsBatch-{version}-windows-{arch}-setup.exe")),
-        "linux" => Some(format!("OpsBatch-{version}-linux-{arch}.AppImage")),
-        _ => None,
-    }
+    let name = match os {
+        "macos" => format!("OpsBatch-{version}-macos-{arch}.dmg"),
+        "windows" => format!("OpsBatch-{version}-windows-{arch}-setup.exe"),
+        "linux" => format!("OpsBatch-{version}-linux-{arch}.AppImage"),
+        _ => return None,
+    };
+    let mut comps = Path::new(&name).components();
+    (matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none())
+        .then_some(name)
 }
 
 /// Hash of `name` in a `sha256sum`-style listing (`<hex>  <file>` or `<hex> *<file>`).
@@ -195,14 +402,25 @@ fn hex(bytes: &[u8]) -> String {
 pub async fn download_update(
     source: &UpdateSource,
     tag: &str,
+    current_version: &str,
     os: &str,
     arch: &str,
     dest_dir: &Path,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
+    #[cfg(not(any(debug_assertions, test)))]
+    if source.pubkey.is_none() {
+        return Err("未配置更新校验公钥，已拒绝未签名更新包".to_string());
+    }
+    let tag = validate_release_tag(tag)?;
+    if !is_remote_version_newer(tag, current_version) {
+        return Err(format!(
+            "目标版本 ({tag}) 不高于当前版本 ({current_version})，已拒绝降级或重复安装"
+        ));
+    }
     let name = installer_asset_name(tag, os, arch)
         .ok_or_else(|| format!("当前平台暂无可安装的更新包 ({os}/{arch})"))?;
-    let client = reqwest::Client::new();
+    let client = update_http_client();
     let get = |url: String| {
         client
             .get(url)
@@ -210,13 +428,11 @@ pub async fn download_update(
             .send()
     };
     let base = source.download_base.trim_end_matches('/');
-    let sums = get(format!("{base}/{tag}/SHA256SUMS"))
+    let sums_resp = get(format!("{base}/{tag}/SHA256SUMS"))
         .await
         .and_then(|r| r.error_for_status())
-        .map_err(|e| format!("获取校验文件失败: {e}"))?
-        .text()
-        .await
-        .map_err(|e| format!("读取校验文件失败: {e}"))?;
+        .map_err(|e| format!("获取校验文件失败: {e}"))?;
+    let sums = read_limited_text(sums_resp, MAX_UPDATE_METADATA_BYTES, "校验文件").await?;
     let expected =
         parse_sha256sums(&sums, &name).ok_or_else(|| format!("校验文件中没有 {name}"))?;
     // with an updater key configured the installer's minisign signature is mandatory (the Tauri updater's rule)
@@ -224,31 +440,50 @@ pub async fn download_update(
         Some(key) => {
             let public = minisign_verify::PublicKey::decode(&decode_minisign_text(key)?)
                 .map_err(|e| format!("更新公钥无效: {e}"))?;
-            let sig_b64 = get(format!("{base}/{tag}/{name}.sig"))
+            let sig_resp = get(format!("{base}/{tag}/{name}.sig"))
                 .await
                 .and_then(|r| r.error_for_status())
-                .map_err(|e| format!("获取签名文件失败: {e}"))?
-                .text()
-                .await
-                .map_err(|e| format!("读取签名文件失败: {e}"))?;
+                .map_err(|e| format!("获取签名文件失败: {e}"))?;
+            let sig_b64 =
+                read_limited_text(sig_resp, MAX_UPDATE_METADATA_BYTES, "签名文件").await?;
             let sig = minisign_verify::Signature::decode(&decode_minisign_text(&sig_b64)?)
                 .map_err(|e| format!("签名文件无效: {e}"))?;
+            let signed_file = extract_minisign_trusted_file(sig.trusted_comment())
+                .ok_or_else(|| "签名文件缺少受信任文件名注释 (file:...)，已拒绝验证".to_string())?;
+            if signed_file != name {
+                return Err(format!(
+                    "签名绑定文件名与当前安装包不匹配（签名: {signed_file}，预期: {name}）"
+                ));
+            }
             Some((public, sig))
         }
         None => None,
     };
 
-    std::fs::create_dir_all(dest_dir).map_err(|e| format!("创建下载目录失败: {e}"))?;
-    let part = dest_dir.join(format!("{name}.part"));
+    tokio::fs::create_dir_all(dest_dir)
+        .await
+        .map_err(|e| format!("创建下载目录失败: {e}"))?;
+    let part = dest_dir.join(format!("{}.{}.part", name, uuid::Uuid::new_v4()));
     let target = dest_dir.join(&name);
+    let mut part_guard = UpdatePartGuard::new(part.clone());
     let result = async {
+        use tokio::io::AsyncWriteExt;
         let mut response = get(format!("{base}/{tag}/{name}"))
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("下载失败: {e}"))?;
         let total = response.content_length();
-        let mut file =
-            std::fs::File::create(&part).map_err(|e| format!("写入下载文件失败: {e}"))?;
+        if total.is_some_and(|t| t > MAX_INSTALLER_BYTES) {
+            return Err(format!(
+                "安装包体积超出允许上限 ({MAX_INSTALLER_BYTES} bytes)"
+            ));
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&part)
+            .await
+            .map_err(|e| format!("写入下载文件失败: {e}"))?;
         let mut hasher = Sha256::new();
         let mut verifier = match &signature {
             Some((public, sig)) => Some(
@@ -265,15 +500,29 @@ pub async fn download_update(
             .await
             .map_err(|e| format!("下载失败: {e}"))?
         {
-            std::io::Write::write_all(&mut file, &chunk)
+            downloaded = downloaded
+                .checked_add(chunk.len() as u64)
+                .ok_or_else(|| "安装包大小溢出".to_string())?;
+            if downloaded > MAX_INSTALLER_BYTES {
+                return Err(format!(
+                    "安装包体积超出允许上限 ({MAX_INSTALLER_BYTES} bytes)"
+                ));
+            }
+            file.write_all(&chunk)
+                .await
                 .map_err(|e| format!("写入下载文件失败: {e}"))?;
             hasher.update(&chunk);
             if let Some(v) = verifier.as_mut() {
                 v.update(&chunk);
             }
-            downloaded += chunk.len() as u64;
             on_progress(downloaded, total);
         }
+        file.flush()
+            .await
+            .map_err(|e| format!("写入下载文件失败: {e}"))?;
+        file.sync_all()
+            .await
+            .map_err(|e| format!("同步下载文件失败: {e}"))?;
         drop(file);
         if total.is_some_and(|t| t != downloaded) {
             return Err(format!("下载不完整: {downloaded}/{}", total.unwrap_or(0)));
@@ -286,39 +535,45 @@ pub async fn download_update(
         if actual != expected {
             return Err(format!("安装包校验失败 (SHA-256 不匹配): {name}"));
         }
-        std::fs::rename(&part, &target).map_err(|e| format!("保存安装包失败: {e}"))?;
+        tokio::fs::rename(&part, &target)
+            .await
+            .map_err(|e| format!("保存安装包失败: {e}"))?;
+        part_guard.commit();
         Ok(target.clone())
     }
     .await;
-    if result.is_err() {
-        let _ = std::fs::remove_file(&part);
-    }
     result
 }
 
-/// Hand a verified installer to the OS: macOS opens the disk image, Windows starts the installer, Linux reveals
-/// the AppImage (marked executable) because replacing a running AppImage is the user's call.
+/// Hand a verified installer to the OS: macOS opens the disk image, Windows starts the installer asynchronously,
+/// Linux reveals the AppImage (marked executable) because replacing a running AppImage is the user's call.
 pub fn open_installer(path: &Path) -> Result<(), String> {
     use std::process::Command;
-    #[cfg(target_os = "macos")]
-    let status = Command::new("open").arg(path).status();
     #[cfg(target_os = "windows")]
-    let status = Command::new("cmd")
-        .args(["/C", "start", ""])
-        .arg(path)
-        .status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
-        Command::new("xdg-open")
-            .arg(path.parent().unwrap_or(path))
-            .status()
-    };
-    match status {
-        Ok(s) if s.success() => Ok(()),
-        Ok(s) => Err(format!("打开安装包失败: {s}")),
-        Err(e) => Err(format!("打开安装包失败: {e}")),
+    {
+        Command::new("explorer.exe")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("打开安装包失败: {e}"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        #[cfg(target_os = "macos")]
+        let status = Command::new("open").arg(path).status();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let status = {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755));
+            Command::new("xdg-open")
+                .arg(path.parent().unwrap_or(path))
+                .status()
+        };
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("打开安装包失败: {s}")),
+            Err(e) => Err(format!("打开安装包失败: {e}")),
+        }
     }
 }
 
@@ -361,26 +616,55 @@ fn parse_release_tag_from_url(value: &str) -> Option<String> {
     let mut segments = url.path_segments()?;
     while let Some(segment) = segments.next() {
         if segment == "tag" {
-            return segments.next().map(ToString::to_string);
+            let tag = segments.next()?;
+            return validate_release_tag(tag).ok().map(ToString::to_string);
         }
     }
     None
 }
 
 fn parse_release_notes_from_feed(feed: &str, tag: &str) -> Option<ReleaseNotes> {
-    for entry in capture_all(feed, r"(?s)<entry\b[^>]*>(.*?)</entry>") {
-        let link_href = capture_first(&entry, r#"<link\b[^>]*href="([^"]+)""#).unwrap_or_default();
-        if !link_href.ends_with(&format!("/releases/tag/{}", tag)) {
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static ENTRY_RE: OnceLock<Regex> = OnceLock::new();
+    static LINK_RE: OnceLock<Regex> = OnceLock::new();
+    static TITLE_RE: OnceLock<Regex> = OnceLock::new();
+    static UPDATED_RE: OnceLock<Regex> = OnceLock::new();
+    static CONTENT_RE: OnceLock<Regex> = OnceLock::new();
+
+    let entry_re = ENTRY_RE.get_or_init(|| Regex::new(r"(?s)<entry\b[^>]*>(.*?)</entry>").unwrap());
+    let link_re = LINK_RE.get_or_init(|| Regex::new(r#"<link\b[^>]*href="([^"]+)""#).unwrap());
+    let title_re = TITLE_RE.get_or_init(|| Regex::new(r"(?s)<title[^>]*>(.*?)</title>").unwrap());
+    let updated_re =
+        UPDATED_RE.get_or_init(|| Regex::new(r"(?s)<updated[^>]*>(.*?)</updated>").unwrap());
+    let content_re =
+        CONTENT_RE.get_or_init(|| Regex::new(r"(?s)<content[^>]*>(.*?)</content>").unwrap());
+
+    let suffix = format!("/releases/tag/{}", tag);
+    for caps in entry_re.captures_iter(feed) {
+        let entry = &caps[1];
+        let link_href = link_re
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str())
+            .unwrap_or_default();
+        if !link_href.ends_with(&suffix) {
             continue;
         }
 
-        let title = capture_first(&entry, r"(?s)<title[^>]*>(.*?)</title>")
-            .map(|value| decode_xml_entities(value.trim()))
+        let title = title_re
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| decode_xml_entities(m.as_str().trim()))
             .unwrap_or_else(|| tag.to_string());
-        let published_at = capture_first(&entry, r"(?s)<updated[^>]*>(.*?)</updated>")
-            .map(|value| value.trim().to_string());
-        let body = capture_first(&entry, r"(?s)<content[^>]*>(.*?)</content>")
-            .map(|value| html_fragment_to_text(&decode_xml_entities(value.trim())))
+        let published_at = updated_re
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| m.as_str().trim().to_string());
+        let body = content_re
+            .captures(entry)
+            .and_then(|c| c.get(1))
+            .map(|m| html_fragment_to_text(&decode_xml_entities(m.as_str().trim())))
             .unwrap_or_default();
 
         return Some(ReleaseNotes {
@@ -393,33 +677,15 @@ fn parse_release_notes_from_feed(feed: &str, tag: &str) -> Option<ReleaseNotes> 
     None
 }
 
-fn capture_all(value: &str, pattern: &str) -> Vec<String> {
-    regex::Regex::new(pattern)
-        .ok()
-        .map(|regex| {
-            regex
-                .captures_iter(value)
-                .filter_map(|captures| captures.get(1).map(|match_| match_.as_str().to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
-}
-
-fn capture_first(value: &str, pattern: &str) -> Option<String> {
-    regex::Regex::new(pattern)
-        .ok()?
-        .captures(value)?
-        .get(1)
-        .map(|match_| match_.as_str().to_string())
-}
-
 fn html_fragment_to_text(value: &str) -> String {
-    let with_line_breaks = regex::Regex::new(r"(?i)<\s*(br|/p|/li)\b[^>]*>")
-        .map(|regex| regex.replace_all(value, "\n").to_string())
-        .unwrap_or_else(|_| value.to_string());
-    let without_tags = regex::Regex::new(r"(?s)<[^>]+>")
-        .map(|regex| regex.replace_all(&with_line_breaks, "").to_string())
-        .unwrap_or(with_line_breaks);
+    use regex::Regex;
+    use std::sync::OnceLock;
+    static BR_RE: OnceLock<Regex> = OnceLock::new();
+    static TAG_RE: OnceLock<Regex> = OnceLock::new();
+    let br_re = BR_RE.get_or_init(|| Regex::new(r"(?i)<\s*(br|/p|/li)\b[^>]*>").unwrap());
+    let tag_re = TAG_RE.get_or_init(|| Regex::new(r"(?s)<[^>]+>").unwrap());
+    let with_line_breaks = br_re.replace_all(value, "\n");
+    let without_tags = tag_re.replace_all(&with_line_breaks, "");
 
     without_tags
         .lines()
@@ -532,5 +798,31 @@ mod tests {
         let s = UpdateSource::with_base("http://127.0.0.1:9/");
         assert_eq!(s.releases_page_url, "http://127.0.0.1:9/releases/latest");
         assert_eq!(s.download_base, "http://127.0.0.1:9/releases/download");
+    }
+
+    #[test]
+    fn empty_runtime_env_never_clears_compile_time_pubkey() {
+        assert_eq!(
+            resolve_pubkey(Some("builtin-key"), Some(""), false).as_deref(),
+            Some("builtin-key")
+        );
+        assert_eq!(
+            resolve_pubkey(Some("builtin-key"), Some("  "), true).as_deref(),
+            Some("builtin-key")
+        );
+        assert_eq!(
+            resolve_pubkey(Some("builtin-key"), Some("override"), true).as_deref(),
+            Some("builtin-key")
+        );
+        assert_eq!(resolve_pubkey(None, Some("attacker-key"), true), None);
+        assert_eq!(
+            resolve_pubkey(Some("builtin-key"), Some("mirror-key"), false).as_deref(),
+            Some("mirror-key")
+        );
+        assert!(installer_asset_name("v1.0.0/../evil", "macos", "aarch64").is_none());
+        assert_eq!(
+            parse_release_tag_from_url("https://github.com/org/repo/releases/tag/.."),
+            None
+        );
     }
 }

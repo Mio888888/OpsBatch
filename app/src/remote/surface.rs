@@ -200,12 +200,26 @@ impl RemoteSurface {
         self.buf.get(o..o + 4).map(|p| [p[0], p[1], p[2], p[3]])
     }
 
-    /// JPEG data URL of the current picture scaled to fit `max_w`×`max_h` (the AI screenshot).
-    pub fn screenshot_data_url(&self, max_w: u32, max_h: u32, quality: u8) -> Option<String> {
+    pub fn screenshot_snapshot(&self) -> Option<(u16, u16, Vec<u8>)> {
         if self.width == 0 || self.height == 0 || !self.has_frame {
             return None;
         }
-        let (sw, sh) = (u32::from(self.width), u32::from(self.height));
+        Some((self.width, self.height, self.buf.clone()))
+    }
+
+    /// Encode a captured BGRA surface snapshot as a scaled JPEG data URL (safe to run on a background thread).
+    pub fn encode_screenshot_data_url(
+        width: u16,
+        height: u16,
+        bgra: &[u8],
+        max_w: u32,
+        max_h: u32,
+        quality: u8,
+    ) -> Option<String> {
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let (sw, sh) = (u32::from(width), u32::from(height));
         let scale = (f64::from(max_w) / f64::from(sw))
             .min(f64::from(max_h) / f64::from(sh))
             .min(1.0);
@@ -213,13 +227,10 @@ impl RemoteSurface {
             ((f64::from(sw) * scale).round() as u32).max(1),
             ((f64::from(sh) * scale).round() as u32).max(1),
         );
-        let rgb: Vec<u8> = self
-            .buf
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .flat_map(|p| [p[2], p[1], p[0]])
-            .collect();
+        let mut rgb = Vec::with_capacity(usize::from(width) * usize::from(height) * 3);
+        for p in bgra.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&[p[2], p[1], p[0]]);
+        }
         let full = image::RgbImage::from_raw(sw, sh, rgb)?;
         let scaled = if (w, h) == (sw, sh) {
             full
@@ -234,6 +245,14 @@ impl RemoteSurface {
             "data:image/jpeg;base64,{}",
             base64::engine::general_purpose::STANDARD.encode(jpeg)
         ))
+    }
+
+    /// JPEG data URL of the current picture scaled to fit `max_w`×`max_h` (the AI screenshot).
+    pub fn screenshot_data_url(&self, max_w: u32, max_h: u32, quality: u8) -> Option<String> {
+        if self.width == 0 || self.height == 0 || !self.has_frame {
+            return None;
+        }
+        Self::encode_screenshot_data_url(self.width, self.height, &self.buf, max_w, max_h, quality)
     }
 }
 

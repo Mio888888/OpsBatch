@@ -223,8 +223,7 @@ impl McpActivityWindow {
                 .timer(std::time::Duration::from_millis(1200))
                 .await;
             let _ = this.update(cx, |this, cx| {
-                if this.copied_id.as_deref() == Some(copied_target.as_str())
-                    && this.copy_seq == seq
+                if this.copied_id.as_deref() == Some(copied_target.as_str()) && this.copy_seq == seq
                 {
                     this.copied_id = None;
                     cx.notify();
@@ -332,7 +331,7 @@ impl Render for McpActivityWindow {
                             .when(!tg.local && !tg.ip.is_empty(), |d| {
                                 d.child(
                                     div()
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::mono_font())
                                         .text_size(px(10.))
                                         .text_color(ui.text_muted)
                                         .child(tg.ip.clone()),
@@ -374,7 +373,7 @@ impl Render for McpActivityWindow {
                             } else {
                                 ui.term_fg
                             })
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(10.))
                             .line_height(relative(1.35))
                             .child(if preview_text.is_empty() {
@@ -494,15 +493,9 @@ impl Render for McpActivityWindow {
                             )
                             .child(crate::ai::settings::ui::pill(t!(label), color))
                             .when_some(r.target.as_ref(), |d, tg| {
-                                d.child(
-                                    div()
-                                        .max_w(px(110.))
-                                        .truncate()
-                                        .child(crate::ai::settings::ui::pill(
-                                            tg.name.clone(),
-                                            ui.text_muted,
-                                        )),
-                                )
+                                d.child(div().max_w(px(110.)).truncate().child(
+                                    crate::ai::settings::ui::pill(tg.name.clone(), ui.text_muted),
+                                ))
                             })
                             .child(div().flex_1())
                             .child(
@@ -527,7 +520,7 @@ impl Render for McpActivityWindow {
                             div()
                                 .h(px(16.))
                                 .flex_none()
-                                .font_family("Menlo")
+                                .font_family(crate::theme::mono_font())
                                 .text_size(px(11.))
                                 .text_color(ui.text_secondary)
                                 .truncate()
@@ -569,7 +562,7 @@ impl Render for McpActivityWindow {
                                 .when(!r.summary.is_empty(), |box_div| {
                                     box_div.child(
                                         div()
-                                            .font_family("Menlo")
+                                            .font_family(crate::theme::mono_font())
                                             .text_size(px(11.))
                                             .line_height(relative(1.4))
                                             .text_color(ui.text)
@@ -579,7 +572,7 @@ impl Render for McpActivityWindow {
                                 .when(!r.detail.is_empty(), |box_div| {
                                     box_div.child(
                                         div()
-                                            .font_family("Menlo")
+                                            .font_family(crate::theme::mono_font())
                                             .text_size(px(11.))
                                             .line_height(relative(1.4))
                                             .text_color(if is_error_status {
@@ -608,11 +601,17 @@ impl Render for McpActivityWindow {
                                             t!("mcpwin.copyDetail")
                                         })
                                         .when(is_copied, |b| b.text_color(green))
-                                        .on_click(move |_, _, cx| {
-                                            let _ = w_copy.update(cx, |this, cx| {
-                                                this.copy_record(&id_copy, copy_text.clone(), cx);
-                                            });
-                                        }),
+                                        .on_click(
+                                            move |_, _, cx| {
+                                                let _ = w_copy.update(cx, |this, cx| {
+                                                    this.copy_record(
+                                                        &id_copy,
+                                                        copy_text.clone(),
+                                                        cx,
+                                                    );
+                                                });
+                                            },
+                                        ),
                                     ),
                                 ),
                         )
@@ -640,7 +639,11 @@ impl Render for McpActivityWindow {
                         h_flex()
                             .gap(px(6.))
                             .items_center()
-                            .child(Icon::new(IconName::TriangleAlert).size_4().text_color(amber))
+                            .child(
+                                Icon::new(IconName::TriangleAlert)
+                                    .size_4()
+                                    .text_color(amber),
+                            )
                             .child(
                                 div()
                                     .text_size(px(12.))
@@ -672,7 +675,7 @@ impl Render for McpActivityWindow {
                             .rounded(px(6.))
                             .bg(ui.terminal_bg)
                             .text_color(ui.term_fg)
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(11.))
                             .line_height(relative(1.4))
                             .child(summary),
@@ -830,7 +833,7 @@ impl Render for McpActivityWindow {
                             .min_w_0()
                             .truncate()
                             .text_size(px(10.))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_color(ui.text_muted)
                             .child(status_line),
                     )

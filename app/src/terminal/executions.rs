@@ -64,12 +64,20 @@ pub struct ExecutionTracker {
     plain_input: bool,
 }
 
-fn tail_chars(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        s.to_string()
-    } else {
-        s.chars().skip(n - max).collect()
+/// 将 `extra` 原地追加到 `buf` 并仅保留末尾至多 `max_chars` 个字符，避免每批输出整块二次拷贝。
+fn append_tail_chars(buf: &mut String, extra: &str, max_chars: usize) {
+    buf.push_str(extra);
+    // UTF-8 字节数总不小于字符数；字节数未超上限时无需遍历计数。
+    if buf.len() <= max_chars {
+        return;
+    }
+    let char_count = buf.chars().count();
+    if char_count <= max_chars {
+        return;
+    }
+    let drop_chars = char_count - max_chars;
+    if let Some((cut, _)) = buf.char_indices().nth(drop_chars) {
+        buf.drain(..cut);
     }
 }
 
@@ -158,18 +166,12 @@ impl ExecutionTracker {
     pub fn on_output(&mut self, raw: &str, cleaned: &str) -> Option<Started> {
         let active = self.active.as_mut()?;
         if !cleaned.is_empty() {
-            active.output = tail_chars(
-                &format!("{}{}", active.output, cleaned),
-                MAX_TRACKED_OUTPUT_CHARS,
-            );
+            append_tail_chars(&mut active.output, cleaned, MAX_TRACKED_OUTPUT_CHARS);
         }
         if raw.is_empty() {
             return None;
         }
-        self.detector = tail_chars(
-            &format!("{}{}", self.detector, raw),
-            MAX_DONE_DETECTOR_CHARS,
-        );
+        append_tail_chars(&mut self.detector, raw, MAX_DONE_DETECTOR_CHARS);
         let code = active
             .pattern
             .captures(&self.detector)

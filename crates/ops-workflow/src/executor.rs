@@ -4,6 +4,7 @@
 //! delegated to a [`WorkflowRuntime`], so the logic here is deterministic and testable without hosts.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use regex::Regex;
@@ -60,6 +61,9 @@ pub const ROLLBACK_SPEC: CommandSpec = CommandSpec {
 };
 pub const TRANSFER_TIMEOUT_SECS: u64 = 120;
 const CANCELLED: &str = "用户取消";
+pub const LOG_NO_ENABLED_STEPS: &str = "工作流没有启用的步骤";
+pub const LOG_CYCLE_DETECTED: &str = "工作流存在循环依赖，无法执行";
+pub const LOG_USER_TERMINATED: &str = "工作流已被用户终止";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandOutput {
@@ -85,6 +89,14 @@ pub trait WorkflowRuntime {
         remote_path: &str,
         timeout_secs: u64,
     ) -> Result<(), String>;
+    /// 执行云操作节点（默认返回未配置错误，兼容既有测试 Mock）。
+    async fn cloud_action(
+        &self,
+        _host_ids: &[String],
+        _config: &str,
+    ) -> Result<CommandOutput, String> {
+        Err("cloudAction runtime not configured".into())
+    }
     /// Ask the user; `false` terminates the workflow.
     async fn confirm(&self, node_name: &str, description: &str) -> bool;
     async fn sleep(&self, duration: Duration);
@@ -102,52 +114,44 @@ fn js_bool(v: Option<bool>) -> String {
     v.map(|b| b.to_string()).unwrap_or_default()
 }
 
+fn template_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\{\{(lastResult|result\.([a-zA-Z0-9_-]+))(?:\.(output|exitCode|success))?\}\}")
+            .expect("valid static template regex")
+    })
+}
+
+fn condition_cmp_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r#"(?s)^(.*?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(.*)$"#)
+            .expect("valid static condition comparison regex")
+    })
+}
+
 /// `{{lastResult[.output|.exitCode|.success]}}` and `{{result.<id>[.output|.exitCode|.success]}}`.
+/// Single-pass replacement so substituted values containing template markers are not re-expanded.
 pub fn resolve_templates(
     template: &str,
     last: Option<&NodeResult>,
     results: &HashMap<String, NodeResult>,
 ) -> String {
-    let mut s = template.to_string();
-    s = s.replace(
-        "{{lastResult}}",
-        last.map(|r| r.output.as_str()).unwrap_or(""),
-    );
-    s = s.replace(
-        "{{lastResult.output}}",
-        last.map(|r| r.output.as_str()).unwrap_or(""),
-    );
-    s = s.replace(
-        "{{lastResult.exitCode}}",
-        &last.map(|r| r.exit_code.to_string()).unwrap_or_default(),
-    );
-    s = s.replace("{{lastResult.success}}", &js_bool(last.map(|r| r.success)));
-    let re = |suffix: &str| {
-        Regex::new(&format!(r"\{{\{{result\.([a-zA-Z0-9_-]+){suffix}\}}\}}")).unwrap()
-    };
-    // Each pattern is applied to the text left by the previous one, like the chained `replace` calls.
-    for (suffix, f) in [
-        (
-            "",
-            Box::new(|r: &NodeResult| r.output.clone()) as Box<dyn Fn(&NodeResult) -> String>,
-        ),
-        (r"\.output", Box::new(|r: &NodeResult| r.output.clone())),
-        (
-            r"\.exitCode",
-            Box::new(|r: &NodeResult| r.exit_code.to_string()),
-        ),
-        (
-            r"\.success",
-            Box::new(|r: &NodeResult| r.success.to_string()),
-        ),
-    ] {
-        s = re(suffix)
-            .replace_all(&s, |caps: &regex::Captures<'_>| {
-                results.get(&caps[1]).map(&f).unwrap_or_default()
-            })
-            .into_owned();
-    }
-    s
+    template_re()
+        .replace_all(template, |caps: &regex::Captures<'_>| {
+            let field = caps.get(3).map(|m| m.as_str()).unwrap_or("output");
+            let target = match caps.get(2) {
+                Some(id) => results.get(id.as_str()),
+                None => last,
+            };
+            match field {
+                "output" => target.map(|r| r.output.clone()).unwrap_or_default(),
+                "exitCode" => target.map(|r| r.exit_code.to_string()).unwrap_or_default(),
+                "success" => js_bool(target.map(|r| r.success)),
+                _ => String::new(),
+            }
+        })
+        .into_owned()
 }
 
 /// JavaScript `Number(text)` for the strings conditions compare.
@@ -186,50 +190,61 @@ fn js_number(text: &str) -> f64 {
 
 fn strip_quotes(s: &str) -> String {
     let s = s.trim();
-    let s = s.strip_prefix(['\'', '"']).unwrap_or(s);
-    s.strip_suffix(['\'', '"']).unwrap_or(s).to_string()
+    if let Some(inner) = s.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')) {
+        return inner.to_string();
+    }
+    if let Some(inner) = s.strip_prefix('"').and_then(|v| v.strip_suffix('"')) {
+        return inner.to_string();
+    }
+    s.to_string()
 }
 
-pub fn evaluate_condition(
-    expression: &str,
-    last: Option<&NodeResult>,
-    results: &HashMap<String, NodeResult>,
-) -> bool {
-    let resolved = resolve_templates(expression, last, results);
+fn eval_operand(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('!') {
+        match inner.trim() {
+            "true" => return "false".to_string(),
+            "false" => return "true".to_string(),
+            _ => {}
+        }
+    }
+    strip_quotes(trimmed)
+}
+
+fn evaluate_comparison(left_raw: &str, op: &str, right_raw: &str) -> bool {
+    let (left, right) = (eval_operand(left_raw), eval_operand(right_raw));
+    let (ln, rn) = (js_number(&left), js_number(&right));
+    let use_num = !ln.is_nan() && !rn.is_nan();
+    match op {
+        "===" | "==" => {
+            if use_num {
+                ln == rn
+            } else {
+                left == right
+            }
+        }
+        "!==" | "!=" => {
+            if use_num {
+                ln != rn
+            } else {
+                left != right
+            }
+        }
+        ">=" => use_num && ln >= rn,
+        "<=" => use_num && ln <= rn,
+        ">" => use_num && ln > rn,
+        "<" => use_num && ln < rn,
+        _ => unreachable!(),
+    }
+}
+
+fn evaluate_resolved_truthy(resolved: &str) -> bool {
     let resolved = resolved.trim();
     if resolved == "true" {
         return true;
     }
     if resolved == "false" {
         return false;
-    }
-    let re = Regex::new(r#"^(!?\s*['"]?.*?['"]?)\s*(===|!==|==|!=|>=|<=|>|<)\s*(['"]?.*?['"]?)$"#)
-        .unwrap();
-    if let Some(caps) = re.captures(resolved) {
-        let (left, op, right) = (strip_quotes(&caps[1]), &caps[2], strip_quotes(&caps[3]));
-        let (ln, rn) = (js_number(&left), js_number(&right));
-        let use_num = !ln.is_nan() && !rn.is_nan();
-        return match op {
-            "===" | "==" => {
-                if use_num {
-                    ln == rn
-                } else {
-                    left == right
-                }
-            }
-            "!==" | "!=" => {
-                if use_num {
-                    ln != rn
-                } else {
-                    left != right
-                }
-            }
-            ">=" => use_num && ln >= rn,
-            "<=" => use_num && ln <= rn,
-            ">" => use_num && ln > rn,
-            "<" => use_num && ln < rn,
-            _ => unreachable!(),
-        };
     }
     if let Some(inner) = resolved.strip_prefix('!') {
         match inner.trim() {
@@ -239,6 +254,22 @@ pub fn evaluate_condition(
         }
     }
     resolved != "0" && !resolved.is_empty() && resolved != "false"
+}
+
+/// 先在原始未插值模板上拆分比较运算符与左右操作数，再分别插值求值，避免上游输出含 `>`/`<`/`==` 破坏语法切分。
+pub fn evaluate_condition(
+    expression: &str,
+    last: Option<&NodeResult>,
+    results: &HashMap<String, NodeResult>,
+) -> bool {
+    let trimmed = expression.trim();
+    if let Some(caps) = condition_cmp_re().captures(trimmed) {
+        let left_resolved = resolve_templates(&caps[1], last, results);
+        let right_resolved = resolve_templates(&caps[3], last, results);
+        return evaluate_comparison(&left_resolved, &caps[2], &right_resolved);
+    }
+    let resolved = resolve_templates(expression, last, results);
+    evaluate_resolved_truthy(&resolved)
 }
 
 /// JavaScript `parseInt(text)`: the leading integer, if any.
@@ -360,6 +391,67 @@ impl Outcome {
     }
 }
 
+fn has_cycle<'a>(
+    enabled: &[&'a CanvasNode],
+    outgoing: &HashMap<&'a str, Vec<&'a Connection>>,
+    in_degree: &HashMap<&'a str, usize>,
+) -> bool {
+    let mut deg = in_degree.clone();
+    let mut queue: Vec<&'a str> = enabled
+        .iter()
+        .filter(|n| deg.get(n.id.as_str()).copied().unwrap_or(0) == 0)
+        .map(|n| n.id.as_str())
+        .collect();
+    let mut visited = 0usize;
+    while let Some(u) = queue.pop() {
+        visited += 1;
+        for edge in outgoing.get(u).into_iter().flatten() {
+            if let Some(d) = deg.get_mut(edge.to_id.as_str()) {
+                *d = d.saturating_sub(1);
+                if *d == 0 {
+                    queue.push(edge.to_id.as_str());
+                }
+            }
+        }
+    }
+    visited < enabled.len()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn propagate_skipped_edge<'a>(
+    initial_target: &'a str,
+    outgoing: &HashMap<&'a str, Vec<&'a Connection>>,
+    node_map: &HashMap<&'a str, &'a CanvasNode>,
+    pending_in: &mut HashMap<&'a str, usize>,
+    active_in: &HashMap<&'a str, usize>,
+    processed: &mut HashSet<&'a str>,
+    next_ready: &mut Vec<&'a CanvasNode>,
+) {
+    let mut worklist = vec![initial_target];
+    while let Some(target) = worklist.pop() {
+        if processed.contains(target) {
+            continue;
+        }
+        let pending = pending_in.entry(target).or_insert(0);
+        *pending = pending.saturating_sub(1);
+        if *pending == 0 {
+            if active_in.get(target).copied().unwrap_or(0) > 0 {
+                if let Some(node) = node_map.get(target) {
+                    if !next_ready.iter().any(|n| n.id == target) {
+                        next_ready.push(node);
+                    }
+                }
+            } else {
+                // All incoming branches to this node were pruned: skip it and propagate downstream.
+                processed.insert(target);
+                for edge in outgoing.get(target).into_iter().flatten() {
+                    worklist.push(edge.to_id.as_str());
+                }
+            }
+        }
+    }
+}
+
 pub async fn execute_workflow<R: WorkflowRuntime>(
     nodes: &[CanvasNode],
     connections: &[Connection],
@@ -368,36 +460,65 @@ pub async fn execute_workflow<R: WorkflowRuntime>(
     on_progress: &mut dyn FnMut(ProgressEvent),
     default_node_interval_seconds: f64,
 ) {
+    execute_workflow_with(
+        nodes,
+        connections,
+        host_ids,
+        runtime,
+        on_progress,
+        default_node_interval_seconds,
+    )
+    .await;
+}
+
+/// 泛型进度回调版工作流执行器：当 `R: Sync` 且回调 `F: Send` 时生成的 Future 自动实现 `Send`，
+/// 可直接在多线程异步执行器上 `.await` 调度，无需额外阻塞线程。
+pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
+    nodes: &[CanvasNode],
+    connections: &[Connection],
+    host_ids: &[String],
+    runtime: &R,
+    mut on_progress: F,
+    default_node_interval_seconds: f64,
+) {
     let enabled: Vec<&CanvasNode> = nodes.iter().filter(|n| n.enabled).collect();
     if enabled.is_empty() {
-        on_progress(ProgressEvent::Log("工作流没有启用的步骤".into()));
+        on_progress(ProgressEvent::Log(LOG_NO_ENABLED_STEPS.into()));
         return;
     }
-    on_progress(ProgressEvent::Log(format!(
-        "开始执行工作流（{} 个步骤）",
-        enabled.len()
-    )));
 
     let node_map: HashMap<&str, &CanvasNode> =
         enabled.iter().map(|n| (n.id.as_str(), *n)).collect();
     let mut outgoing: HashMap<&str, Vec<&Connection>> = HashMap::new();
-    let mut in_degree: HashMap<&str, i64> = enabled.iter().map(|n| (n.id.as_str(), 0)).collect();
+    let mut pending_in: HashMap<&str, usize> = enabled.iter().map(|n| (n.id.as_str(), 0)).collect();
     for c in connections {
         if !node_map.contains_key(c.from_id.as_str()) || !node_map.contains_key(c.to_id.as_str()) {
             continue;
         }
         outgoing.entry(c.from_id.as_str()).or_default().push(c);
-        *in_degree.entry(c.to_id.as_str()).or_default() += 1;
+        *pending_in.entry(c.to_id.as_str()).or_default() += 1;
     }
+
+    if has_cycle(&enabled, &outgoing, &pending_in) {
+        on_progress(ProgressEvent::Log(LOG_CYCLE_DETECTED.into()));
+        on_progress(ProgressEvent::Done);
+        return;
+    }
+
+    on_progress(ProgressEvent::Log(format!(
+        "开始执行工作流（{} 个步骤）",
+        enabled.len()
+    )));
 
     let mut results: HashMap<String, NodeResult> = HashMap::new();
     let mut condition_results: HashMap<&str, bool> = HashMap::new();
     let mut switch_results: HashMap<&str, String> = HashMap::new();
+    let mut active_in: HashMap<&str, usize> = HashMap::new();
     let mut last: Option<NodeResult> = None;
     let mut ready: Vec<&CanvasNode> = enabled
         .iter()
         .copied()
-        .filter(|n| in_degree[n.id.as_str()] == 0)
+        .filter(|n| pending_in[n.id.as_str()] == 0)
         .collect();
     let mut processed: HashSet<&str> = HashSet::new();
     let mut executed = 0usize;
@@ -415,17 +536,26 @@ pub async fn execute_workflow<R: WorkflowRuntime>(
 
         for step in ready {
             if runtime.cancelled() {
-                on_progress(ProgressEvent::Log("工作流已被用户终止".into()));
+                on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
                 on_progress(ProgressEvent::Done);
                 return;
             }
-            if executed > 0 && default_node_interval_seconds > 0.0 {
+            if executed > 0
+                && default_node_interval_seconds.is_finite()
+                && default_node_interval_seconds > 0.0
+            {
+                let bounded_secs = default_node_interval_seconds.clamp(0.0, 86_400.0);
                 on_progress(ProgressEvent::Log(format!(
-                    "等待 {default_node_interval_seconds}s 后执行下一个节点"
+                    "等待 {bounded_secs}s 后执行下一个节点"
                 )));
                 runtime
-                    .sleep(Duration::from_secs_f64(default_node_interval_seconds))
+                    .sleep(Duration::try_from_secs_f64(bounded_secs).unwrap_or(Duration::ZERO))
                     .await;
+                if runtime.cancelled() {
+                    on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
+                    on_progress(ProgressEvent::Done);
+                    return;
+                }
             }
             processed.insert(step.id.as_str());
             executed += 1;
@@ -446,7 +576,7 @@ pub async fn execute_workflow<R: WorkflowRuntime>(
             });
 
             if !outcome.ok && outcome.msg == CANCELLED {
-                on_progress(ProgressEvent::Log("工作流已被用户终止".into()));
+                on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
                 on_progress(ProgressEvent::Done);
                 return;
             }
@@ -476,31 +606,50 @@ pub async fn execute_workflow<R: WorkflowRuntime>(
                 if processed.contains(target) {
                     continue;
                 }
+                let mut filtered_out = false;
                 if let (true, Some(handle)) =
                     (step.kind == "condition", edge.source_handle.as_deref())
                 {
-                    let Some(passed) = condition_results.get(step.id.as_str()).copied() else {
-                        continue;
-                    };
-                    if (handle == "true" && !passed) || (handle == "false" && passed) {
-                        continue;
+                    match condition_results.get(step.id.as_str()).copied() {
+                        Some(passed) => {
+                            if (handle == "true" && !passed) || (handle == "false" && passed) {
+                                filtered_out = true;
+                            }
+                        }
+                        None => filtered_out = true,
                     }
                 }
                 if let (true, Some(handle)) = (step.kind == "switch", edge.source_handle.as_deref())
                 {
-                    let Some(matched) = switch_results.get(step.id.as_str()) else {
-                        continue;
-                    };
-                    if handle != matched {
-                        continue;
+                    match switch_results.get(step.id.as_str()) {
+                        Some(matched) => {
+                            if handle != matched {
+                                filtered_out = true;
+                            }
+                        }
+                        None => filtered_out = true,
                     }
                 }
-                // A node is ready once all of its unfiltered incoming edges are satisfied.
-                let degree = in_degree.entry(target).or_default();
-                *degree -= 1;
-                if *degree <= 0 && !processed.contains(target) {
+
+                if filtered_out {
+                    propagate_skipped_edge(
+                        target,
+                        &outgoing,
+                        &node_map,
+                        &mut pending_in,
+                        &active_in,
+                        &mut processed,
+                        &mut next_ready,
+                    );
+                    continue;
+                }
+
+                *active_in.entry(target).or_insert(0) += 1;
+                let pending = pending_in.entry(target).or_insert(0);
+                *pending = pending.saturating_sub(1);
+                if *pending == 0 && !processed.contains(target) {
                     if let Some(node) = node_map.get(target) {
-                        if !next_ready.iter().any(|n| n.id == *target) {
+                        if !next_ready.iter().any(|n| n.id == target) {
                             next_ready.push(node);
                         }
                     }
@@ -616,12 +765,16 @@ async fn execute_node<R: WorkflowRuntime>(
             }
         }
         "delay" => {
+            if runtime.cancelled() {
+                return Outcome::fail(CANCELLED);
+            }
             let seconds = parse_int_prefix(&step.config)
-                .filter(|n| *n != 0)
+                .filter(|n| *n > 0)
                 .unwrap_or(5);
-            runtime
-                .sleep(Duration::from_secs(seconds.max(0) as u64))
-                .await;
+            runtime.sleep(Duration::from_secs(seconds as u64)).await;
+            if runtime.cancelled() {
+                return Outcome::fail(CANCELLED);
+            }
             Outcome::ok(format!("等待{seconds}s"))
         }
         "condition" => {
@@ -646,7 +799,53 @@ async fn execute_node<R: WorkflowRuntime>(
             }
         }
         "switch" => execute_switch(step, last, results),
+        "cloudAction" => {
+            let rendered_config = resolve_cloud_action_config(&step.config, &resolve);
+            match runtime.cloud_action(host_ids, &rendered_config).await {
+                Ok(out) => Outcome::from_command(out, "云操作成功", "云操作失败"),
+                Err(e) => Outcome::fail(e),
+            }
+        }
         _ => noop(),
+    }
+}
+
+/// 先解析原始 JSON 结构，再仅对字符串值递归执行模板变量替换并重新序列化为标准 JSON，
+/// 彻底防止上游节点输出包含引号、反斜杠、控制字符或额外键值对时破坏解析与产生 JSON 注入。
+fn resolve_json_value_templates(value: &mut serde_json::Value, resolve: &dyn Fn(&str) -> String) {
+    match value {
+        serde_json::Value::String(s) => {
+            *s = resolve(s);
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                resolve_json_value_templates(item, resolve);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                resolve_json_value_templates(v, resolve);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn resolve_cloud_action_config(raw: &str, resolve: &dyn Fn(&str) -> String) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let parsed = serde_json::from_str::<serde_json::Value>(trimmed).or_else(|_| {
+        crate::model::CloudActionConfig::parse(trimmed)
+            .and_then(|cfg| serde_json::to_value(cfg).map_err(|e| e.to_string()))
+    });
+    match parsed {
+        Ok(mut val) => {
+            resolve_json_value_templates(&mut val, resolve);
+            serde_json::to_string(&val).unwrap_or_else(|_| trimmed.to_string())
+        }
+        Err(_) => trimmed.to_string(),
     }
 }
 

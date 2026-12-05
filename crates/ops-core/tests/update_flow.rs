@@ -140,6 +140,7 @@ fn verified_download_reports_progress_and_leaves_no_partial_file() {
     let path = ops_core::rt::block_on(download_update(
         &source,
         TAG,
+        "0.1.0",
         "macos",
         "aarch64",
         &dir,
@@ -175,7 +176,15 @@ fn tampered_missing_or_unsupported_downloads_are_rejected() {
     let dir = std::env::temp_dir().join(format!("opsbatch-update-bad-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let run = |os: &str, arch: &str| {
-        ops_core::rt::block_on(download_update(&source, TAG, os, arch, &dir, |_, _| {}))
+        ops_core::rt::block_on(download_update(
+            &source,
+            TAG,
+            "0.1.0",
+            os,
+            arch,
+            &dir,
+            |_, _| {},
+        ))
     };
     let empty = |dir: &std::path::Path| {
         std::fs::read_dir(dir)

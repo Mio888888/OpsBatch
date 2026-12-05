@@ -12,13 +12,17 @@ use std::borrow::Cow;
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
-use tokio::runtime::Runtime;
+use tokio::runtime::Handle;
 
 use host_key::HostKeyVerifier;
+pub use host_key::{endpoint_host_key_id, scoped_host_key_id};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) type RemoteForwardTable =
+    Arc<DashMap<(String, u32), tokio::sync::mpsc::Sender<Channel<client::Msg>>>>;
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct SshConfig {
     pub host: String,
     pub port: u16,
@@ -29,6 +33,23 @@ pub struct SshConfig {
     pub proxy: Option<ProxySettings>,
 }
 
+impl std::fmt::Debug for SshConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SshConfig")
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("auth_type", &self.auth_type)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .field(
+                "private_key",
+                &self.private_key.as_ref().map(|_| "[REDACTED]"),
+            )
+            .field("proxy", &self.proxy)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum ProxyType {
@@ -36,7 +57,7 @@ pub enum ProxyType {
     Socks5,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ProxySettings {
     pub enabled: bool,
     #[serde(rename = "type")]
@@ -45,6 +66,19 @@ pub struct ProxySettings {
     pub port: u16,
     pub username: Option<String>,
     pub password: Option<String>,
+}
+
+impl std::fmt::Debug for ProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxySettings")
+            .field("enabled", &self.enabled)
+            .field("proxy_type", &self.proxy_type)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("username", &self.username)
+            .field("password", &self.password.as_ref().map(|_| "[REDACTED]"))
+            .finish()
+    }
 }
 
 impl ProxySettings {
@@ -75,12 +109,18 @@ pub struct TransferResult {
 
 pub struct ClientHandler {
     verifier: HostKeyVerifier,
+    remote_forwards: RemoteForwardTable,
 }
 
 impl ClientHandler {
-    fn new(host_id: impl Into<String>) -> Self {
+    fn new(
+        endpoint_key: impl Into<String>,
+        legacy_host_id: Option<String>,
+        remote_forwards: RemoteForwardTable,
+    ) -> Self {
         Self {
-            verifier: HostKeyVerifier::new(host_id),
+            verifier: HostKeyVerifier::new(endpoint_key, legacy_host_id),
+            remote_forwards,
         }
     }
 }
@@ -100,8 +140,6 @@ fn build_ssh_client_config() -> client::Config {
                 kex::DH_G16_SHA512,
                 kex::DH_G15_SHA512,
                 kex::DH_G14_SHA256,
-                kex::DH_G14_SHA1,
-                kex::DH_GEX_SHA1,
                 kex::EXTENSION_SUPPORT_AS_CLIENT,
                 kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
             ]),
@@ -122,7 +160,6 @@ fn build_ssh_client_config() -> client::Config {
                 ssh_key::Algorithm::Rsa {
                     hash: Some(ssh_key::HashAlg::Sha256),
                 },
-                ssh_key::Algorithm::Rsa { hash: None },
             ]),
             cipher: Cow::Borrowed(&[
                 cipher::CHACHA20_POLY1305,
@@ -131,17 +168,12 @@ fn build_ssh_client_config() -> client::Config {
                 cipher::AES_256_CTR,
                 cipher::AES_192_CTR,
                 cipher::AES_128_CTR,
-                cipher::AES_256_CBC,
-                cipher::AES_192_CBC,
-                cipher::AES_128_CBC,
             ]),
             mac: Cow::Borrowed(&[
                 mac::HMAC_SHA512_ETM,
                 mac::HMAC_SHA256_ETM,
                 mac::HMAC_SHA512,
                 mac::HMAC_SHA256,
-                mac::HMAC_SHA1_ETM,
-                mac::HMAC_SHA1,
             ]),
             compression: Cow::Borrowed(&[compression::NONE]),
         },
@@ -152,18 +184,33 @@ fn build_ssh_client_config() -> client::Config {
     }
 }
 
-fn resolve_socket_addr(host: &str, port: u16) -> Result<std::net::SocketAddr, String> {
-    let addr = format!("{}:{}", host, port);
-    addr.to_socket_addrs()
-        .map_err(|e| format!("DNS解析失败 {}: {}", addr, e))?
-        .next()
-        .ok_or_else(|| format!("未找到地址: {}", addr))
+fn resolve_socket_addrs(host: &str, port: u16) -> Result<Vec<std::net::SocketAddr>, String> {
+    let host = host.trim();
+    // 直接使用元组 (host, port).to_socket_addrs()，原生兼容裸 IPv6 与域名解析
+    let addrs: Vec<std::net::SocketAddr> = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("DNS解析失败 {}:{}: {}", host, port, e))?
+        .collect();
+    if addrs.is_empty() {
+        return Err(format!("未找到地址: {}:{}", host, port));
+    }
+    Ok(addrs)
 }
 
 fn connect_tcp_endpoint(host: &str, port: u16, timeout_secs: u64) -> Result<TcpStream, String> {
-    let socket_addr = resolve_socket_addr(host, port)?;
-    TcpStream::connect_timeout(&socket_addr, Duration::from_secs(timeout_secs))
-        .map_err(|e| format!("TCP连接失败: {}", e))
+    let addrs = resolve_socket_addrs(host, port)?;
+    let deadline = Instant::now() + Duration::from_secs(timeout_secs.max(1));
+    let mut last_err = String::from("未找到可用地址");
+    for socket_addr in addrs {
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            return Err(format!("TCP连接超时 ({}s)", timeout_secs));
+        };
+        match TcpStream::connect_timeout(&socket_addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("TCP连接失败: {}", last_err))
 }
 
 fn connect_tcp_for_ssh(config: &SshConfig, timeout_secs: u64) -> Result<TcpStream, String> {
@@ -201,6 +248,18 @@ pub fn connect_tcp_stream(
     }
 }
 
+fn apply_proxy_io_deadline(tcp: &TcpStream, deadline: Instant) -> Result<(), String> {
+    let remaining = deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .ok_or_else(|| "代理握手超时".to_string())?;
+    tcp.set_read_timeout(Some(remaining))
+        .map_err(|e| format!("设置代理读取超时失败: {}", e))?;
+    tcp.set_write_timeout(Some(remaining))
+        .map_err(|e| format!("设置代理写入超时失败: {}", e))?;
+    Ok(())
+}
+
 fn connect_tcp_via_proxy(config: &SshConfig, timeout_secs: u64) -> Result<TcpStream, String> {
     let proxy = config
         .proxy
@@ -209,16 +268,15 @@ fn connect_tcp_via_proxy(config: &SshConfig, timeout_secs: u64) -> Result<TcpStr
     let (proxy_host, proxy_port) = proxy
         .enabled_endpoint()
         .ok_or_else(|| "代理配置不完整".to_string())?;
-    let mut tcp = connect_tcp_endpoint(proxy_host, proxy_port, timeout_secs)
+    let safe_timeout = timeout_secs.max(1);
+    let deadline = Instant::now() + Duration::from_secs(safe_timeout);
+    let mut tcp = connect_tcp_endpoint(proxy_host, proxy_port, safe_timeout)
         .map_err(|e| format!("代理 {}:{} 连接失败: {}", proxy_host, proxy_port, e))?;
-    tcp.set_read_timeout(Some(Duration::from_secs(timeout_secs)))
-        .map_err(|e| format!("设置代理读取超时失败: {}", e))?;
-    tcp.set_write_timeout(Some(Duration::from_secs(timeout_secs)))
-        .map_err(|e| format!("设置代理写入超时失败: {}", e))?;
+    apply_proxy_io_deadline(&tcp, deadline)?;
 
     match proxy.proxy_type {
-        ProxyType::Http => establish_http_proxy_tunnel(&mut tcp, config, proxy)?,
-        ProxyType::Socks5 => establish_socks5_proxy_tunnel(&mut tcp, config, proxy)?,
+        ProxyType::Http => establish_http_proxy_tunnel(&mut tcp, config, proxy, deadline)?,
+        ProxyType::Socks5 => establish_socks5_proxy_tunnel(&mut tcp, config, proxy, deadline)?,
     }
 
     tcp.set_read_timeout(None)
@@ -232,8 +290,18 @@ fn establish_http_proxy_tunnel(
     tcp: &mut TcpStream,
     config: &SshConfig,
     proxy: &ProxySettings,
+    deadline: Instant,
 ) -> Result<(), String> {
-    let target = format!("{}:{}", config.host, config.port);
+    let host = config.host.trim();
+    if host.is_empty() || host.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("目标主机名包含非法字符".to_string());
+    }
+    // RFC 7230: 裸 IPv6 地址必须使用方括号包裹
+    let target = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, config.port)
+    } else {
+        format!("{}:{}", host, config.port)
+    };
     let mut request = format!("CONNECT {target} HTTP/1.1\r\nHost: {target}\r\n");
     if let Some(username) = proxy.username.as_deref().filter(|value| !value.is_empty()) {
         let password = proxy.password.as_deref().unwrap_or("");
@@ -241,22 +309,32 @@ fn establish_http_proxy_tunnel(
         request.push_str(&format!("Proxy-Authorization: Basic {token}\r\n"));
     }
     request.push_str("\r\n");
+    apply_proxy_io_deadline(tcp, deadline)?;
     tcp.write_all(request.as_bytes())
         .map_err(|e| format!("HTTP 代理请求失败: {}", e))?;
 
     let mut response = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
+    let mut complete = false;
     while response.len() < 8192 {
+        apply_proxy_io_deadline(tcp, deadline)?;
         tcp.read_exact(&mut byte)
             .map_err(|e| format!("HTTP 代理响应读取失败: {}", e))?;
         response.push(byte[0]);
         if response.ends_with(b"\r\n\r\n") {
+            complete = true;
             break;
         }
     }
+    if !complete {
+        return Err("HTTP 代理响应头过长或未正常结束".to_string());
+    }
     let response_text = String::from_utf8_lossy(&response);
-    let status_line = response_text.lines().next().unwrap_or_default();
-    if !status_line.contains(" 200 ") {
+    let status_line = response_text.lines().next().unwrap_or_default().trim();
+    let mut parts = status_line.split_whitespace();
+    let version = parts.next().unwrap_or_default();
+    let code = parts.next().unwrap_or_default();
+    if !version.starts_with("HTTP/1.") || code != "200" {
         return Err(format!("HTTP 代理 CONNECT 失败: {}", status_line));
     }
     Ok(())
@@ -266,6 +344,7 @@ fn establish_socks5_proxy_tunnel(
     tcp: &mut TcpStream,
     config: &SshConfig,
     proxy: &ProxySettings,
+    deadline: Instant,
 ) -> Result<(), String> {
     let needs_auth = proxy
         .username
@@ -276,10 +355,12 @@ fn establish_socks5_proxy_tunnel(
     } else {
         &[0x05, 0x01, 0x00]
     };
+    apply_proxy_io_deadline(tcp, deadline)?;
     tcp.write_all(greeting)
         .map_err(|e| format!("SOCKS5 握手失败: {}", e))?;
 
     let mut method = [0u8; 2];
+    apply_proxy_io_deadline(tcp, deadline)?;
     tcp.read_exact(&mut method)
         .map_err(|e| format!("SOCKS5 方法响应读取失败: {}", e))?;
     if method[0] != 0x05 || method[1] == 0xff {
@@ -298,10 +379,12 @@ fn establish_socks5_proxy_tunnel(
         auth.extend_from_slice(username.as_bytes());
         auth.push(password.len() as u8);
         auth.extend_from_slice(password.as_bytes());
+        apply_proxy_io_deadline(tcp, deadline)?;
         tcp.write_all(&auth)
             .map_err(|e| format!("SOCKS5 认证请求失败: {}", e))?;
 
         let mut auth_response = [0u8; 2];
+        apply_proxy_io_deadline(tcp, deadline)?;
         tcp.read_exact(&mut auth_response)
             .map_err(|e| format!("SOCKS5 认证响应读取失败: {}", e))?;
         if auth_response != [0x01, 0x00] {
@@ -319,10 +402,12 @@ fn establish_socks5_proxy_tunnel(
     request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
     request.extend_from_slice(host_bytes);
     request.extend_from_slice(&config.port.to_be_bytes());
+    apply_proxy_io_deadline(tcp, deadline)?;
     tcp.write_all(&request)
         .map_err(|e| format!("SOCKS5 CONNECT 请求失败: {}", e))?;
 
     let mut header = [0u8; 4];
+    apply_proxy_io_deadline(tcp, deadline)?;
     tcp.read_exact(&mut header)
         .map_err(|e| format!("SOCKS5 CONNECT 响应读取失败: {}", e))?;
     if header[0] != 0x05 || header[1] != 0x00 {
@@ -355,16 +440,46 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(&mut self, key: &ssh_key::PublicKey) -> Result<bool, Self::Error> {
         let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
-        self.verifier.verify_fingerprint(&fingerprint).map_err(|e| {
-            eprintln!("[SSH] Host key verification failed: {}", e);
-            russh::Error::Disconnect
-        })
+        let verifier = self.verifier.clone();
+        // 在阻塞线程池中校验与持久化指纹，避免同步全局锁与 Keychain/Vault I/O 阻塞 tokio worker
+        tokio::task::spawn_blocking(move || verifier.verify_fingerprint(&fingerprint))
+            .await
+            .map_err(|e| {
+                eprintln!("[SSH] Host key verification task failed: {}", e);
+                russh::Error::Disconnect
+            })?
+            .map_err(|e| {
+                eprintln!("[SSH] Host key verification failed: {}", e);
+                russh::Error::Disconnect
+            })
+    }
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        let tx = self
+            .remote_forwards
+            .get(&(connected_address.to_string(), connected_port))
+            .map(|entry| entry.value().clone());
+        if let Some(tx) = tx {
+            let _ = tx.try_send(channel);
+        }
+        Ok(())
     }
 }
 
 struct SharedSshConnectionInner {
-    runtime: Arc<Runtime>,
-    handle: tokio::sync::Mutex<client::Handle<ClientHandler>>,
+    runtime: Handle,
+    handle: client::Handle<ClientHandler>,
+    /// Keep intermediate jump handles alive for the lifetime of the target transport.
+    _jump_handles: Vec<client::Handle<ClientHandler>>,
+    remote_forwards: RemoteForwardTable,
 }
 
 /// Keeps one shared SSH transport alive for the lifetime of an opened channel.
@@ -381,24 +496,34 @@ impl SharedSshChannelLease {
     pub fn is_closed(&self) -> bool {
         self.connection.is_closed()
     }
+
+    /// 在已持有的共享传输上开辟一条独立的 SFTP 通道（带 30s 超时），避免大文件传输阻塞目录浏览会话。
+    pub async fn open_sftp_session(&self) -> Result<russh_sftp::client::SftpSession, String> {
+        tokio::time::timeout(Duration::from_secs(30), self.connection.open_sftp_session())
+            .await
+            .map_err(|_| "打开独立 SFTP 通道超时".to_string())?
+    }
 }
 
 /// Cloneable reference to one authenticated SSH transport.
-///
-/// The russh client handle itself is not cloneable because it owns reply state,
-/// so the pool stores it behind an async mutex and shares this wrapper. Each
-/// terminal/stat/SFTP operation opens its own channel on the same transport.
 #[derive(Clone)]
 pub struct SharedSshConnection {
     inner: Arc<SharedSshConnectionInner>,
 }
 
 impl SharedSshConnection {
-    fn from_parts(runtime: Arc<Runtime>, handle: client::Handle<ClientHandler>) -> Self {
+    fn from_parts(
+        runtime: Handle,
+        handle: client::Handle<ClientHandler>,
+        jump_handles: Vec<client::Handle<ClientHandler>>,
+        remote_forwards: RemoteForwardTable,
+    ) -> Self {
         Self {
             inner: Arc::new(SharedSshConnectionInner {
                 runtime,
-                handle: tokio::sync::Mutex::new(handle),
+                handle,
+                _jump_handles: jump_handles,
+                remote_forwards,
             }),
         }
     }
@@ -407,59 +532,37 @@ impl SharedSshConnection {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    pub fn is_closed(&self) -> bool {
-        match self.inner.handle.try_lock() {
-            Ok(handle) => handle.is_closed(),
-            Err(_) => false,
-        }
+    pub fn runtime_handle(&self) -> &Handle {
+        &self.inner.runtime
     }
 
-    /// 检查连接是否已死（含锁超时场景）。
-    /// 当 try_lock 拿不到锁时说明另一个操作正在长时间占用 handle，
-    /// 如果持续拿不到锁则怀疑连接已卡死。
+    pub fn is_closed(&self) -> bool {
+        self.inner.handle.is_closed() || self.inner._jump_handles.iter().any(|h| h.is_closed())
+    }
+
+    /// Non-blocking dead-connection check (never sleeps while callers may hold pool locks).
     pub fn is_dead(&self) -> bool {
-        match self.inner.handle.try_lock() {
-            Ok(handle) => handle.is_closed(),
+        self.is_closed()
+    }
+
+    /// Async active probe: opens and immediately drops a temporary session channel within 5s.
+    pub async fn health_probe_async(&self) -> bool {
+        match tokio::time::timeout(Duration::from_secs(5), self.open_channel_async()).await {
+            Ok(Ok(channel)) => {
+                drop(channel);
+                true
+            }
+            Ok(Err(_)) => false,
             Err(_) => {
-                // 拿不到锁，尝试短暂等待后重试一次
-                std::thread::sleep(Duration::from_millis(50));
-                match self.inner.handle.try_lock() {
-                    Ok(handle) => handle.is_closed(),
-                    Err(_) => {
-                        eprintln!(
-                            "[SSH] is_dead: handle lock contention, treating as potentially dead"
-                        );
-                        false
-                    }
-                }
+                eprintln!("[SSH] health_probe: channel open timed out, connection likely dead");
+                false
             }
         }
     }
 
-    /// 通过尝试打开并立即关闭一个临时 channel 来探测连接是否真正可用。
-    /// 比 is_closed/is_dead 更可靠——能检测出 TCP 已断但 russh 尚未感知的场景。
     pub fn health_probe(&self) -> bool {
         let conn = self.clone();
-        let result = self.block_on(async {
-            // 用 tokio::time::timeout 防止 probe 卡在死连接上
-            match tokio::time::timeout(Duration::from_secs(5), conn.open_channel_async()).await {
-                Ok(Ok(channel)) => {
-                    // 成功打开 channel，立即关闭——连接是活的
-                    drop(channel);
-                    true
-                }
-                Ok(Err(_)) => {
-                    // channel 打开失败——连接已不可用
-                    false
-                }
-                Err(_) => {
-                    // timeout——连接卡死
-                    eprintln!("[SSH] health_probe: channel open timed out, connection likely dead");
-                    false
-                }
-            }
-        });
-        result
+        self.block_on(async move { conn.health_probe_async().await })
     }
 
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
@@ -469,20 +572,24 @@ impl SharedSshConnection {
     pub async fn open_channel_split_async(
         &self,
     ) -> Result<(ChannelReadHalf, ChannelWriteHalf<client::Msg>), String> {
-        let handle = self.inner.handle.lock().await;
-        let channel = handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("channel failed: {}", e))?;
+        let channel = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.inner.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| "channel open timed out (30s)".to_string())?
+        .map_err(|e| format!("channel failed: {}", e))?;
         Ok(channel.split())
     }
 
     pub async fn open_channel_async(&self) -> Result<Channel<client::Msg>, String> {
-        let handle = self.inner.handle.lock().await;
-        handle
-            .channel_open_session()
-            .await
-            .map_err(|e| format!("channel failed: {}", e))
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.inner.handle.channel_open_session(),
+        )
+        .await
+        .map_err(|_| "channel open timed out (30s)".to_string())?
+        .map_err(|e| format!("channel failed: {}", e))
     }
 
     pub async fn open_direct_tcpip_channel_async(
@@ -490,172 +597,236 @@ impl SharedSshConnection {
         host: &str,
         port: u32,
     ) -> Result<Channel<client::Msg>, String> {
-        let handle = self.inner.handle.lock().await;
-        handle
-            .channel_open_direct_tcpip(host, port, "127.0.0.1", 0)
-            .await
-            .map_err(|e| format!("direct-tcpip channel failed: {}", e))
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.inner
+                .handle
+                .channel_open_direct_tcpip(host, port, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| "direct-tcpip channel timed out (30s)".to_string())?
+        .map_err(|e| format!("direct-tcpip channel failed: {}", e))
     }
 
-    pub async fn tcpip_forward_async(&self, host: &str, port: u32) -> Result<(), String> {
-        let handle = self.inner.handle.lock().await;
-        handle
-            .tcpip_forward(host, port)
-            .await
-            .map_err(|e| format!("tcpip_forward failed: {}", e))?;
-        Ok(())
+    pub async fn tcpip_forward_async(&self, host: &str, port: u32) -> Result<u32, String> {
+        let bound = tokio::time::timeout(
+            Duration::from_secs(30),
+            self.inner.handle.tcpip_forward(host, port),
+        )
+        .await
+        .map_err(|_| "tcpip_forward timed out (30s)".to_string())?
+        .map_err(|e| format!("tcpip_forward failed: {}", e))?;
+        Ok(if bound == 0 && port > 0 { port } else { bound })
     }
 
     pub async fn cancel_tcpip_forward_async(&self, host: &str, port: u32) -> Result<(), String> {
-        let handle = self.inner.handle.lock().await;
-        handle
-            .cancel_tcpip_forward(host, port)
-            .await
-            .map_err(|e| format!("cancel_tcpip_forward failed: {}", e))?;
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            self.inner.handle.cancel_tcpip_forward(host, port),
+        )
+        .await
+        .map_err(|_| "cancel_tcpip_forward timed out (30s)".to_string())?
+        .map_err(|e| format!("cancel_tcpip_forward failed: {}", e))?;
         Ok(())
     }
 
+    /// 注册远程端口转发（`-R`）：检查键冲突避免误杀已有活跃转发，并支持动态端口 `0` 返回真实监听端口。
+    pub async fn register_remote_forward_async(
+        &self,
+        host: &str,
+        port: u32,
+    ) -> Result<(u32, tokio::sync::mpsc::Receiver<Channel<client::Msg>>), String> {
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        if port > 0 {
+            let key = (host.to_string(), port);
+            match self.inner.remote_forwards.entry(key.clone()) {
+                dashmap::mapref::entry::Entry::Occupied(_) => {
+                    return Err(format!("远程转发 {}:{} 已存在活跃监听", host, port));
+                }
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    slot.insert(tx.clone());
+                }
+            }
+            match self.tcpip_forward_async(host, port).await {
+                Ok(bound) => {
+                    if bound != port {
+                        // 若远端分配与请求不同的端口，迁移路由键但不误触其他会话
+                        self.inner
+                            .remote_forwards
+                            .remove_if(&key, |_, v| v.same_channel(&tx));
+                        self.inner
+                            .remote_forwards
+                            .insert((host.to_string(), bound), tx);
+                    }
+                    Ok((bound, rx))
+                }
+                Err(err) => {
+                    self.inner
+                        .remote_forwards
+                        .remove_if(&key, |_, v| v.same_channel(&tx));
+                    Err(err)
+                }
+            }
+        } else {
+            let bound = self.tcpip_forward_async(host, 0).await?;
+            if bound == 0 {
+                return Err("远端未返回有效的动态转发端口".to_string());
+            }
+            let key = (host.to_string(), bound);
+            match self.inner.remote_forwards.entry(key) {
+                dashmap::mapref::entry::Entry::Occupied(_) => {
+                    let _ = self.cancel_tcpip_forward_async(host, bound).await;
+                    Err(format!("远程转发 {}:{} 端口冲突", host, bound))
+                }
+                dashmap::mapref::entry::Entry::Vacant(slot) => {
+                    slot.insert(tx);
+                    Ok((bound, rx))
+                }
+            }
+        }
+    }
+
+    pub async fn unregister_remote_forward_async(
+        &self,
+        host: &str,
+        port: u32,
+    ) -> Result<(), String> {
+        self.inner.remote_forwards.remove(&(host.to_string(), port));
+        self.cancel_tcpip_forward_async(host, port).await
+    }
+
     pub async fn open_sftp_session(&self) -> Result<russh_sftp::client::SftpSession, String> {
-        let channel = self
-            .open_channel_async()
-            .await
-            .map_err(|e| format!("open channel: {}", e))?;
-        channel
-            .request_subsystem(false, "sftp")
-            .await
-            .map_err(|e| format!("sftp subsystem: {}", e))?;
-        let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
-            .await
-            .map_err(|e| format!("sftp init: {}", e))?;
-        Ok(sftp)
+        tokio::time::timeout(Duration::from_secs(30), async {
+            let channel = self
+                .open_channel_async()
+                .await
+                .map_err(|e| format!("open channel: {}", e))?;
+            channel
+                .request_subsystem(false, "sftp")
+                .await
+                .map_err(|e| format!("sftp subsystem: {}", e))?;
+            let sftp = russh_sftp::client::SftpSession::new(channel.into_stream())
+                .await
+                .map_err(|e| format!("sftp init: {}", e))?;
+            Ok(sftp)
+        })
+        .await
+        .map_err(|_| "SFTP 子系统初始化超时 (30s)".to_string())?
     }
 }
 
-/// Connect and authenticate on a shared runtime, returning only the client handle.
-/// Used by the connection pool to avoid creating a per-connection tokio Runtime.
-fn connect_handle_on_runtime(
-    runtime: &Runtime,
+/// Connect and authenticate asynchronously on the global tokio runtime.
+async fn connect_handle_async(
     host_id: &str,
     config: &SshConfig,
     timeout_secs: u64,
-) -> Result<client::Handle<ClientHandler>, String> {
-    let config_clone = config.clone();
-
-    let tcp = connect_tcp_for_ssh(&config_clone, timeout_secs)?;
+) -> Result<(client::Handle<ClientHandler>, RemoteForwardTable), String> {
+    let config_for_tcp = config.clone();
+    let tcp =
+        tokio::task::spawn_blocking(move || connect_tcp_for_ssh(&config_for_tcp, timeout_secs))
+            .await
+            .map_err(|e| format!("TCP连接任务异常: {}", e))??;
     tcp.set_nonblocking(true)
         .map_err(|e| format!("设置非阻塞失败: {}", e))?;
+    let tcp =
+        tokio::net::TcpStream::from_std(tcp).map_err(|e| format!("TcpStream转换失败: {}", e))?;
 
-    let config_clone = config.clone();
-    let verifier_id = host_id.to_string();
+    let remote_forwards: RemoteForwardTable = Arc::new(DashMap::new());
+    let ssh_config = build_ssh_client_config();
+    let endpoint_key = endpoint_host_key_id(&config.host, config.port);
+    let handler = ClientHandler::new(
+        endpoint_key,
+        Some(host_id.to_string()),
+        Arc::clone(&remote_forwards),
+    );
 
-    let handle = runtime.block_on(async move {
-        let tcp = tokio::net::TcpStream::from_std(tcp)
-            .map_err(|e| format!("TcpStream转换失败: {}", e))?;
-
-        let ssh_config = build_ssh_client_config();
-        let handler = ClientHandler::new(verifier_id);
-
+    let timeout_dur = Duration::from_secs(timeout_secs.max(1));
+    let handle = tokio::time::timeout(timeout_dur, async {
         let mut handle = client::connect_stream(Arc::new(ssh_config), tcp, handler)
             .await
             .map_err(|e| format!("SSH握手失败: {}", e))?;
+        authenticate_handle(&mut handle, config).await?;
+        Ok::<_, String>(handle)
+    })
+    .await
+    .map_err(|_| format!("SSH连接超时 ({}s)", timeout_secs))??;
 
-        let auth_result = match config_clone.auth_type.as_str() {
-            "password" => handle
-                .authenticate_password(
-                    &config_clone.username,
-                    config_clone.password.as_deref().unwrap_or(""),
-                )
-                .await
-                .map_err(|e| format!("认证失败: {}", e))?,
-            "key" => {
-                let key_data = config_clone.private_key.as_deref().unwrap_or("");
-                if key_data.is_empty() {
-                    return Err("私钥内容为空".to_string());
-                }
-                let key_pair = russh::keys::decode_secret_key(key_data, None)
-                    .map_err(|e| format!("私钥解析失败: {}", e))?;
-                let hash_alg = handle
-                    .best_supported_rsa_hash()
-                    .await
-                    .map_err(|e| format!("hash alg error: {}", e))?;
-                let key_with_alg =
-                    russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key_pair), hash_alg.flatten());
-                handle
-                    .authenticate_publickey(&config_clone.username, key_with_alg)
-                    .await
-                    .map_err(|e| format!("密钥认证失败: {}", e))?
-            }
-            _ => return Err(format!("不支持的认证类型: {}", config_clone.auth_type)),
-        };
-
-        match auth_result {
-            russh::client::AuthResult::Success => {}
-            russh::client::AuthResult::Failure { .. } => {
-                return Err("认证被拒绝".to_string());
-            }
-        }
-
-        Ok(handle)
-    })?;
-
-    Ok(handle)
+    Ok((handle, remote_forwards))
 }
 
-/// Connect through a jump chain on a shared runtime, returning only the client handle.
-fn connect_via_jump_handle_on_runtime(
-    runtime: &Runtime,
+/// Connect through a jump chain asynchronously, retaining all intermediate handles to prevent drop leaks.
+async fn connect_via_jump_handle_async(
+    target_host_id: &str,
     target_config: &SshConfig,
-    jump_configs: &[SshConfig],
+    jump_configs: &[(String, SshConfig)],
     timeout_secs: u64,
-) -> Result<client::Handle<ClientHandler>, String> {
+) -> Result<
+    (
+        client::Handle<ClientHandler>,
+        Vec<client::Handle<ClientHandler>>,
+        RemoteForwardTable,
+    ),
+    String,
+> {
     if jump_configs.is_empty() {
-        let host_id = format!("{}:{}", target_config.host, target_config.port);
-        return connect_handle_on_runtime(runtime, &host_id, target_config, timeout_secs);
+        let (handle, rf) =
+            connect_handle_async(target_host_id, target_config, timeout_secs).await?;
+        return Ok((handle, Vec::new(), rf));
     }
 
-    // Step 1: Direct TCP connect to first jump host
-    let first_config = &jump_configs[0];
-    let tcp = connect_tcp_for_ssh(first_config, timeout_secs)
-        .map_err(|e| format!("跳板机 {} 连接失败: {}", first_config.host, e))?;
+    let (first_id, first_config) = &jump_configs[0];
+    let first_tcp_cfg = first_config.clone();
+    let tcp =
+        tokio::task::spawn_blocking(move || connect_tcp_for_ssh(&first_tcp_cfg, timeout_secs))
+            .await
+            .map_err(|e| format!("跳板机连接任务异常: {}", e))?
+            .map_err(|e| format!("跳板机 {} 连接失败: {}", first_config.host, e))?;
     tcp.set_nonblocking(true)
         .map_err(|e| format!("设置非阻塞失败: {}", e))?;
+    let tcp =
+        tokio::net::TcpStream::from_std(tcp).map_err(|e| format!("TcpStream转换失败: {}", e))?;
 
-    // Step 2: SSH handshake + auth on first jump
-    let first_config_clone = first_config.clone();
-    let mut current_handle = runtime.block_on(async move {
-        let tcp = tokio::net::TcpStream::from_std(tcp)
-            .map_err(|e| format!("TcpStream转换失败: {}", e))?;
+    let timeout_dur = Duration::from_secs(timeout_secs.max(1));
+    let first_rf: RemoteForwardTable = Arc::new(DashMap::new());
+    let mut current_handle = tokio::time::timeout(timeout_dur, async {
         let ssh_config = build_ssh_client_config();
         let mut handle = client::connect_stream(
             Arc::new(ssh_config),
             tcp,
-            ClientHandler::new(format!(
-                "{}:{}",
-                first_config_clone.host, first_config_clone.port
-            )),
+            ClientHandler::new(
+                endpoint_host_key_id(&first_config.host, first_config.port),
+                Some(first_id.clone()),
+                first_rf,
+            ),
         )
         .await
-        .map_err(|e| format!("跳板机 {} SSH握手失败: {}", first_config_clone.host, e))?;
-        authenticate_handle(&mut handle, &first_config_clone).await?;
+        .map_err(|e| format!("跳板机 {} SSH握手失败: {}", first_config.host, e))?;
+        authenticate_handle(&mut handle, first_config).await?;
         Ok::<_, String>(handle)
-    })?;
+    })
+    .await
+    .map_err(|_| format!("跳板机 {} 连接超时 ({}s)", first_config.host, timeout_secs))??;
 
-    // Step 3: For each subsequent hop, open direct-tcpip channel -> SSH handshake
-    let hops: Vec<&SshConfig> = jump_configs[1..]
+    let mut retained_handles = Vec::with_capacity(jump_configs.len());
+    let mut jump_endpoint_prefix: Vec<(String, u16)> =
+        vec![(first_config.host.clone(), first_config.port)];
+    let mut hops: Vec<(Option<&str>, &SshConfig)> = jump_configs[1..]
         .iter()
-        .chain(std::iter::once(target_config))
+        .map(|(id, cfg)| (Some(id.as_str()), cfg))
         .collect();
+    hops.push((Some(target_host_id), target_config));
 
-    for (i, hop_config) in hops.iter().enumerate() {
+    let mut final_remote_forwards: RemoteForwardTable = Arc::new(DashMap::new());
+    for (i, (hop_id, hop)) in hops.iter().enumerate() {
         let is_target = i == hops.len() - 1;
         let label = if is_target {
             "目标主机"
         } else {
             "跳板机"
         };
-        let hop = (*hop_config).clone();
-
-        current_handle = runtime.block_on(async move {
+        let scoped_key = scoped_host_key_id(&jump_endpoint_prefix, &hop.host, hop.port);
+        let hop_rf: RemoteForwardTable = Arc::new(DashMap::new());
+        let next_handle = tokio::time::timeout(timeout_dur, async {
             let channel = current_handle
                 .channel_open_direct_tcpip(&hop.host, hop.port as u32, "127.0.0.1", 0)
                 .await
@@ -665,24 +836,35 @@ fn connect_via_jump_handle_on_runtime(
                         label, hop.host, hop.port, e
                     )
                 })?;
-
             let stream = channel.into_stream();
             let ssh_config = build_ssh_client_config();
             let mut handle = client::connect_stream(
                 Arc::new(ssh_config),
                 stream,
-                ClientHandler::new(format!("{}:{}", hop.host, hop.port)),
+                ClientHandler::new(scoped_key, hop_id.map(str::to_string), Arc::clone(&hop_rf)),
             )
             .await
             .map_err(|e| format!("{} {}:{} SSH握手失败: {}", label, hop.host, hop.port, e))?;
-
-            authenticate_handle(&mut handle, &hop).await?;
-
+            authenticate_handle(&mut handle, hop).await?;
             Ok::<_, String>(handle)
-        })?;
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "{} {}:{} 连接超时 ({}s)",
+                label, hop.host, hop.port, timeout_secs
+            )
+        })??;
+
+        retained_handles.push(current_handle);
+        current_handle = next_handle;
+        jump_endpoint_prefix.push((hop.host.clone(), hop.port));
+        if is_target {
+            final_remote_forwards = hop_rf;
+        }
     }
 
-    Ok(current_handle)
+    Ok((current_handle, retained_handles, final_remote_forwards))
 }
 
 /// Authenticate an SSH handle using the given config.
@@ -737,40 +919,162 @@ pub async fn execute_command_on_shared_connection(
     read_command_output(&mut read_half, &write_half, start).await
 }
 
+enum SharedExecError {
+    /// 打开 SSH 会话通道前失败（命令尚未发送到服务端，可安全重连重试一次）
+    ChannelOpen(String),
+    /// 已发送 `exec` 或读取结果期间失败（非幂等命令绝不重连二次下发）
+    AfterExec(String),
+}
+
+impl SharedExecError {
+    fn into_message(self) -> String {
+        match self {
+            Self::ChannelOpen(m) | Self::AfterExec(m) => m,
+        }
+    }
+}
+
+pub async fn execute_command_on_shared_connection_with_timeout(
+    conn: &SharedSshConnection,
+    command: &str,
+    timeout_secs: u64,
+    start: std::time::Instant,
+) -> Result<ExecResult, String> {
+    execute_command_on_shared_connection_inner(
+        conn,
+        command,
+        timeout_secs,
+        Some(timeout_secs),
+        start,
+    )
+    .await
+    .map_err(SharedExecError::into_message)
+}
+
+async fn execute_command_on_shared_connection_inner(
+    conn: &SharedSshConnection,
+    command: &str,
+    connect_timeout_secs: u64,
+    exec_timeout_secs: Option<u64>,
+    start: std::time::Instant,
+) -> Result<ExecResult, SharedExecError> {
+    let timeout_dur = Duration::from_secs(connect_timeout_secs.max(1));
+    let (mut read_half, write_half) =
+        tokio::time::timeout(timeout_dur, conn.open_channel_split_async())
+            .await
+            .map_err(|_| {
+                SharedExecError::ChannelOpen(format!(
+                    "命令通道打开超时 ({}s)",
+                    connect_timeout_secs
+                ))
+            })?
+            .map_err(SharedExecError::ChannelOpen)?;
+
+    tokio::time::timeout(timeout_dur, write_half.exec(true, command))
+        .await
+        .map_err(|_| {
+            SharedExecError::AfterExec(format!("命令下发超时 ({}s)", connect_timeout_secs))
+        })?
+        .map_err(|e| SharedExecError::AfterExec(format!("exec failed: {}", e)))?;
+
+    let Some(exec_secs) = exec_timeout_secs else {
+        return read_command_output(&mut read_half, &write_half, start)
+            .await
+            .map_err(SharedExecError::AfterExec);
+    };
+
+    let exec_dur = Duration::from_secs(exec_secs.max(1));
+    let remaining = exec_dur.saturating_sub(start.elapsed());
+    let wait_dur = if remaining.is_zero() {
+        Duration::from_millis(1)
+    } else {
+        remaining
+    };
+    match tokio::time::timeout(
+        wait_dur,
+        read_command_output(&mut read_half, &write_half, start),
+    )
+    .await
+    {
+        Ok(res) => res.map_err(SharedExecError::AfterExec),
+        Err(_) => {
+            let _ = write_half.eof().await;
+            let _ = write_half.close().await;
+            Err(SharedExecError::AfterExec(format!(
+                "命令执行超时 ({}s)",
+                exec_secs
+            )))
+        }
+    }
+}
+
+/// 流式读取命令输出的最大内存缓冲限制（1 MiB），防止多并发大输出造成 OOM。
+const MAX_STREAM_OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
+
+fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
+    if chunk.is_empty() {
+        return;
+    }
+    if chunk.len() >= MAX_STREAM_OUTPUT_BUFFER_BYTES {
+        *truncated = true;
+        buf.clear();
+        buf.extend_from_slice(&chunk[chunk.len() - MAX_STREAM_OUTPUT_BUFFER_BYTES..]);
+        return;
+    }
+    let projected = buf.len() + chunk.len();
+    if projected > MAX_STREAM_OUTPUT_BUFFER_BYTES {
+        *truncated = true;
+        let drop_len = projected - MAX_STREAM_OUTPUT_BUFFER_BYTES;
+        buf.drain(..drop_len);
+    }
+    buf.extend_from_slice(chunk);
+}
+
 async fn read_command_output(
     read_half: &mut ChannelReadHalf,
     write_half: &ChannelWriteHalf<client::Msg>,
     start: std::time::Instant,
 ) -> Result<ExecResult, String> {
     let mut output = Vec::new();
+    let mut truncated = false;
     let mut exit_code = -1i32;
-    let mut exec_accepted = false;
+    let mut saw_exit_signal = false;
 
     while let Some(msg) = read_half.wait().await {
         match msg {
-            ChannelMsg::Data { data } => output.extend_from_slice(&data),
-            ChannelMsg::ExtendedData { data, .. } => output.extend_from_slice(&data),
+            ChannelMsg::Data { data } => {
+                append_bounded_tail(&mut output, &data, &mut truncated);
+            }
+            ChannelMsg::ExtendedData { data, .. } => {
+                append_bounded_tail(&mut output, &data, &mut truncated);
+            }
             ChannelMsg::ExitStatus { exit_status } => {
                 exit_code = exit_status as i32;
             }
             ChannelMsg::ExitSignal { signal_name, .. } => {
+                saw_exit_signal = true;
                 eprintln!("[SSH Exec] ExitSignal={:?}", signal_name);
             }
-            ChannelMsg::Success => {
-                exec_accepted = true;
-            }
-            ChannelMsg::Eof | ChannelMsg::Close => break,
+            ChannelMsg::Eof => {}
+            ChannelMsg::Close => break,
             _ => {}
         }
     }
 
     let duration_ms = start.elapsed().as_millis() as u64;
-
     let _ = write_half.eof().await;
 
+    let text = if truncated {
+        let mut s = String::from("...[输出已超流式上限截断，仅保留尾部内容]...\n");
+        s.push_str(&String::from_utf8_lossy(&output));
+        s
+    } else {
+        String::from_utf8_lossy(&output).to_string()
+    };
+
     Ok(ExecResult {
-        success: exit_code == 0 || (exit_code == -1 && (exec_accepted || !output.is_empty())),
-        output: String::from_utf8_lossy(&output).to_string(),
+        success: !saw_exit_signal && exit_code == 0,
+        output: text,
         exit_code,
         duration_ms,
     })
@@ -797,23 +1101,49 @@ pub enum ConnectionState {
     Reconnecting,
 }
 
+fn monotonic_epoch() -> Instant {
+    static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+    *EPOCH.get_or_init(Instant::now)
+}
+
+#[inline]
+fn monotonic_millis_now() -> u64 {
+    monotonic_epoch().elapsed().as_millis() as u64
+}
+
 struct ConnectionEntry {
+    host_id: String,
     connection: SharedSshConnection,
     state: Mutex<ConnectionState>,
-    last_activity: Mutex<Instant>,
+    /// 距离单调纪元的毫秒时间戳，无锁记录最近一次收发活动以消除数据热路径锁竞争。
+    last_activity_ms: std::sync::atomic::AtomicU64,
+    /// All host IDs along this transport route (target + jump hosts) for accurate cascade cleanup.
+    route_host_ids: Vec<String>,
 }
 
 impl ConnectionEntry {
-    fn new(connection: SharedSshConnection) -> Self {
+    fn new(host_id: String, connection: SharedSshConnection, route_host_ids: Vec<String>) -> Self {
         Self {
+            host_id,
             connection,
             state: Mutex::new(ConnectionState::Active),
-            last_activity: Mutex::new(Instant::now()),
+            last_activity_ms: std::sync::atomic::AtomicU64::new(monotonic_millis_now()),
+            route_host_ids,
         }
     }
 
+    #[inline]
     fn touch(&self) {
-        *self.last_activity.lock().unwrap_or_else(|e| e.into_inner()) = Instant::now();
+        self.last_activity_ms
+            .store(monotonic_millis_now(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    fn idle_duration(&self) -> Duration {
+        let last_ms = self
+            .last_activity_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Duration::from_millis(monotonic_millis_now().saturating_sub(last_ms))
     }
 }
 
@@ -822,13 +1152,13 @@ struct CachedSshConfig {
     stored_at: Instant,
 }
 
-fn jump_connection_key(host_id: &str, jump_configs: &[SshConfig]) -> String {
+fn jump_connection_key(host_id: &str, jump_configs: &[(String, SshConfig)]) -> String {
     format!(
         "{}:jump:{}",
         host_id,
         jump_configs
             .iter()
-            .map(|c| c.host.as_str())
+            .map(|(id, c)| format!("{}@{}:{}", id, c.host, c.port))
             .collect::<Vec<_>>()
             .join(",")
     )
@@ -837,11 +1167,11 @@ fn jump_connection_key(host_id: &str, jump_configs: &[SshConfig]) -> String {
 pub struct SshConnectionRegistry {
     connections: DashMap<String, ConnectionEntry>,
     config_cache: DashMap<String, CachedSshConfig>,
-    connection_locks: DashMap<String, Arc<Mutex<()>>>,
+    connection_locks: DashMap<String, Arc<tokio::sync::Mutex<()>>>,
     core: std::sync::OnceLock<ops_core::Core>,
     idle_timeout: Duration,
     config_cache_ttl: Duration,
-    shared_runtime: Arc<Runtime>,
+    shared_runtime: Handle,
 }
 
 impl Default for SshConnectionRegistry {
@@ -859,7 +1189,7 @@ impl SshConnectionRegistry {
             core: std::sync::OnceLock::new(),
             idle_timeout: Duration::from_secs(15 * 60),
             config_cache_ttl: Duration::from_secs(120),
-            shared_runtime: Arc::new(Runtime::new().expect("shared tokio runtime init failed")),
+            shared_runtime: ops_core::rt::handle(),
         }
     }
 
@@ -872,7 +1202,7 @@ impl SshConnectionRegistry {
             core: std::sync::OnceLock::new(),
             idle_timeout: Duration::from_secs(15 * 60),
             config_cache_ttl,
-            shared_runtime: Arc::new(Runtime::new().expect("shared tokio runtime init failed")),
+            shared_runtime: ops_core::rt::handle(),
         }
     }
 
@@ -945,90 +1275,88 @@ impl SshConnectionRegistry {
     }
 
     pub fn start_idle_reaper(registry: Arc<SshConnectionRegistry>) {
-        std::thread::spawn(move || loop {
-            std::thread::sleep(Duration::from_secs(30));
-            registry.reap_and_health_check();
+        // Hold only a Weak reference so dropping Ctx/Registry lets the reaper task terminate cleanly.
+        let weak: Weak<SshConnectionRegistry> = Arc::downgrade(&registry);
+        drop(registry);
+        ops_core::rt::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(30));
+            ticker.tick().await; // skip immediate first tick
+            loop {
+                ticker.tick().await;
+                let Some(registry) = weak.upgrade() else {
+                    break;
+                };
+                registry.reap_and_health_check_async().await;
+            }
         });
     }
 
-    /// 合并 idle 回收与健康检查：
-    /// 1. 检查 is_dead() → 标记 LinkDown + 移除（静默断连回收）
-    /// 2. 对非 idle 超时连接做 health_probe → 检测 TCP 层已断但 russh 未感知的场景
-    /// 3. idle 超时 → 正常回收
-    fn reap_and_health_check(&self) {
+    /// Async idle reaper + health check; never holds DashMap guards across `.await`.
+    async fn reap_and_health_check_async(&self) {
         let now = Instant::now();
+        // 清理过期的明文凭据缓存，避免不再访问主机的敏感配置长期滞留内存
+        self.config_cache.retain(|_, cached| {
+            now.saturating_duration_since(cached.stored_at) <= self.config_cache_ttl
+        });
+
         let keys: Vec<String> = self.connections.iter().map(|r| r.key().clone()).collect();
         for key in keys {
-            if let Some(entry) = self.connections.get(&key) {
-                // 第一关：is_dead() 检查——快速发现 russh 已标记 closed 的连接
-                if entry.connection.is_dead() {
-                    let state = *entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    drop(entry);
-                    eprintln!(
-                        "[SSH Registry] Dead connection detected for {}, state={:?}",
-                        key, state
-                    );
-                    self.connections.remove(&key);
-                    self.emit_connection_status(&key, ConnectionState::LinkDown);
-                    continue;
+            let snapshot = self.connections.get(&key).map(|entry| {
+                let target_host_id = entry.host_id.clone();
+                let conn = entry.connection.clone();
+                let state = *entry.state.lock().unwrap_or_else(|e| e.into_inner());
+                let idle_duration = entry.idle_duration();
+                (target_host_id, conn, state, idle_duration)
+            });
+            let Some((target_host_id, conn, state, idle_duration)) = snapshot else {
+                continue;
+            };
+
+            if conn.is_dead() {
+                eprintln!(
+                    "[SSH Registry] Dead connection detected for {}, state={:?}",
+                    key, state
+                );
+                self.remove_if_same(&key, &conn);
+                self.prune_lock_if_idle(&key);
+                self.emit_connection_status(&target_host_id, ConnectionState::LinkDown);
+                continue;
+            }
+
+            if state != ConnectionState::Active {
+                continue;
+            }
+
+            if idle_duration > self.idle_timeout {
+                self.remove_if_same(&key, &conn);
+                self.prune_lock_if_idle(&key);
+                eprintln!(
+                    "[SSH Registry] Idle timeout for {} (idle {:.0}s)",
+                    key,
+                    idle_duration.as_secs_f64()
+                );
+                self.emit_connection_status(&target_host_id, ConnectionState::Idle);
+                continue;
+            }
+
+            if idle_duration > Duration::from_secs(60) && !conn.health_probe_async().await {
+                eprintln!(
+                    "[SSH Registry] Health probe failed for {} (idle {:.0}s), marking dead",
+                    key,
+                    idle_duration.as_secs_f64()
+                );
+                if let Some(e) = self.connections.get(&key) {
+                    *e.state.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionState::LinkDown;
                 }
-
-                let last = *entry
-                    .last_activity
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                let idle_duration = now.duration_since(last);
-
-                let is_active = {
-                    let s = entry.state.lock().unwrap_or_else(|e| e.into_inner());
-                    *s == ConnectionState::Active
-                };
-                drop(entry);
-
-                if !is_active {
-                    // 非 Active 状态（Connecting/LinkDown/Reconnecting）不做 idle 回收
-                    continue;
-                }
-
-                // 第二关：idle 超时回收
-                if idle_duration > self.idle_timeout {
-                    self.connections.remove(&key);
-                    eprintln!(
-                        "[SSH Registry] Idle timeout for {} (idle {:.0}s)",
-                        key,
-                        idle_duration.as_secs_f64()
-                    );
-                    self.emit_connection_status(&key, ConnectionState::Idle);
-                    continue;
-                }
-
-                // 第三关：对空闲超过 60 秒但未达 idle_timeout 的连接做主动 probe
-                // 这能捕获 TCP 已断但 russh keepalive 尚未感知的"半死"连接
-                if idle_duration > Duration::from_secs(60) {
-                    let probe_key = key.clone();
-                    let probe_ok = {
-                        if let Some(e) = self.connections.get(&probe_key) {
-                            e.connection.health_probe()
-                        } else {
-                            continue;
-                        }
-                    };
-                    if !probe_ok {
-                        eprintln!(
-                            "[SSH Registry] Health probe failed for {} (idle {:.0}s), marking dead",
-                            key,
-                            idle_duration.as_secs_f64()
-                        );
-                        if let Some(e) = self.connections.get(&key) {
-                            *e.state.lock().unwrap_or_else(|e| e.into_inner()) =
-                                ConnectionState::LinkDown;
-                        }
-                        self.connections.remove(&key);
-                        self.emit_connection_status(&key, ConnectionState::LinkDown);
-                    }
-                }
+                self.remove_if_same(&key, &conn);
+                self.prune_lock_if_idle(&key);
+                self.emit_connection_status(&target_host_id, ConnectionState::LinkDown);
             }
         }
+
+        // 兜底回收所有不再持有的空闲连接锁
+        self.connection_locks
+            .retain(|_, lock| !(Arc::strong_count(lock) == 1 && lock.try_lock().is_ok()));
     }
 
     pub fn execute(
@@ -1038,18 +1366,140 @@ impl SshConnectionRegistry {
         command: &str,
         timeout_secs: u64,
     ) -> Result<String, String> {
-        let conn = self.get_or_connect(host_id, config, timeout_secs)?;
-        match Self::execute_on_shared(&conn, command) {
-            Ok(result) => Ok(result.output),
+        let result = self
+            .shared_runtime
+            .block_on(self.execute_with_result_inner(
+                host_id,
+                config,
+                &[],
+                command,
+                timeout_secs,
+                Some(timeout_secs),
+            ))?;
+        Ok(result.output)
+    }
+
+    pub fn execute_with_jump(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<String, String> {
+        let result = self
+            .shared_runtime
+            .block_on(self.execute_with_result_inner(
+                host_id,
+                config,
+                jump_configs,
+                command,
+                timeout_secs,
+                Some(timeout_secs),
+            ))?;
+        Ok(result.output)
+    }
+
+    pub async fn execute_with_result_async(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        command: &str,
+        timeout_secs: u64,
+    ) -> Result<ExecResult, String> {
+        self.execute_with_result_inner(host_id, config, jump_configs, command, timeout_secs, None)
+            .await
+    }
+
+    async fn execute_with_result_inner(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        command: &str,
+        timeout_secs: u64,
+        exec_timeout_secs: Option<u64>,
+    ) -> Result<ExecResult, String> {
+        let start = Instant::now();
+        let conn = if jump_configs.is_empty() {
+            self.get_or_connect_async(host_id, config, timeout_secs)
+                .await?
+        } else {
+            self.get_shared_connection_via_jump_async(host_id, config, jump_configs, timeout_secs)
+                .await?
+        };
+        match execute_command_on_shared_connection_inner(
+            &conn,
+            command,
+            timeout_secs,
+            exec_timeout_secs,
+            start,
+        )
+        .await
+        {
+            Ok(result) => Ok(result),
+            Err(SharedExecError::AfterExec(err)) => {
+                // 命令已发送 exec（或随后读取阶段失败），绝不重连二次下发非幂等命令
+                Err(err)
+            }
+            Err(SharedExecError::ChannelOpen(err)) => {
+                eprintln!(
+                    "[SSH Registry] Shared connection failed for {} before exec (opening channel): {}; reconnecting once",
+                    host_id, err
+                );
+                let pool_key = if jump_configs.is_empty() {
+                    host_id.to_string()
+                } else {
+                    jump_connection_key(host_id, jump_configs)
+                };
+                self.remove_if_same(&pool_key, &conn);
+                let conn = if jump_configs.is_empty() {
+                    self.reconnect_and_store_async(host_id, config, timeout_secs)
+                        .await?
+                } else {
+                    self.get_shared_connection_via_jump_async(
+                        host_id,
+                        config,
+                        jump_configs,
+                        timeout_secs,
+                    )
+                    .await?
+                };
+                execute_command_on_shared_connection_inner(
+                    &conn,
+                    command,
+                    timeout_secs,
+                    exec_timeout_secs,
+                    Instant::now(),
+                )
+                .await
+                .map_err(SharedExecError::into_message)
+            }
+        }
+    }
+
+    pub async fn open_sftp_session_async(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        timeout_secs: u64,
+    ) -> Result<PooledSftpSession, String> {
+        let conn = self
+            .get_or_connect_async(host_id, config, timeout_secs)
+            .await?;
+        match Self::open_sftp_on_shared_async(conn.clone()).await {
+            Ok(session) => Ok(session),
             Err(err) => {
                 eprintln!(
-                    "[SSH Registry] Shared connection failed for {} during exec: {}; reconnecting once",
+                    "[SSH Registry] Failed to open SFTP on shared connection for {}: {}; reconnecting once",
                     host_id, err
                 );
                 self.remove_if_same(host_id, &conn);
-                let conn = self.reconnect_and_store(host_id, config, timeout_secs)?;
-                let result = Self::execute_on_shared(&conn, command)?;
-                Ok(result.output)
+                let conn = self
+                    .reconnect_and_store_async(host_id, config, timeout_secs)
+                    .await?;
+                Self::open_sftp_on_shared_async(conn).await
             }
         }
     }
@@ -1060,17 +1510,35 @@ impl SshConnectionRegistry {
         config: &SshConfig,
         timeout_secs: u64,
     ) -> Result<PooledSftpSession, String> {
-        let conn = self.get_or_connect(host_id, config, timeout_secs)?;
-        match Self::open_sftp_on_shared(conn.clone()) {
-            Ok(session) => Ok(session),
+        self.shared_runtime
+            .block_on(self.open_sftp_session_async(host_id, config, timeout_secs))
+    }
+
+    pub async fn open_terminal_channel_async(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        timeout_secs: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PooledTerminalChannel, String> {
+        let conn = self
+            .get_or_connect_async(host_id, config, timeout_secs)
+            .await?;
+        match Self::open_terminal_on_shared_async(conn.clone(), host_id.to_string(), cols, rows)
+            .await
+        {
+            Ok(channel) => Ok(channel),
             Err(err) => {
                 eprintln!(
-                    "[SSH Registry] Failed to open SFTP on shared connection for {}: {}; reconnecting once",
+                    "[SSH Registry] Failed to open terminal on shared connection for {}: {}; reconnecting once",
                     host_id, err
                 );
                 self.remove_if_same(host_id, &conn);
-                let conn = self.reconnect_and_store(host_id, config, timeout_secs)?;
-                Self::open_sftp_on_shared(conn)
+                let conn = self
+                    .reconnect_and_store_async(host_id, config, timeout_secs)
+                    .await?;
+                Self::open_terminal_on_shared_async(conn, host_id.to_string(), cols, rows).await
             }
         }
     }
@@ -1083,47 +1551,89 @@ impl SshConnectionRegistry {
         cols: u16,
         rows: u16,
     ) -> Result<PooledTerminalChannel, String> {
-        let conn = self.get_or_connect(host_id, config, timeout_secs)?;
-        match Self::open_terminal_on_shared(conn.clone(), host_id.to_string(), cols, rows) {
-            Ok(channel) => Ok(channel),
+        self.shared_runtime
+            .block_on(self.open_terminal_channel_async(host_id, config, timeout_secs, cols, rows))
+    }
+
+    pub async fn open_sftp_session_via_jump_async(
+        &self,
+        host_id: &str,
+        target_config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        timeout_secs: u64,
+    ) -> Result<PooledSftpSession, String> {
+        if jump_configs.is_empty() {
+            return self
+                .open_sftp_session_async(host_id, target_config, timeout_secs)
+                .await;
+        }
+        let pool_key = jump_connection_key(host_id, jump_configs);
+        let conn = self
+            .get_shared_connection_via_jump_async(
+                host_id,
+                target_config,
+                jump_configs,
+                timeout_secs,
+            )
+            .await?;
+        match Self::open_sftp_on_shared_async(conn.clone()).await {
+            Ok(session) => Ok(session),
             Err(err) => {
                 eprintln!(
-                    "[SSH Registry] Failed to open terminal on shared connection for {}: {}; reconnecting once",
+                    "[SSH Registry] Failed to open SFTP via jump for {}: {}; reconnecting once",
                     host_id, err
                 );
-                self.remove_if_same(host_id, &conn);
-                let conn = self.reconnect_and_store(host_id, config, timeout_secs)?;
-                Self::open_terminal_on_shared(conn, host_id.to_string(), cols, rows)
+                self.remove_if_same(&pool_key, &conn);
+                let conn = self
+                    .get_shared_connection_via_jump_async(
+                        host_id,
+                        target_config,
+                        jump_configs,
+                        timeout_secs,
+                    )
+                    .await?;
+                Self::open_sftp_on_shared_async(conn).await
             }
         }
     }
 
-    fn execute_on_shared(conn: &SharedSshConnection, command: &str) -> Result<ExecResult, String> {
-        let start = std::time::Instant::now();
-        let opener = conn.clone();
-        conn.block_on(
-            async move { execute_command_on_shared_connection(&opener, command, start).await },
-        )
+    pub fn open_sftp_session_via_jump(
+        &self,
+        host_id: &str,
+        target_config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        timeout_secs: u64,
+    ) -> Result<PooledSftpSession, String> {
+        self.shared_runtime
+            .block_on(self.open_sftp_session_via_jump_async(
+                host_id,
+                target_config,
+                jump_configs,
+                timeout_secs,
+            ))
     }
 
-    fn open_sftp_on_shared(conn: SharedSshConnection) -> Result<PooledSftpSession, String> {
-        let opener = conn.clone();
-        let sftp = conn.block_on(async move { opener.open_sftp_session().await })?;
+    async fn open_sftp_on_shared_async(
+        conn: SharedSshConnection,
+    ) -> Result<PooledSftpSession, String> {
+        let sftp = tokio::time::timeout(Duration::from_secs(30), conn.open_sftp_session())
+            .await
+            .map_err(|_| "打开 SFTP 会话超时 (30s)".to_string())??;
         Ok(PooledSftpSession {
             sftp,
             lease: SharedSshChannelLease { connection: conn },
         })
     }
 
-    fn open_terminal_on_shared(
+    async fn open_terminal_on_shared_async(
         conn: SharedSshConnection,
         connection_key: String,
         cols: u16,
         rows: u16,
     ) -> Result<PooledTerminalChannel, String> {
-        let opener = conn.clone();
-        let (read_half, write_half) = conn.block_on(async move {
-            let (read_half, write_half) = opener.open_channel_split_async().await?;
+        let timeout_dur = Duration::from_secs(30);
+        let (read_half, write_half) = tokio::time::timeout(timeout_dur, async {
+            let (read_half, write_half) = conn.open_channel_split_async().await?;
             write_half
                 .request_pty(false, "xterm-256color", cols as u32, rows as u32, 0, 0, &[])
                 .await
@@ -1136,8 +1646,9 @@ impl SshConnectionRegistry {
                 format!("shell failed: {}", e)
             })?;
             Ok::<_, String>((read_half, write_half))
-        })?;
-
+        })
+        .await
+        .map_err(|_| "打开远程终端通道超时 (30s)".to_string())??;
         Ok(PooledTerminalChannel {
             read_half,
             write_half,
@@ -1146,73 +1657,88 @@ impl SshConnectionRegistry {
         })
     }
 
+    pub async fn get_shared_connection_async(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        timeout_secs: u64,
+    ) -> Result<SharedSshConnection, String> {
+        self.get_or_connect_async(host_id, config, timeout_secs)
+            .await
+    }
+
     pub fn get_shared_connection(
         &self,
         host_id: &str,
         config: &SshConfig,
         timeout_secs: u64,
     ) -> Result<SharedSshConnection, String> {
-        self.get_or_connect(host_id, config, timeout_secs)
+        self.shared_runtime
+            .block_on(self.get_or_connect_async(host_id, config, timeout_secs))
     }
 
-    fn host_lock(&self, host_id: &str) -> Arc<Mutex<()>> {
+    fn host_lock(&self, key: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.connection_locks
-            .entry(host_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .entry(key.to_string())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
             .clone()
     }
 
-    fn get_or_connect(
+    async fn get_or_connect_async(
         &self,
         host_id: &str,
         config: &SshConfig,
         timeout_secs: u64,
     ) -> Result<SharedSshConnection, String> {
-        if let Some(conn) = self.get_existing(host_id) {
+        if let Some(conn) = self.get_existing_async(host_id).await {
             return Ok(conn);
         }
 
         let host_lock = self.host_lock(host_id);
-        let _host_guard = host_lock.lock().map_err(|e| e.to_string())?;
+        let _host_guard = host_lock.lock().await;
 
-        if let Some(conn) = self.get_existing(host_id) {
+        if let Some(conn) = self.get_existing_async(host_id).await {
+            drop(_host_guard);
+            self.prune_lock_if_idle(host_id);
             return Ok(conn);
         }
 
-        self.connect_and_store_locked(host_id, config, timeout_secs)
+        let res = self
+            .connect_and_store_locked_async(host_id, config, timeout_secs)
+            .await;
+        drop(_host_guard);
+        self.prune_lock_if_idle(host_id);
+        res
     }
 
-    fn get_existing(&self, host_id: &str) -> Option<SharedSshConnection> {
-        let entry = self.connections.get(host_id)?;
-        // 使用 is_dead() 替代 is_closed()，能覆盖锁竞争场景
-        if entry.connection.is_dead() {
-            drop(entry);
-            self.connections
-                .remove_if(host_id, |_, e| e.connection.is_dead());
-            eprintln!(
-                "[SSH Registry] Dropping dead shared connection for {}",
-                host_id
-            );
+    async fn get_existing_async(&self, key: &str) -> Option<SharedSshConnection> {
+        let snapshot = self.connections.get(key).map(|entry| {
+            let target_host_id = entry.host_id.clone();
+            let conn = entry.connection.clone();
+            let idle_duration = entry.idle_duration();
+            (target_host_id, conn, idle_duration)
+        });
+        let (target_host_id, conn, idle_duration) = snapshot?;
+
+        if conn.is_dead() {
+            self.remove_if_same(key, &conn);
+            self.prune_lock_if_idle(key);
+            eprintln!("[SSH Registry] Dropping dead shared connection for {}", key);
             return None;
         }
-        // 对空闲超过 30 秒的连接做轻量 probe，确保不在取用时拿到半死连接
-        let last = *entry
-            .last_activity
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if last.elapsed() > Duration::from_secs(30) && !entry.connection.health_probe() {
-            drop(entry);
-            self.connections.remove(host_id);
+
+        if idle_duration > Duration::from_secs(30) && !conn.health_probe_async().await {
+            self.remove_if_same(key, &conn);
+            self.prune_lock_if_idle(key);
             eprintln!(
                 "[SSH Registry] Health probe failed on get_existing for {}, removing",
-                host_id
+                key
             );
-            self.emit_connection_status(host_id, ConnectionState::LinkDown);
+            self.emit_connection_status(&target_host_id, ConnectionState::LinkDown);
             return None;
         }
-        drop(entry);
-        // 重新获取 entry 来 touch（前面可能已经 drop）
-        if let Some(e) = self.connections.get(host_id) {
+
+        if let Some(e) = self.connections.get(key) {
             e.touch();
             Some(e.connection.clone())
         } else {
@@ -1220,23 +1746,30 @@ impl SshConnectionRegistry {
         }
     }
 
-    fn reconnect_and_store(
+    async fn reconnect_and_store_async(
         &self,
         host_id: &str,
         config: &SshConfig,
         timeout_secs: u64,
     ) -> Result<SharedSshConnection, String> {
         let host_lock = self.host_lock(host_id);
-        let _host_guard = host_lock.lock().map_err(|e| e.to_string())?;
+        let _host_guard = host_lock.lock().await;
 
-        if let Some(conn) = self.get_existing(host_id) {
+        if let Some(conn) = self.get_existing_async(host_id).await {
+            drop(_host_guard);
+            self.prune_lock_if_idle(host_id);
             return Ok(conn);
         }
 
-        self.connect_and_store_locked(host_id, config, timeout_secs)
+        let res = self
+            .connect_and_store_locked_async(host_id, config, timeout_secs)
+            .await;
+        drop(_host_guard);
+        self.prune_lock_if_idle(host_id);
+        res
     }
 
-    fn connect_and_store_locked(
+    async fn connect_and_store_locked_async(
         &self,
         host_id: &str,
         config: &SshConfig,
@@ -1250,9 +1783,14 @@ impl SshConnectionRegistry {
             ),
         );
 
-        match connect_handle_on_runtime(&self.shared_runtime, host_id, config, timeout_secs) {
-            Ok(handle) => {
-                let shared = SharedSshConnection::from_parts(self.shared_runtime.clone(), handle);
+        match connect_handle_async(host_id, config, timeout_secs).await {
+            Ok((handle, remote_forwards)) => {
+                let shared = SharedSshConnection::from_parts(
+                    self.shared_runtime.clone(),
+                    handle,
+                    Vec::new(),
+                    remote_forwards,
+                );
 
                 if let Some(existing) = self.connections.get(host_id) {
                     if !existing.connection.is_closed() {
@@ -1260,8 +1798,14 @@ impl SshConnectionRegistry {
                     }
                 }
 
-                self.connections
-                    .insert(host_id.to_string(), ConnectionEntry::new(shared.clone()));
+                self.connections.insert(
+                    host_id.to_string(),
+                    ConnectionEntry::new(
+                        host_id.to_string(),
+                        shared.clone(),
+                        vec![host_id.to_string()],
+                    ),
+                );
 
                 self.log(
                     "success",
@@ -1277,13 +1821,49 @@ impl SshConnectionRegistry {
         }
     }
 
-    fn remove_if_same(&self, host_id: &str, conn: &SharedSshConnection) {
+    fn remove_if_same(&self, key: &str, conn: &SharedSshConnection) {
         self.connections
-            .remove_if(host_id, |_, entry| entry.connection.same_transport(conn));
+            .remove_if(key, |_, entry| entry.connection.same_transport(conn));
+    }
+
+    fn prune_lock_if_idle(&self, key: &str) {
+        self.connection_locks.remove_if(key, |_, lock| {
+            Arc::strong_count(lock) == 1 && lock.try_lock().is_ok()
+        });
     }
 
     pub fn remove_connection(&self, host_id: &str) -> bool {
-        self.connections.remove(host_id).is_some()
+        let removed = self.connections.remove(host_id).is_some();
+        self.prune_lock_if_idle(host_id);
+        removed
+    }
+
+    /// Remove the direct connection for `host_id` AND every jump connection that either targets
+    /// `host_id` or routes through `host_id`. Returns all removed pool keys.
+    pub fn remove_connections_for_host(&self, host_id: &str) -> Vec<String> {
+        let keys: Vec<String> = self
+            .connections
+            .iter()
+            .filter_map(|entry| {
+                let key = entry.key();
+                if key == host_id
+                    || entry.route_host_ids.iter().any(|id| id == host_id)
+                    || key.starts_with(&format!("{}:jump:", host_id))
+                {
+                    Some(key.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut removed = Vec::new();
+        for key in keys {
+            if self.connections.remove(&key).is_some() {
+                removed.push(key.clone());
+            }
+            self.prune_lock_if_idle(&key);
+        }
+        removed
     }
 
     pub fn touch_connection(&self, host_id: &str) -> bool {
@@ -1294,76 +1874,138 @@ impl SshConnectionRegistry {
         true
     }
 
-    pub fn get_shared_connection_via_jump(
+    pub async fn get_shared_connection_via_jump_async(
         &self,
         host_id: &str,
         target_config: &SshConfig,
-        jump_configs: &[SshConfig],
+        jump_configs: &[(String, SshConfig)],
         timeout_secs: u64,
     ) -> Result<SharedSshConnection, String> {
         if jump_configs.is_empty() {
-            return self.get_or_connect(host_id, target_config, timeout_secs);
+            return self
+                .get_or_connect_async(host_id, target_config, timeout_secs)
+                .await;
         }
 
         let pool_key = jump_connection_key(host_id, jump_configs);
 
-        if let Some(conn) = self.get_existing(&pool_key) {
+        if let Some(conn) = self.get_existing_async(&pool_key).await {
             return Ok(conn);
         }
 
         let host_lock = self.host_lock(&pool_key);
-        let _host_guard = host_lock.lock().map_err(|e| e.to_string())?;
+        let _host_guard = host_lock.lock().await;
 
-        if let Some(conn) = self.get_existing(&pool_key) {
+        if let Some(conn) = self.get_existing_async(&pool_key).await {
+            drop(_host_guard);
+            self.prune_lock_if_idle(&pool_key);
             return Ok(conn);
         }
 
-        let handle = connect_via_jump_handle_on_runtime(
-            &self.shared_runtime,
-            target_config,
-            jump_configs,
-            timeout_secs,
-        )?;
-        let shared = SharedSshConnection::from_parts(self.shared_runtime.clone(), handle);
+        let res =
+            connect_via_jump_handle_async(host_id, target_config, jump_configs, timeout_secs).await;
+        match res {
+            Ok((handle, jump_handles, remote_forwards)) => {
+                let shared = SharedSshConnection::from_parts(
+                    self.shared_runtime.clone(),
+                    handle,
+                    jump_handles,
+                    remote_forwards,
+                );
+                let mut route_host_ids: Vec<String> =
+                    jump_configs.iter().map(|(id, _)| id.clone()).collect();
+                route_host_ids.push(host_id.to_string());
 
-        self.connections
-            .insert(pool_key, ConnectionEntry::new(shared.clone()));
-        Ok(shared)
+                self.connections.insert(
+                    pool_key.clone(),
+                    ConnectionEntry::new(host_id.to_string(), shared.clone(), route_host_ids),
+                );
+                drop(_host_guard);
+                self.prune_lock_if_idle(&pool_key);
+                Ok(shared)
+            }
+            Err(err) => {
+                drop(_host_guard);
+                self.prune_lock_if_idle(&pool_key);
+                Err(err)
+            }
+        }
     }
 
-    pub fn open_terminal_channel_via_jump(
+    pub fn get_shared_connection_via_jump(
         &self,
         host_id: &str,
         target_config: &SshConfig,
-        jump_configs: &[SshConfig],
+        jump_configs: &[(String, SshConfig)],
+        timeout_secs: u64,
+    ) -> Result<SharedSshConnection, String> {
+        self.shared_runtime
+            .block_on(self.get_shared_connection_via_jump_async(
+                host_id,
+                target_config,
+                jump_configs,
+                timeout_secs,
+            ))
+    }
+
+    pub async fn open_terminal_channel_via_jump_async(
+        &self,
+        host_id: &str,
+        target_config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
         timeout_secs: u64,
         cols: u16,
         rows: u16,
     ) -> Result<PooledTerminalChannel, String> {
         let pool_key = jump_connection_key(host_id, jump_configs);
-        let conn = self.get_shared_connection_via_jump(
-            host_id,
-            target_config,
-            jump_configs,
-            timeout_secs,
-        )?;
-        match Self::open_terminal_on_shared(conn.clone(), pool_key.clone(), cols, rows) {
+        let conn = self
+            .get_shared_connection_via_jump_async(
+                host_id,
+                target_config,
+                jump_configs,
+                timeout_secs,
+            )
+            .await?;
+        match Self::open_terminal_on_shared_async(conn.clone(), pool_key.clone(), cols, rows).await
+        {
             Ok(channel) => Ok(channel),
             Err(err) => {
                 eprintln!(
                     "[SSH Registry] Failed to open terminal via jump for {}: {}; reconnecting once",
                     host_id, err
                 );
-                self.connections.remove(&pool_key);
-                let conn = self.get_shared_connection_via_jump(
-                    host_id,
-                    target_config,
-                    jump_configs,
-                    timeout_secs,
-                )?;
-                Self::open_terminal_on_shared(conn, pool_key, cols, rows)
+                self.remove_if_same(&pool_key, &conn);
+                let conn = self
+                    .get_shared_connection_via_jump_async(
+                        host_id,
+                        target_config,
+                        jump_configs,
+                        timeout_secs,
+                    )
+                    .await?;
+                Self::open_terminal_on_shared_async(conn, pool_key, cols, rows).await
             }
         }
+    }
+
+    pub fn open_terminal_channel_via_jump(
+        &self,
+        host_id: &str,
+        target_config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        timeout_secs: u64,
+        cols: u16,
+        rows: u16,
+    ) -> Result<PooledTerminalChannel, String> {
+        self.shared_runtime
+            .block_on(self.open_terminal_channel_via_jump_async(
+                host_id,
+                target_config,
+                jump_configs,
+                timeout_secs,
+                cols,
+                rows,
+            ))
     }
 
     #[allow(dead_code)]
@@ -1375,30 +2017,25 @@ impl SshConnectionRegistry {
 
     #[allow(dead_code)]
     pub fn mark_link_down(&self, host_id: &str) {
-        if let Some(entry) = self.connections.get(host_id) {
-            *entry.state.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionState::LinkDown;
-            self.emit_connection_status(host_id, ConnectionState::LinkDown);
-        }
-        // Cascade: mark all downstream connections that route through this host as LinkDown
-        let downstream_keys: Vec<String> = self
+        let affected_keys: Vec<String> = self
             .connections
             .iter()
             .filter_map(|r| {
                 let key = r.key();
-                // Jump connection keys are formatted as "{host_id}:jump:{jump1,jump2,...}"
-                if let Some(idx) = key.find(":jump:") {
-                    let jump_part = &key[idx + 6..];
-                    if jump_part.split(',').any(|j| j == host_id) {
-                        return Some(key.clone());
-                    }
+                if key == host_id || r.route_host_ids.iter().any(|id| id == host_id) {
+                    Some(key.clone())
+                } else {
+                    None
                 }
-                None
             })
             .collect();
-        for key in downstream_keys {
+        let mut notified_hosts = std::collections::HashSet::new();
+        for key in affected_keys {
             if let Some(entry) = self.connections.get(&key) {
                 *entry.state.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionState::LinkDown;
-                self.emit_connection_status(&key, ConnectionState::LinkDown);
+                if notified_hosts.insert(entry.host_id.clone()) {
+                    self.emit_connection_status(&entry.host_id, ConnectionState::LinkDown);
+                }
             }
         }
     }
@@ -1466,5 +2103,20 @@ mod tests {
         registry.remember_config("host-2", &config);
         registry.forget_config("host-2");
         assert!(registry.cached_config("host-2").is_none());
+    }
+
+    #[test]
+    fn default_ssh_config_excludes_weak_sha1_and_cbc_algorithms() {
+        let cfg = super::build_ssh_client_config();
+        assert!(!cfg.preferred.kex.contains(&russh::kex::DH_G14_SHA1));
+        assert!(!cfg.preferred.kex.contains(&russh::kex::DH_GEX_SHA1));
+        assert!(!cfg
+            .preferred
+            .key
+            .contains(&russh::keys::ssh_key::Algorithm::Rsa { hash: None }));
+        assert!(!cfg.preferred.cipher.contains(&russh::cipher::AES_256_CBC));
+        assert!(!cfg.preferred.cipher.contains(&russh::cipher::AES_128_CBC));
+        assert!(!cfg.preferred.mac.contains(&russh::mac::HMAC_SHA1));
+        assert!(!cfg.preferred.mac.contains(&russh::mac::HMAC_SHA1_ETM));
     }
 }

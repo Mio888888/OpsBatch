@@ -6,7 +6,7 @@ pub fn is_ssh_authentication_failure(message: Option<&str>) -> bool {
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| {
         Regex::new(r"(?i)认证被拒绝|authentication (?:failed|failure|refused)|permission denied")
-            .unwrap()
+            .expect("valid static auth failure regex")
     });
     message.is_some_and(|m| re.is_match(m))
 }

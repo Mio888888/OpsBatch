@@ -9,10 +9,13 @@ set -e
 
 cd "$ROOT"
 # shellcheck disable=SC2086
-cargo build --release -p opsbatch $FEATURE_ARGS
+cargo build --release --locked -p opsbatch $FEATURE_ARGS
 BIN="$ROOT/target/release/opsbatch"
 
-APPDIR="$(mktemp -d)/OpsBatch.AppDir"
+APP_TMP="$(mktemp -d)"
+PKG_TMP=""
+trap 'rm -rf "${APP_TMP:-}" "${PKG_TMP:-}"' EXIT
+APPDIR="$APP_TMP/OpsBatch.AppDir"
 mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/512x512/apps"
 cp "$BIN" "$APPDIR/usr/bin/opsbatch"
 cp "$ROOT/packaging/linux/opsbatch.desktop" "$APPDIR/opsbatch.desktop"
@@ -95,7 +98,8 @@ fi
 
 if command -v dpkg-deb >/dev/null 2>&1; then
   case "$ARCH" in aarch64) DEB_ARCH=arm64 ;; *) DEB_ARCH=amd64 ;; esac
-  PKG="$(mktemp -d)/pkg"
+  PKG_TMP="$(mktemp -d)"
+  PKG="$PKG_TMP/pkg"
   mkdir -p "$PKG/DEBIAN" "$PKG/usr/bin" "$PKG/usr/share/applications" "$PKG/usr/share/icons/hicolor/512x512/apps"
   cp "$BIN" "$PKG/usr/bin/opsbatch"
   cp "$ROOT/packaging/linux/opsbatch.desktop" "$PKG/usr/share/applications/opsbatch.desktop"
@@ -107,7 +111,7 @@ Section: admin
 Priority: optional
 Architecture: $DEB_ARCH
 Maintainer: mio
-Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libvulkan1, libfontconfig1, libasound2 | libasound2t64, libayatana-appindicator3-1 | libappindicator3-1
+Depends: libc6, libgtk-3-0 | libgtk-3-0t64, libxkbcommon0, libxkbcommon-x11-0, libwayland-client0, libwayland-cursor0, libwayland-egl1, libxdo3, libvulkan1, libfontconfig1, libasound2 | libasound2t64, libayatana-appindicator3-1 | libappindicator3-1
 Description: OpsBatch - batch operations workbench
  SSH terminals, RDP/VNC, batch commands, script libraries, file transfer and workflows in one desktop app.
 CTL

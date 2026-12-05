@@ -3,7 +3,7 @@ use ops_core::security::clamp_rag_limit;
 use regex::Regex;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::LazyLock;
 
 static WORD_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[a-zA-Z0-9]+").unwrap());
@@ -64,10 +64,61 @@ fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
 
     let chunk_size = 800;
 
+    let mut in_fence: Option<(char, usize)> = None;
     for line in text.lines() {
+        let trimmed = line.trim_start();
+        if let Some((fence_ch, fence_len)) = in_fence {
+            current_content.push_str(line);
+            current_content.push('\n');
+            let close_len = trimmed.bytes().take_while(|&b| b == fence_ch as u8).count();
+            if close_len >= fence_len && trimmed[close_len..].trim().is_empty() {
+                in_fence = None;
+            }
+            if current_content.len() >= chunk_size {
+                chunks.push(DocumentChunk {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    collection_id: collection_id.to_string(),
+                    content: current_content.trim().to_string(),
+                    heading: current_heading.clone(),
+                    heading_level: current_level,
+                    position,
+                });
+                position += 1;
+                current_content.clear();
+            }
+            continue;
+        }
+        let open_ch = if trimmed.starts_with("```") {
+            Some('`')
+        } else if trimmed.starts_with("~~~") {
+            Some('~')
+        } else {
+            None
+        };
+        if let Some(fence_ch) = open_ch {
+            let fence_len = trimmed.bytes().take_while(|&b| b == fence_ch as u8).count();
+            if fence_len >= 3 && (fence_ch != '`' || !trimmed[fence_len..].contains('`')) {
+                in_fence = Some((fence_ch, fence_len));
+                current_content.push_str(line);
+                current_content.push('\n');
+                if current_content.len() >= chunk_size {
+                    chunks.push(DocumentChunk {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        collection_id: collection_id.to_string(),
+                        content: current_content.trim().to_string(),
+                        heading: current_heading.clone(),
+                        heading_level: current_level,
+                        position,
+                    });
+                    position += 1;
+                    current_content.clear();
+                }
+                continue;
+            }
+        }
         if let Some(caps) = HEADING_RE.captures(line) {
-            // Flush current chunk if large enough
-            if current_content.len() >= chunk_size / 2 {
+            // 遇到新标题时总是先冲刷前一段内容，避免短小节被错误归属到新标题下
+            if !current_content.trim().is_empty() {
                 chunks.push(DocumentChunk {
                     id: uuid::Uuid::new_v4().to_string(),
                     collection_id: collection_id.to_string(),
@@ -124,21 +175,24 @@ fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
 const K1: f64 = 1.2;
 const B: f64 = 0.75;
 
-fn bm25_score(
+fn bm25_score_with_idf(
     query_tokens: &[String],
-    doc_tokens: &[String],
+    tf_map: &HashMap<String, f64>,
+    dl: f64,
     avg_dl: f64,
-    doc_count: f64,
-    df: &HashMap<String, f64>,
+    idf_map: &HashMap<String, f64>,
 ) -> f64 {
-    let dl = doc_tokens.len() as f64;
-    let tf_map = term_frequency(doc_tokens);
+    if dl == 0.0 || avg_dl == 0.0 {
+        return 0.0;
+    }
     let mut score = 0.0;
 
     for qt in query_tokens {
         let tf = *tf_map.get(qt).unwrap_or(&0.0);
-        let df_val = *df.get(qt).unwrap_or(&0.0);
-        let idf = ((doc_count - df_val + 0.5) / (df_val + 0.5) + 1.0).ln();
+        if tf == 0.0 {
+            continue;
+        }
+        let idf = *idf_map.get(qt).unwrap_or(&0.0);
         let tf_norm = (tf * (K1 + 1.0)) / (tf + K1 * (1.0 - B + B * (dl / avg_dl)));
         score += idf * tf_norm;
     }
@@ -154,49 +208,67 @@ fn term_frequency(tokens: &[String]) -> HashMap<String, f64> {
     map
 }
 
-fn document_frequency(all_tokens: &[Vec<String>]) -> HashMap<String, f64> {
+fn document_frequency<'a>(
+    all_tfs: impl IntoIterator<Item = &'a HashMap<String, f64>>,
+) -> HashMap<String, f64> {
     let mut df: HashMap<String, f64> = HashMap::new();
-    for doc_tokens in all_tokens {
-        let unique: HashSet<&String> = doc_tokens.iter().collect();
-        for t in unique {
-            *df.entry((*t).clone()).or_insert(0.0) += 1.0;
+    for tf in all_tfs {
+        for term in tf.keys() {
+            *df.entry(term.clone()).or_insert(0.0) += 1.0;
         }
     }
     df
 }
 
 // ---------------------------------------------------------------------------
-// Vector Similarity (simplified TF-IDF vectors)
+// Vector Similarity (sparse TF-IDF cosine)
 // ---------------------------------------------------------------------------
 
-/// 向量 L2 范数
-fn vector_norm(v: &[f64]) -> f64 {
-    v.iter().map(|x| x * x).sum::<f64>().sqrt()
+fn sparse_tfidf_weights(
+    tf: &HashMap<String, f64>,
+    idf: &HashMap<String, f64>,
+) -> HashMap<String, f64> {
+    tf.iter()
+        .filter_map(|(term, &tf_val)| {
+            let idf_val = *idf.get(term)?;
+            let w = tf_val * idf_val;
+            (w != 0.0).then(|| (term.clone(), w))
+        })
+        .collect()
 }
 
-/// 复用预计算的 query norm 计算 cosine,避免对 N 个 doc 重复求 query norm
-fn cosine_similarity_with_query_norm(query: &[f64], query_norm: f64, doc: &[f64]) -> f64 {
-    if query.len() != doc.len() || query.is_empty() || query_norm == 0.0 {
+fn sparse_cosine_similarity(
+    query_weights: &HashMap<String, f64>,
+    query_norm: f64,
+    doc_tf: &HashMap<String, f64>,
+    idf: &HashMap<String, f64>,
+) -> f64 {
+    if query_norm == 0.0 || query_weights.is_empty() || doc_tf.is_empty() {
         return 0.0;
     }
-    let dot: f64 = query.iter().zip(doc.iter()).map(|(x, y)| x * y).sum();
-    let doc_norm: f64 = vector_norm(doc);
+    let mut dot = 0.0;
+    for (term, &q_weight) in query_weights {
+        if let Some(&doc_tf_val) = doc_tf.get(term) {
+            if let Some(&idf_val) = idf.get(term) {
+                dot += q_weight * (doc_tf_val * idf_val);
+            }
+        }
+    }
+    if dot == 0.0 {
+        return 0.0;
+    }
+    let doc_norm_sq: f64 = doc_tf
+        .iter()
+        .map(|(term, &tf_val)| {
+            let w = tf_val * idf.get(term).copied().unwrap_or(0.0);
+            w * w
+        })
+        .sum();
+    let doc_norm = doc_norm_sq.sqrt();
     if doc_norm == 0.0 {
         return 0.0;
     }
     dot / (query_norm * doc_norm)
-}
-
-fn build_tfidf_vector(tokens: &[String], vocab: &[String], idf: &HashMap<String, f64>) -> Vec<f64> {
-    let tf = term_frequency(tokens);
-    vocab
-        .iter()
-        .map(|word| {
-            let tf_val = *tf.get(word).unwrap_or(&0.0);
-            let idf_val = *idf.get(word).unwrap_or(&0.0);
-            tf_val * idf_val
-        })
-        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -411,28 +483,7 @@ pub fn rag_search(
     let limit = clamp_rag_limit(limit);
     let query_tokens = tokenize(&query);
 
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-
-    let mut sql = "SELECT id, collection_id, content, heading, tokens FROM rag_chunks".to_string();
-    let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
-    if let Some(ref cids) = collection_ids {
-        let placeholders: Vec<String> = cids
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("?{}", i + 1))
-            .collect();
-        sql.push_str(&format!(
-            " WHERE collection_id IN ({})",
-            placeholders.join(",")
-        ));
-        for cid in cids {
-            param_values.push(Box::new(cid.clone()));
-        }
-    }
-
-    sql.push_str(" ORDER BY position DESC LIMIT 5000");
-
-    // Read raw strings from DB
+    // Read raw strings from DB and release the pooled connection immediately before CPU scoring.
     struct RawChunk {
         id: String,
         collection_id: String,
@@ -441,79 +492,118 @@ pub fn rag_search(
         tokens_json: String,
     }
 
-    let params: Vec<&dyn rusqlite::types::ToSql> =
-        param_values.iter().map(|p| p.as_ref()).collect();
-    let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
-    let rows = stmt
-        .query_map(params.as_slice(), |row| {
-            Ok(RawChunk {
-                id: row.get(0)?,
-                collection_id: row.get(1)?,
-                content: row.get(2)?,
-                heading: row.get(3)?,
-                tokens_json: row.get(4)?,
-            })
-        })
-        .map_err(|e| e.to_string())?;
+    let raw_chunks: Vec<RawChunk> = {
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let mut sql =
+            "SELECT id, collection_id, content, heading, tokens FROM rag_chunks".to_string();
+        let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
+        if let Some(ref cids) = collection_ids {
+            if cids.is_empty() {
+                return Ok(Vec::new());
+            }
+            let placeholders: Vec<String> = cids
+                .iter()
+                .enumerate()
+                .map(|(i, _)| format!("?{}", i + 1))
+                .collect();
+            sql.push_str(&format!(
+                " WHERE collection_id IN ({})",
+                placeholders.join(",")
+            ));
+            for cid in cids {
+                param_values.push(Box::new(cid.clone()));
+            }
+        }
 
-    let mut raw_chunks: Vec<RawChunk> = Vec::new();
-    for row in rows {
-        raw_chunks.push(row.map_err(|e| e.to_string())?);
-    }
-    drop(stmt);
+        sql.push_str(" ORDER BY position DESC LIMIT 5000");
+
+        let params: Vec<&dyn rusqlite::types::ToSql> =
+            param_values.iter().map(|p| p.as_ref()).collect();
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(params.as_slice(), |row| {
+                Ok(RawChunk {
+                    id: row.get(0)?,
+                    collection_id: row.get(1)?,
+                    content: row.get(2)?,
+                    heading: row.get(3)?,
+                    tokens_json: row.get(4)?,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut raw_chunks = Vec::new();
+        for row in rows {
+            raw_chunks.push(row.map_err(|e| e.to_string())?);
+        }
+        raw_chunks
+    };
 
     if raw_chunks.is_empty() {
         return Ok(Vec::new());
     }
 
-    // Parse tokens
-    let parsed: Vec<(String, String, String, String, Vec<String>)> = raw_chunks
+    // Parse tokens and compute per-doc TF maps once
+    struct ScoredDoc {
+        id: String,
+        collection_id: String,
+        content: String,
+        heading: String,
+        dl: f64,
+        tf: HashMap<String, f64>,
+    }
+
+    let docs: Vec<ScoredDoc> = raw_chunks
         .into_iter()
         .map(|rc| {
             let tokens: Vec<String> = serde_json::from_str(&rc.tokens_json).unwrap_or_default();
-            (rc.id, rc.collection_id, rc.content, rc.heading, tokens)
+            let dl = tokens.len() as f64;
+            let tf = term_frequency(&tokens);
+            ScoredDoc {
+                id: rc.id,
+                collection_id: rc.collection_id,
+                content: rc.content,
+                heading: rc.heading,
+                dl,
+                tf,
+            }
         })
         .collect();
 
-    let doc_count = parsed.len() as f64;
-    let all_token_lists: Vec<Vec<String>> = parsed.iter().map(|p| p.4.clone()).collect();
-    let avg_dl = all_token_lists.iter().map(|t| t.len() as f64).sum::<f64>() / doc_count;
-    let df = document_frequency(&all_token_lists);
+    let doc_count = docs.len() as f64;
+    let avg_dl = docs.iter().map(|d| d.dl).sum::<f64>() / doc_count;
+    let df = document_frequency(docs.iter().map(|d| &d.tf));
 
-    // BM25 ranking
-    let mut bm25_ranking: Vec<(String, f64)> = parsed
+    // 预计算 IDF 表，同步复用于 BM25 与稀疏向量检索，避免循环内重复 ln() 计算与整批 tf.clone()。
+    let idf_map: HashMap<String, f64> = df
         .iter()
-        .map(|(id, _, _, _, tokens)| {
-            let score = bm25_score(&query_tokens, tokens, avg_dl, doc_count, &df);
-            (id.clone(), score)
-        })
-        .filter(|(_, score)| *score > 0.0)
-        .collect();
-    bm25_ranking.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-
-    // Vector ranking
-    let vocab_set: HashSet<String> = parsed
-        .iter()
-        .flat_map(|(_, _, _, _, tokens)| tokens.iter().cloned())
-        .collect();
-    let vocab: Vec<String> = vocab_set.into_iter().collect();
-    let idf_map: HashMap<String, f64> = vocab
-        .iter()
-        .map(|word| {
-            let df_val = *df.get(word).unwrap_or(&0.0);
+        .map(|(word, &df_val)| {
             let idf = ((doc_count - df_val + 0.5) / (df_val + 0.5) + 1.0).ln();
             (word.clone(), idf)
         })
         .collect();
 
-    let query_vec = build_tfidf_vector(&query_tokens, &vocab, &idf_map);
-    let query_norm = vector_norm(&query_vec);
-    let mut vector_ranking: Vec<(String, f64)> = parsed
+    // BM25 ranking
+    let mut bm25_ranking: Vec<(String, f64)> = docs
         .iter()
-        .map(|(id, _, _, _, tokens)| {
-            let doc_vec = build_tfidf_vector(tokens, &vocab, &idf_map);
-            let sim = cosine_similarity_with_query_norm(&query_vec, query_norm, &doc_vec);
-            (id.clone(), sim)
+        .map(|doc| {
+            let score = bm25_score_with_idf(&query_tokens, &doc.tf, doc.dl, avg_dl, &idf_map);
+            (doc.id.clone(), score)
+        })
+        .filter(|(_, score)| *score > 0.0)
+        .collect();
+    bm25_ranking.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+
+    // Sparse TF-IDF vector ranking
+    let query_tf = term_frequency(&query_tokens);
+    let query_weights = sparse_tfidf_weights(&query_tf, &idf_map);
+    let query_norm = query_weights.values().map(|w| w * w).sum::<f64>().sqrt();
+
+    let mut vector_ranking: Vec<(String, f64)> = docs
+        .iter()
+        .map(|doc| {
+            let sim = sparse_cosine_similarity(&query_weights, query_norm, &doc.tf, &idf_map);
+            (doc.id.clone(), sim)
         })
         .filter(|(_, sim)| *sim > 0.0)
         .collect();
@@ -523,26 +613,82 @@ pub fn rag_search(
     let rankings = vec![bm25_ranking, vector_ranking];
     let fused = reciprocal_rank_fusion(&rankings, 60.0);
 
-    // Map back to results
-    let chunk_map: HashMap<String, (String, String, String)> = parsed
-        .iter()
-        .map(|(id, cid, content, heading, _)| {
-            (id.clone(), (cid.clone(), content.clone(), heading.clone()))
-        })
+    // Map back to results（通过 remove 转移字段所有权，避免末段整串克隆）
+    let mut chunk_map: HashMap<String, (String, String, String)> = docs
+        .into_iter()
+        .map(|doc| (doc.id, (doc.collection_id, doc.content, doc.heading)))
         .collect();
 
-    let mut results = Vec::new();
+    let mut results = Vec::with_capacity(limit as usize);
     for (id, score) in fused.into_iter().take(limit as usize) {
-        if let Some((cid, content, heading)) = chunk_map.get(&id) {
+        if let Some((cid, content, heading)) = chunk_map.remove(&id) {
             results.push(SearchResult {
                 chunk_id: id,
-                collection_id: cid.clone(),
-                content: content.clone(),
-                heading: heading.clone(),
+                collection_id: cid,
+                content,
+                heading,
                 score,
             });
         }
     }
 
     Ok(results)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunk_markdown_flushes_short_sections_before_updating_heading() {
+        let md = "# Overview\nShort intro.\n## Install\nRun apt install.\n## Usage\nRun opsbatch.";
+        let chunks = chunk_markdown(md, "col-1");
+        assert_eq!(chunks.len(), 3);
+        assert_eq!(chunks[0].heading, "Overview");
+        assert_eq!(chunks[0].heading_level, 1);
+        assert!(chunks[0].content.contains("Short intro."));
+        assert!(!chunks[0].content.contains("Install"));
+        assert_eq!(chunks[1].heading, "Install");
+        assert_eq!(chunks[1].heading_level, 2);
+        assert!(chunks[1].content.contains("Run apt install."));
+        assert_eq!(chunks[2].heading, "Usage");
+        assert_eq!(chunks[2].heading_level, 2);
+        assert!(chunks[2].content.contains("Run opsbatch."));
+    }
+
+    #[test]
+    fn sparse_tfidf_cosine_matches_dense_formula() {
+        let docs = [
+            tokenize("nginx reload config"),
+            tokenize("systemd service status"),
+            tokenize("nginx error log"),
+        ];
+        let tfs: Vec<HashMap<String, f64>> = docs.iter().map(|d| term_frequency(d)).collect();
+        let df = document_frequency(&tfs);
+        let n = docs.len() as f64;
+        let idf: HashMap<String, f64> = df
+            .iter()
+            .map(|(w, &d)| (w.clone(), ((n - d + 0.5) / (d + 0.5) + 1.0).ln()))
+            .collect();
+        let q_tf = term_frequency(&tokenize("nginx config"));
+        let q_w = sparse_tfidf_weights(&q_tf, &idf);
+        let q_norm = q_w.values().map(|x| x * x).sum::<f64>().sqrt();
+
+        let sim0 = sparse_cosine_similarity(&q_w, q_norm, &tfs[0], &idf);
+        let sim1 = sparse_cosine_similarity(&q_w, q_norm, &tfs[1], &idf);
+        let sim2 = sparse_cosine_similarity(&q_w, q_norm, &tfs[2], &idf);
+        assert!(sim0 > sim2 && sim2 > 0.0);
+        assert_eq!(sim1, 0.0);
+    }
+
+    #[test]
+    fn chunk_markdown_ignores_headings_inside_fenced_code_blocks() {
+        let md = "# Runbook\n```bash\n# comment 1\necho hi\n# comment 2\n```\n## Next\nDone.";
+        let chunks = chunk_markdown(md, "col-2");
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].heading, "Runbook");
+        assert!(chunks[0].content.contains("# comment 1"));
+        assert!(chunks[0].content.contains("# comment 2"));
+        assert_eq!(chunks[1].heading, "Next");
+    }
 }

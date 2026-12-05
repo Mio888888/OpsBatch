@@ -2,7 +2,7 @@
 //! danger guard, background commands, tracked command execution). Port of `components/TerminalView.tsx`.
 
 use std::ops::Range;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::scale::px;
@@ -69,9 +69,14 @@ pub struct TerminalPane {
     font_family: SharedString,
     font_size: f32,
     cursor_on: bool,
+    window_active: bool,
+    hooked_window: Option<WindowId>,
+    window_subs: Vec<Subscription>,
+    blink_task: Option<Task<()>>,
     last_activity: Instant,
     scroll_px: f32,
     selecting: bool,
+    last_selection_cell: Option<(usize, usize, bool)>,
     /// Cell of a plain left press that may turn out to be a click on a URL.
     click_cell: Option<(usize, usize)>,
     mouse_down: Option<TermButton>,
@@ -153,33 +158,18 @@ impl TerminalPane {
                             Err(_) => break,
                         }
                     }
-                    if this
-                        .update(cx, |this, cx| this.on_output(batch, cx))
-                        .is_err()
-                    {
-                        return;
+                    match this.update(cx, |this, cx| {
+                        this.on_output(batch, cx);
+                        this.closed
+                    }) {
+                        Ok(true) | Err(_) => return,
+                        Ok(false) => {}
                     }
                 }
                 let _ = this.update(cx, |this, cx| this.on_closed(cx));
             })),
             None => log::warn!("terminal {session_id}: output stream already claimed"),
         }
-
-        // Cursor blink (only repaints while this pane has focus).
-        tasks.push(cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(CURSOR_BLINK).await;
-            let alive = this
-                .update(cx, |this, cx| {
-                    if this.blink_due() {
-                        this.cursor_on = !this.cursor_on;
-                        cx.notify();
-                    }
-                })
-                .is_ok();
-            if !alive {
-                break;
-            }
-        }));
 
         let subs = vec![cx.observe_global::<crate::theme::AppTheme>(|this, cx| {
             this.apply_appearance(cx);
@@ -204,9 +194,14 @@ impl TerminalPane {
             font_family: SharedString::from(platform_fallback_font()),
             font_size: 14.0,
             cursor_on: true,
+            window_active: true,
+            hooked_window: None,
+            window_subs: Vec::new(),
+            blink_task: None,
             last_activity: Instant::now(),
             scroll_px: 0.0,
             selecting: false,
+            last_selection_cell: None,
             click_cell: None,
             mouse_down: None,
             last_mouse_cell: None,
@@ -235,8 +230,10 @@ impl TerminalPane {
             let s = &crate::theme::current(cx).settings;
             (s.terminal_font_family.clone(), s.terminal_font_size)
         };
-        let installed = cx.text_system().all_font_names();
-        self.font_family = pick_font_family(&stack, &installed, platform_fallback_font()).into();
+        // 进程级缓存已安装字体列表，避免每次新建终端标签或切换主题时重复全量枚举系统字体。
+        static INSTALLED_FONTS: OnceLock<Vec<String>> = OnceLock::new();
+        let installed = INSTALLED_FONTS.get_or_init(|| cx.text_system().all_font_names());
+        self.font_family = pick_font_family(&stack, installed, platform_fallback_font()).into();
         self.font_size = size.clamp(8, 48) as f32;
     }
 
@@ -311,7 +308,39 @@ impl TerminalPane {
     }
 
     fn blink_due(&self) -> bool {
-        !self.closed && self.focused && self.last_activity.elapsed() >= CURSOR_BLINK
+        !self.closed
+            && self.focused
+            && self.window_active
+            && self.last_activity.elapsed() >= CURSOR_BLINK
+    }
+
+    fn sync_blink(&mut self, cx: &mut Context<Self>) {
+        if self.closed || !self.focused || !self.window_active {
+            self.blink_task = None;
+            return;
+        }
+        if self.blink_task.is_some() {
+            return;
+        }
+        self.blink_task = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(CURSOR_BLINK).await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    if this.closed || !this.focused || !this.window_active {
+                        this.blink_task = None;
+                        return false;
+                    }
+                    if this.blink_due() {
+                        this.cursor_on = !this.cursor_on;
+                        cx.notify();
+                    }
+                    true
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        }));
     }
 
     // ---- layout / backend size ----
@@ -341,15 +370,27 @@ impl TerminalPane {
     // ---- output ----
 
     fn on_output(&mut self, batch: Vec<String>, cx: &mut Context<Self>) {
-        let mut raw = String::new();
         let mut closed = false;
-        for msg in batch {
-            if msg.is_empty() {
+        let mut raw = if batch.len() == 1 {
+            let mut iter = batch.into_iter();
+            let first = iter.next().unwrap_or_default();
+            if first.is_empty() {
                 closed = true;
-                break;
             }
-            raw.push_str(&msg);
-        }
+            first
+        } else {
+            let total_len: usize = batch.iter().map(String::len).sum();
+            let mut raw = String::with_capacity(total_len);
+            for msg in batch {
+                if msg.is_empty() {
+                    closed = true;
+                    break;
+                }
+                raw.push_str(&msg);
+            }
+            raw
+        };
+        let _ = &mut raw;
         if !raw.is_empty() {
             let cleaned = self.cleaner.clean(&raw);
             self.sync_paste_mode();
@@ -382,6 +423,8 @@ impl TerminalPane {
         }
         self.closed = true;
         self.focused = false;
+        self.window_active = false;
+        self.blink_task = None;
         self.executions.fail_all();
         let msg = format!("\r\n\x1b[31m{}\x1b[0m\r\n", t!("terminalRuntime.closed"));
         self.engine.feed(msg.as_bytes());
@@ -754,6 +797,7 @@ impl TerminalPane {
         self.engine
             .start_selection(kind, col, row, if left { Side::Left } else { Side::Right });
         self.selecting = true;
+        self.last_selection_cell = Some((col, row, left));
         cx.notify();
     }
 
@@ -776,13 +820,21 @@ impl TerminalPane {
         }
         if self.selecting && ev.pressed_button == Some(gpui_kit::MouseButton::Left) {
             // Dragging past the top/bottom edge scrolls the history.
+            let mut scrolled = false;
             if let Some(l) = &self.layout {
                 if ev.position.y < l.bounds.origin.y {
                     self.engine.scroll(Scroll::Delta(1));
+                    scrolled = true;
                 } else if ev.position.y > l.bounds.origin.y + l.bounds.size.height {
                     self.engine.scroll(Scroll::Delta(-1));
+                    scrolled = true;
                 }
             }
+            let cell = (col, row, left);
+            if !scrolled && self.last_selection_cell == Some(cell) {
+                return;
+            }
+            self.last_selection_cell = Some(cell);
             self.engine
                 .update_selection(col, row, if left { Side::Left } else { Side::Right });
             cx.notify();
@@ -812,6 +864,7 @@ impl TerminalPane {
         }
         if self.selecting {
             self.selecting = false;
+            self.last_selection_cell = None;
             if !self.engine.has_selection() {
                 self.engine.clear_selection();
                 // a click (press and release on the same cell, nothing selected) on a URL opens it
@@ -879,7 +932,31 @@ pub fn pane_element_id(session_id: &str) -> ElementId {
 
 impl Render for TerminalPane {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let wid = window.window_handle().window_id();
+        if self.hooked_window != Some(wid) {
+            self.hooked_window = Some(wid);
+            self.window_subs.clear();
+            let focus = self.focus.clone();
+            self.window_subs
+                .push(cx.on_blur(&focus, window, |this, _, cx| {
+                    this.focused = false;
+                    this.cursor_on = true;
+                    this.sync_blink(cx);
+                    cx.notify();
+                }));
+            self.window_subs
+                .push(cx.observe_window_activation(window, |this, window, cx| {
+                    this.window_active = window.is_window_active();
+                    if !this.window_active {
+                        this.cursor_on = true;
+                    }
+                    this.sync_blink(cx);
+                    cx.notify();
+                }));
+        }
         self.focused = self.focus.is_focused(window);
+        self.window_active = window.is_window_active();
+        self.sync_blink(cx);
         div()
             .id(pane_element_id(&self.session_id))
             .test_support()
@@ -1000,5 +1077,100 @@ impl EntityInputHandler for TerminalPane {
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{PaneEvent, TerminalPane};
+    use gpui_kit::{AppContext as _, Entity, TestAppContext};
+    use ops_ssh::Ctx;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn setup_pane(
+        cx: &mut TestAppContext,
+        session_id: &str,
+    ) -> (Arc<Ctx>, Entity<TerminalPane>, Arc<AtomicUsize>) {
+        cx.executor().allow_parking();
+        let core = ops_core::Core::open_temp("pane-unit").unwrap();
+        let ctx = Ctx::new(core);
+        ctx.terminals.open(session_id);
+        let init_ctx = ctx.clone();
+        cx.update(move |cx| {
+            gpui_kit::init(cx);
+            crate::services::init(init_ctx, cx);
+            crate::theme::init(ops_core::theme::ThemeSettings::default(), cx);
+        });
+        let sid = session_id.to_string();
+        let pane_ctx = ctx.clone();
+        let closed_events = Arc::new(AtomicUsize::new(0));
+        let ev_count = closed_events.clone();
+        let pane = cx.update(move |cx| {
+            let pane = cx.new(|cx| TerminalPane::new(pane_ctx, sid, cx));
+            cx.subscribe(&pane, move |_, ev: &PaneEvent, _| {
+                if matches!(ev, PaneEvent::Closed) {
+                    ev_count.fetch_add(1, Ordering::SeqCst);
+                }
+            })
+            .detach();
+            pane
+        });
+        (ctx, pane, closed_events)
+    }
+
+    fn wait_pane(cx: &mut TestAppContext, mut cond: impl FnMut(&mut TestAppContext) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            cx.run_until_parked();
+            if cond(cx) {
+                return;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for pane state"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[gpui_kit::test]
+    fn output_loop_exits_immediately_on_close_sentinel_while_sender_stays_open(
+        cx: &mut TestAppContext,
+    ) {
+        let (ctx, pane, closed_events) = setup_pane(cx, "sess-sentinel");
+        // Emit output followed by the empty-string close sentinel WITHOUT closing/dropping the sender.
+        ctx.terminals
+            .emit("sess-sentinel", "hello-before-close".into());
+        ctx.terminals.emit("sess-sentinel", String::new());
+        wait_pane(cx, |cx| pane.read_with(cx, |p, _| p.is_closed()));
+        assert_eq!(closed_events.load(Ordering::SeqCst), 1);
+
+        // Because the receive task exited immediately, subsequent emissions are never read.
+        ctx.terminals.emit("sess-sentinel", "never-consumed".into());
+        cx.run_until_parked();
+        std::thread::sleep(Duration::from_millis(20));
+        cx.run_until_parked();
+        pane.read_with(cx, |p, _| {
+            let text = p.buffer_text();
+            assert!(text.contains("hello-before-close"), "{text:?}");
+            assert!(!text.contains("never-consumed"), "{text:?}");
+        });
+    }
+
+    #[gpui_kit::test]
+    fn output_loop_falls_back_to_on_closed_when_channel_disconnects(cx: &mut TestAppContext) {
+        let (ctx, pane, closed_events) = setup_pane(cx, "sess-drop");
+        ctx.terminals.emit("sess-drop", "bye".into());
+        wait_pane(cx, |cx| {
+            pane.read_with(cx, |p, _| p.buffer_text().contains("bye"))
+        });
+        assert!(!pane.read_with(cx, |p, _| p.is_closed()));
+
+        // Drop the sender without sending the empty-string sentinel; loop breaks and calls on_closed.
+        ctx.terminals.discard("sess-drop");
+        wait_pane(cx, |cx| pane.read_with(cx, |p, _| p.is_closed()));
+        assert_eq!(closed_events.load(Ordering::SeqCst), 1);
     }
 }

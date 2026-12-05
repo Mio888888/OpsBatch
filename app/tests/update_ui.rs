@@ -150,9 +150,13 @@ fn tampered_download_fails_without_opening_anything_and_can_be_reset(cx: &mut Te
         opened.lock().unwrap().is_empty(),
         "an unverified installer is never opened"
     );
-    assert!(std::fs::read_dir(&dir)
-        .map(|d| d.count() == 0)
-        .unwrap_or(true));
+    if dir.exists() {
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "failed install must not leave artifacts behind"
+        );
+    }
 
     cx.update(|cx| store.update(cx, |s, cx| s.reset_install(cx)));
     cx.update(|cx| assert_eq!(store.read(cx).phase, Phase::Idle));

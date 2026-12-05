@@ -997,8 +997,6 @@ dependencies = [
 [[package]]
 name = "block"
 version = "0.1.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0d8c1fef690941d3e7788d328517591fecc684c084084702d6ff1641e993699a"
 
 [[package]]
 name = "block-buffer"
@@ -7112,7 +7110,7 @@ dependencies = [
 
 [[package]]
 name = "ops-ai"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "dashmap",
@@ -7132,8 +7130,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ops-cloud"
+version = "1.1.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "hmac 0.12.1",
+ "log",
+ "ops-core",
+ "ops-i18n",
+ "reqwest 0.13.5",
+ "ring",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 1.0.69",
+ "uuid",
+]
+
+[[package]]
 name = "ops-core"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "aes-gcm 0.10.3",
  "arboard",
@@ -7161,11 +7179,12 @@ dependencies = [
  "thiserror 1.0.69",
  "tokio",
  "uuid",
+ "zeroize",
 ]
 
 [[package]]
 name = "ops-i18n"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "serde_json",
  "sys-locale",
@@ -7173,13 +7192,14 @@ dependencies = [
 
 [[package]]
 name = "ops-library"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "chrono",
  "git2",
  "hmac 0.12.1",
  "ops-core",
+ "ops-i18n",
  "r2d2",
  "r2d2_sqlite",
  "regex",
@@ -7194,7 +7214,7 @@ dependencies = [
 
 [[package]]
 name = "ops-rdp"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "arboard",
  "bytes",
@@ -7222,7 +7242,7 @@ dependencies = [
 
 [[package]]
 name = "ops-ssh"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -7250,7 +7270,7 @@ dependencies = [
 
 [[package]]
 name = "ops-terminal"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "ops-core",
  "regex",
@@ -7259,7 +7279,7 @@ dependencies = [
 
 [[package]]
 name = "ops-vnc"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
@@ -7279,7 +7299,7 @@ dependencies = [
 
 [[package]]
 name = "ops-workflow"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "chrono",
  "ops-core",
@@ -7292,7 +7312,7 @@ dependencies = [
 
 [[package]]
 name = "opsbatch"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "alacritty_terminal",
  "base64 0.23.1",
@@ -7304,6 +7324,7 @@ dependencies = [
  "image",
  "log",
  "ops-ai",
+ "ops-cloud",
  "ops-core",
  "ops-i18n",
  "ops-library",
@@ -9993,7 +10014,7 @@ dependencies = [
 
 [[package]]
 name = "spike-editor"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "gpui-kit",
  "syntect",
@@ -10002,7 +10023,7 @@ dependencies = [
 
 [[package]]
 name = "spike-rdp"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "ironrdp",
  "ironrdp-dvc",
@@ -10016,7 +10037,7 @@ dependencies = [
 
 [[package]]
 name = "spike-rdp-gpu"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "flume 0.11.1",
  "gpui-kit",
@@ -10026,7 +10047,7 @@ dependencies = [
 
 [[package]]
 name = "spike-terminal"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "alacritty_terminal",
  "flume 0.11.1",
@@ -10037,7 +10058,7 @@ dependencies = [
 
 [[package]]
 name = "spike-vnc"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "aes 0.9.3",
  "anyhow",
@@ -10051,7 +10072,7 @@ dependencies = [
 
 [[package]]
 name = "spike-window"
-version = "1.0.4"
+version = "1.1.0"
 dependencies = [
  "gpui-kit",
  "tray-icon",
@@ -10896,7 +10917,6 @@ dependencies = [
  "bytes",
  "libc",
  "mio",
- "parking_lot 0.12.5",
  "pin-project-lite",
  "signal-hook-registry",
  "socket2",

@@ -7,6 +7,8 @@ mod tools;
 mod vault;
 pub mod window;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui_kit::*;
@@ -42,6 +44,9 @@ pub struct McpBridge {
     /// `<data dir>/mcp`: the discovery file and the launcher script live here.
     dir: std::path::PathBuf,
     launcher: Option<std::path::PathBuf>,
+    /// 递增代次与写删锁：确保 discovery 文件写/删严格串行，防止过时启动覆盖或误删新配置。
+    discovery_gen: Arc<AtomicU64>,
+    discovery_lock: Arc<parking_lot::Mutex<()>>,
 }
 
 struct BridgeGlobal {
@@ -56,6 +61,26 @@ pub fn bridge(cx: &App) -> Entity<McpBridge> {
 
 pub fn activity(cx: &App) -> Entity<McpActivity> {
     cx.global::<BridgeGlobal>().activity.clone()
+}
+
+pub fn shutdown_if_initialized(cx: &mut App) {
+    if let Some(bridge) = cx.try_global::<BridgeGlobal>().map(|g| g.bridge.clone()) {
+        bridge.update(cx, |b, cx| {
+            let gen = b.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+            let discovery =
+                ops_ai::mcp_bridge::default_discovery_path(b.dir.parent().unwrap_or(&b.dir));
+            let _guard = b.discovery_lock.lock();
+            if b.discovery_gen.load(Ordering::Acquire) == gen {
+                ops_ai::mcp_bridge::remove_discovery(&discovery);
+            }
+            drop(_guard);
+            b.handle = None;
+            b.desired = None;
+            b.launcher = None;
+            b.status = BridgeStatus::Disabled;
+            cx.notify();
+        });
+    }
 }
 
 /// Creates the bridge, follows the shared preferences and serves the tool calls.
@@ -76,8 +101,10 @@ pub fn init(cx: &mut App) {
             last_call: Instant::now(),
             calls: tx,
             prefs: prefs.clone(),
-            dir: crate::services::ctx(cx).core.data_dir.join("mcp"),
+            dir: crate::services::core(cx).data_dir.join("mcp"),
             launcher: None,
+            discovery_gen: Arc::new(AtomicU64::new(0)),
+            discovery_lock: Arc::new(parking_lot::Mutex::new(())),
         }
     });
     cx.set_global(BridgeGlobal {
@@ -183,13 +210,23 @@ impl McpBridge {
         let dir = self.dir.clone();
         let discovery = ops_ai::mcp_bridge::default_discovery_path(dir.parent().unwrap_or(&dir));
         let discovery_for_check = discovery.clone();
+        let gen = self.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let current_gen = self.discovery_gen.clone();
+        let lock = self.discovery_lock.clone();
         cx.spawn(async move |this, cx| {
+            let current_gen_bg = current_gen.clone();
+            let lock_bg = lock.clone();
             let result = ops_core::rt::run(async move {
-                let handle = ops_ai::mcp_bridge::start(&address, port, token.clone(), calls).await?;
+                let handle =
+                    ops_ai::mcp_bridge::start(&address, port, token.clone(), calls).await?;
                 let addr = handle.addr;
                 let dir_for_launcher = dir;
-                // discovery 文件与 launcher 脚本的磁盘读写移到后台线程池执行，避免阻塞 GPUI 主线程。
+                // discovery 文件与 launcher 脚本的磁盘读写移到后台线程池加锁串行执行，避免阻塞主线程与并发覆盖。
                 let launcher = tokio::task::spawn_blocking(move || {
+                    let _guard = lock_bg.lock();
+                    if current_gen_bg.load(Ordering::Acquire) != gen {
+                        return None;
+                    }
                     if let Err(e) = ops_ai::mcp_bridge::write_discovery(&discovery, addr, &token) {
                         log::warn!("could not write the MCP discovery file: {e}");
                     }
@@ -203,11 +240,8 @@ impl McpBridge {
             .await
             .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                // 启动过程中若用户修改或关闭了配置，则丢弃过时启动结果。
+                // 启动过程中若用户修改或关闭了配置，则丢弃过时启动结果（绝不覆盖/误删新配置）。
                 if this.desired.as_ref() != Some(&wanted) {
-                    if this.desired.is_none() {
-                        ops_ai::mcp_bridge::remove_discovery(&discovery_for_check);
-                    }
                     return;
                 }
                 match result {
@@ -219,7 +253,16 @@ impl McpBridge {
                         this.handle = Some(handle);
                     }
                     Err(e) => {
-                        ops_ai::mcp_bridge::remove_discovery(&discovery_for_check);
+                        let fail_gen = this.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+                        let current_gen = this.discovery_gen.clone();
+                        let lock = this.discovery_lock.clone();
+                        cx.background_spawn(async move {
+                            let _guard = lock.lock();
+                            if current_gen.load(Ordering::Acquire) == fail_gen {
+                                ops_ai::mcp_bridge::remove_discovery(&discovery_for_check);
+                            }
+                        })
+                        .detach();
                         this.desired = None;
                         this.launcher = None;
                         this.status = BridgeStatus::Error(e);
@@ -236,9 +279,18 @@ impl McpBridge {
             || self.desired.is_some()
             || self.launcher.is_some()
             || self.status != status;
-        ops_ai::mcp_bridge::remove_discovery(&ops_ai::mcp_bridge::default_discovery_path(
-            self.dir.parent().unwrap_or(&self.dir),
-        ));
+        let stop_gen = self.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let current_gen = self.discovery_gen.clone();
+        let lock = self.discovery_lock.clone();
+        let discovery =
+            ops_ai::mcp_bridge::default_discovery_path(self.dir.parent().unwrap_or(&self.dir));
+        cx.background_spawn(async move {
+            let _guard = lock.lock();
+            if current_gen.load(Ordering::Acquire) == stop_gen {
+                ops_ai::mcp_bridge::remove_discovery(&discovery);
+            }
+        })
+        .detach();
         self.handle = None;
         self.desired = None;
         self.launcher = None;
@@ -265,10 +317,14 @@ impl McpBridge {
 
 impl Drop for McpBridge {
     fn drop(&mut self) {
-        // 应用或桥接实体销毁时清理 discovery.json，避免残留失效端口信息。
-        ops_ai::mcp_bridge::remove_discovery(&ops_ai::mcp_bridge::default_discovery_path(
-            self.dir.parent().unwrap_or(&self.dir),
-        ));
+        // 应用或桥接实体销毁时加锁串行清理 discovery.json，避免残留失效端口信息。
+        let gen = self.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let _guard = self.discovery_lock.lock();
+        if self.discovery_gen.load(Ordering::Acquire) == gen {
+            ops_ai::mcp_bridge::remove_discovery(&ops_ai::mcp_bridge::default_discovery_path(
+                self.dir.parent().unwrap_or(&self.dir),
+            ));
+        }
     }
 }
 
@@ -735,16 +791,16 @@ async fn execute(
     timeout: Option<u64>,
     cx: &mut AsyncApp,
 ) -> ToolOutcome {
-    let (ctx, limits, activity) = cx.update(|cx| {
+    let (core, limits, activity) = cx.update(|cx| {
         (
-            crate::services::ctx(cx),
+            crate::services::core(cx),
             crate::ai::runtime::limits(cx),
             activity(cx),
         )
     });
     let assess = command.clone();
     let assessment =
-        ops_core::rt::run(async move { ops_ai::client::ai_assess_action(&ctx.db, assess) })
+        ops_core::rt::run(async move { ops_ai::client::ai_assess_action(&core.db, assess) })
             .await
             .and_then(|r| r);
     let assessment = match assessment {

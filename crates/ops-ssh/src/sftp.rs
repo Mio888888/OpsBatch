@@ -1,29 +1,32 @@
 use crate::ctx::Ctx;
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use std::fs;
+use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::Mutex;
 use std::time::Instant;
 
 use dashmap::DashMap;
 use russh_sftp::client::fs::DirEntry;
 use russh_sftp::protocol::FileAttributes;
 use serde::{Deserialize, Serialize};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::sync::Mutex as AsyncMutex;
 
 use crate::ssh;
 use ops_core::db::Database;
-use ops_core::security::{shell_quote, MAX_SFTP_TREE_NODES};
+use ops_core::security::{reject_suspicious_local_path, shell_quote, MAX_SFTP_TREE_NODES};
 
 const SFTP_TRANSFER_CHUNK_SIZE: usize = 128 * 1024;
+const TREE_LIMIT_ERROR: &str = "目录树节点过多，请缩小范围后重试";
 
 struct SftpSessionEntry {
-    sftp: Mutex<russh_sftp::client::SftpSession>,
+    sftp: AsyncMutex<russh_sftp::client::SftpSession>,
     lease: ssh::SharedSshChannelLease,
 }
 
 pub struct SftpManager {
-    sessions: DashMap<String, SftpSessionEntry>,
+    sessions: DashMap<String, Arc<SftpSessionEntry>>,
 }
 
 impl Default for SftpManager {
@@ -40,17 +43,15 @@ impl SftpManager {
     }
 }
 
-async fn run_on_blocking_thread<T, F>(operation: &'static str, task: F) -> Result<T, String>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, String> + Send + 'static,
-{
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(task());
-    });
-    rx.await
-        .map_err(|e| format!("{} thread failed: {}", operation, e))?
+fn get_session_entry(
+    manager: &SftpManager,
+    host_id: &str,
+) -> Result<Arc<SftpSessionEntry>, String> {
+    manager
+        .sessions
+        .get(host_id)
+        .map(|entry| Arc::clone(entry.value()))
+        .ok_or_else(|| "sftp session not found".to_string())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,152 +65,129 @@ pub struct FileEntry {
     pub permissions: Option<u32>,
 }
 
-fn load_host_config(
-    db: &Database,
-    pool: &ssh::SshConnectionRegistry,
-    host_id: &str,
-) -> Result<ssh::SshConfig, String> {
-    if let Some(config) = pool.cached_config(host_id) {
-        return Ok(config);
-    }
-
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    let (ip, port, auth_type, username, password, private_key, proxy_settings): (
-        String,
-        i32,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        Option<String>,
-    ) = conn
-        .query_row(
-            "SELECT ip, port, auth_type, username, password, private_key, COALESCE(proxy_settings, '{}') FROM hosts WHERE id=?1",
-            rusqlite::params![host_id],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                ))
-            },
-        )
-        .map_err(|e| format!("host not found: {}", e))?;
-    drop(conn);
-
-    let password = crate::hosts::resolve_host_password(host_id, password)?;
-    let private_key = crate::hosts::resolve_host_private_key(host_id, private_key)?;
-
-    Ok(ssh::SshConfig {
-        host: ip,
-        port: port as u16,
-        username,
-        auth_type,
-        password,
-        private_key,
-        proxy: crate::hosts::resolve_host_proxy_settings(host_id, proxy_settings)?,
-    })
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SftpCapabilities {
     pub can_write: bool,
     pub home_dir: String,
 }
-pub async fn sftp_open(app: Arc<Ctx>, host_id: String) -> Result<SftpCapabilities, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let result: Result<SftpCapabilities, String> = (|| {
-            let db = app.core.db.clone();
-            let manager = app.sftp.clone();
-            let pool = app.registry.clone();
 
-            if let Some(entry) = manager.sessions.get(&host_id) {
-                let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-                let home = entry
-                    .lease
-                    .block_on(sftp.canonicalize("."))
-                    .unwrap_or_else(|_| "/".to_string());
-                return Ok(SftpCapabilities {
-                    can_write: true,
-                    home_dir: home,
-                });
-            }
+async fn ensure_sftp_session_async(
+    app: &Arc<Ctx>,
+    host_id: &str,
+) -> Result<Arc<SftpSessionEntry>, String> {
+    if let Some(entry) = app
+        .sftp
+        .sessions
+        .get(host_id)
+        .map(|e| Arc::clone(e.value()))
+    {
+        if !entry.lease.is_closed() {
+            return Ok(entry);
+        }
+        eprintln!(
+            "[SFTP] Session for {} exists but connection is closed, removing stale session",
+            host_id
+        );
+        let _ = app.sftp.sessions.remove(host_id);
+    }
 
-            let config = load_host_config(&db, &pool, &host_id)?;
-            let pooled_sftp = pool.open_sftp_session(&host_id, &config, 10)?;
-            let ssh::PooledSftpSession { sftp, lease } = pooled_sftp;
+    let db_clone = app.core.db.clone();
+    let pool_clone = app.registry.clone();
+    let hid = host_id.to_string();
+    let batch = ops_core::rt::run_blocking(move || {
+        crate::hosts::load_hosts_batch(&db_clone, &pool_clone, std::slice::from_ref(&hid))
+    })
+    .await??;
+    let (config, jump_configs) = batch
+        .into_iter()
+        .find(|(id, _, _, _)| id == host_id)
+        .map(|(_, _, cfg, jumps)| (cfg, jumps))
+        .ok_or_else(|| format!("host not found: {}", host_id))?;
 
-            let home = lease
-                .block_on(sftp.canonicalize("."))
-                .unwrap_or_else(|_| "/".to_string());
+    let ssh::PooledSftpSession { sftp, lease } = if jump_configs.is_empty() {
+        app.registry
+            .open_sftp_session_async(host_id, &config, 10)
+            .await?
+    } else {
+        app.registry
+            .open_sftp_session_via_jump_async(host_id, &config, &jump_configs, 10)
+            .await?
+    };
 
-            manager.sessions.insert(
-                host_id,
-                SftpSessionEntry {
-                    sftp: Mutex::new(sftp),
-                    lease,
-                },
-            );
-
-            Ok(SftpCapabilities {
-                can_write: true,
-                home_dir: home,
-            })
-        })();
-        let _ = tx.send(result);
+    let entry = Arc::new(SftpSessionEntry {
+        sftp: AsyncMutex::new(sftp),
+        lease,
     });
-
-    rx.await
-        .map_err(|e| format!("sftp open thread failed: {}", e))?
+    app.sftp
+        .sessions
+        .insert(host_id.to_string(), Arc::clone(&entry));
+    Ok(entry)
 }
+
+fn ensure_sftp_session_blocking(
+    db: &Database,
+    manager: &SftpManager,
+    pool: &ssh::SshConnectionRegistry,
+    host_id: &str,
+) -> Result<Arc<SftpSessionEntry>, String> {
+    if let Some(entry) = manager.sessions.get(host_id).map(|e| Arc::clone(e.value())) {
+        if !entry.lease.is_closed() {
+            return Ok(entry);
+        }
+        let _ = manager.sessions.remove(host_id);
+    }
+
+    let batch = crate::hosts::load_hosts_batch(db, pool, &[host_id.to_string()])?;
+    let (config, jump_configs) = batch
+        .into_iter()
+        .find(|(id, _, _, _)| id == host_id)
+        .map(|(_, _, cfg, jumps)| (cfg, jumps))
+        .ok_or_else(|| format!("host not found: {}", host_id))?;
+    let ssh::PooledSftpSession { sftp, lease } = if jump_configs.is_empty() {
+        pool.open_sftp_session(host_id, &config, 10)?
+    } else {
+        pool.open_sftp_session_via_jump(host_id, &config, &jump_configs, 10)?
+    };
+    let entry = Arc::new(SftpSessionEntry {
+        sftp: AsyncMutex::new(sftp),
+        lease,
+    });
+    manager
+        .sessions
+        .insert(host_id.to_string(), Arc::clone(&entry));
+    Ok(entry)
+}
+
+pub async fn sftp_open(app: Arc<Ctx>, host_id: String) -> Result<SftpCapabilities, String> {
+    ops_core::rt::run(async move {
+        let entry = ensure_sftp_session_async(&app, &host_id).await?;
+        let sftp = entry.sftp.lock().await;
+        let home = sftp
+            .canonicalize(".")
+            .await
+            .unwrap_or_else(|_| "/".to_string());
+        Ok(SftpCapabilities {
+            can_write: true,
+            home_dir: home,
+        })
+    })
+    .await?
+}
+
 pub fn sftp_close(manager: &SftpManager, host_id: String) -> Result<(), String> {
     manager.sessions.remove(&host_id);
     Ok(())
 }
+
 pub async fn sftp_warmup(app: Arc<Ctx>, host_id: String) -> Result<(), String> {
-    let db = app.core.db.clone();
-    let pool = app.registry.clone();
-    let config = load_host_config(&db, &pool, &host_id)?;
-    let manager = app.sftp.clone();
-
-    if manager.sessions.contains_key(&host_id) {
-        return Ok(());
-    }
-
-    // SSH uses its own tokio Runtime internally via block_on().
-    // Run on a plain thread to avoid calling block_on from within
-    // the Tauri Tokio runtime context (which would deadlock).
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let pool = app.registry.clone();
-        let manager = app.sftp.clone();
-        let result: Result<(), String> = (|| {
-            let pooled_sftp = pool.open_sftp_session(&host_id, &config, 10)?;
-            let ssh::PooledSftpSession { sftp, lease } = pooled_sftp;
-            manager.sessions.insert(
-                host_id,
-                SftpSessionEntry {
-                    sftp: Mutex::new(sftp),
-                    lease,
-                },
-            );
-            Ok(())
-        })();
-        let _ = tx.send(result);
-    });
-    rx.await
-        .map_err(|e| format!("sftp warmup thread failed: {}", e))?
+    ops_core::rt::run(async move {
+        let _ = ensure_sftp_session_async(&app, &host_id).await?;
+        Ok(())
+    })
+    .await?
 }
 
-fn format_remote_metadata(dir_entry: &DirEntry) -> FileEntry {
-    let m = dir_entry.metadata();
-    let name = dir_entry.file_name();
-    let path = dir_entry.path();
+fn format_file_attributes(name: String, path: String, m: &FileAttributes) -> FileEntry {
     let is_dir = m.is_dir();
     let is_symlink = m.is_symlink();
     let size = m.len();
@@ -266,155 +244,85 @@ fn format_remote_metadata(dir_entry: &DirEntry) -> FileEntry {
     }
 }
 
-fn format_remote_stat(name: String, path: String, m: &FileAttributes) -> FileEntry {
-    let is_dir = m.is_dir();
-    let is_symlink = m.is_symlink();
-    let size = m.len();
-    let modified = m.modified().ok().and_then(|t| {
-        let secs = t.duration_since(std::time::UNIX_EPOCH).ok()?.as_secs() as i64;
-        chrono::DateTime::from_timestamp(secs, 0)
-            .map(|dt| dt.format("%Y-%m-%d %H:%M:%S").to_string())
-    });
-    let permissions = {
-        let p = m.permissions();
-        let mut mode: u32 = 0;
-        if p.owner_read {
-            mode |= 0o400;
-        }
-        if p.owner_write {
-            mode |= 0o200;
-        }
-        if p.owner_exec {
-            mode |= 0o100;
-        }
-        if p.group_read {
-            mode |= 0o040;
-        }
-        if p.group_write {
-            mode |= 0o020;
-        }
-        if p.group_exec {
-            mode |= 0o010;
-        }
-        if p.other_read {
-            mode |= 0o004;
-        }
-        if p.other_write {
-            mode |= 0o002;
-        }
-        if p.other_exec {
-            mode |= 0o001;
-        }
-        Some(mode)
-    };
-
-    FileEntry {
-        name,
-        path,
-        is_dir,
-        is_symlink,
-        size,
-        modified,
-        permissions,
-    }
+fn format_remote_metadata(dir_entry: &DirEntry) -> FileEntry {
+    format_file_attributes(
+        dir_entry.file_name(),
+        dir_entry.path(),
+        &dir_entry.metadata(),
+    )
 }
+
 pub async fn sftp_list_dir(
     app: Arc<Ctx>,
     host_id: String,
     path: String,
 ) -> Result<Vec<FileEntry>, String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    std::thread::spawn(move || {
-        let manager = app.sftp.clone();
-        let result = list_remote_dir_blocking(&manager, &host_id, &path);
-        let _ = tx.send(result);
-    });
-    rx.await
-        .map_err(|e| format!("sftp list thread failed: {}", e))?
+    ops_core::rt::run(async move {
+        let entry = get_session_entry(&app.sftp, &host_id)?;
+        let sftp = entry.sftp.lock().await;
+
+        let read_dir = sftp
+            .read_dir(&path)
+            .await
+            .map_err(|e| format!("read_dir failed: {}", e))?;
+
+        let items: Vec<DirEntry> = read_dir.collect();
+        let mut result: Vec<FileEntry> = items
+            .iter()
+            .filter_map(|item| {
+                let name = item.file_name();
+                if name == "." || name == ".." {
+                    return None;
+                }
+                Some(format_remote_metadata(item))
+            })
+            .collect();
+
+        result.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+
+        Ok(result)
+    })
+    .await?
 }
 
-fn list_remote_dir_blocking(
-    manager: &SftpManager,
-    host_id: &str,
-    path: &str,
-) -> Result<Vec<FileEntry>, String> {
-    let entry = manager
-        .sessions
-        .get(host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-
-    let read_dir = entry
-        .lease
-        .block_on(sftp.read_dir(path))
-        .map_err(|e| format!("read_dir failed: {}", e))?;
-
-    let items: Vec<DirEntry> = read_dir.collect();
-
-    let mut result: Vec<FileEntry> = items
-        .iter()
-        .filter_map(|item| {
-            let name = item.file_name();
-            if name == "." || name == ".." {
-                return None;
-            }
-            Some(format_remote_metadata(item))
-        })
-        .collect();
-
-    result.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
-
-    Ok(result)
-}
 pub fn sftp_stat(
     manager: &SftpManager,
     host_id: String,
     path: String,
 ) -> Result<FileEntry, String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    let metadata = entry
-        .lease
-        .block_on(sftp.metadata(&path))
-        .map_err(|e| format!("stat failed: {}", e))?;
-    let name = Path::new(&path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("")
-        .to_string();
-    Ok(format_remote_stat(name, path, &metadata))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        let metadata = sftp
+            .metadata(&path)
+            .await
+            .map_err(|e| format!("stat failed: {}", e))?;
+        let name = Path::new(&path)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(format_file_attributes(name, path, &metadata))
+    })
 }
-pub async fn sftp_read_file(
+
+/// 读取远端文件原始字节（供同进程内部预览复用，避免先转 Base64 再解码的 3× 峰值内存）。
+pub async fn sftp_read_file_bytes(
     app: Arc<Ctx>,
     host_id: String,
     path: String,
     max_size: Option<u64>,
-) -> Result<String, String> {
-    run_on_blocking_thread("sftp read file", move || {
-        let db = app.core.db.clone();
-        let manager = app.sftp.clone();
-        let pool = app.registry.clone();
+) -> Result<Vec<u8>, String> {
+    ops_core::rt::run(async move {
+        let entry = ensure_sftp_session_async(&app, &host_id).await?;
+        let sftp = entry.sftp.lock().await;
 
-        ensure_sftp_session(&db, &manager, &pool, &host_id)?;
-        let entry = manager
-            .sessions
-            .get(&host_id)
-            .ok_or("sftp session not found")?;
-        let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-
-        let metadata = entry
-            .lease
-            .block_on(sftp.metadata(&path))
+        let limit = max_size.unwrap_or(10 * 1024 * 1024);
+        let metadata = sftp
+            .metadata(&path)
+            .await
             .map_err(|e| format!("stat failed: {}", e))?;
         let file_size = metadata.len();
-        let limit = max_size.unwrap_or(10 * 1024 * 1024);
         if file_size > limit {
             return Err(format!(
                 "文件过大 ({} bytes)，预览限制 {} bytes",
@@ -422,14 +330,38 @@ pub async fn sftp_read_file(
             ));
         }
 
-        entry
-            .lease
-            .block_on(sftp.read(&path))
-            .map(|bytes| BASE64.encode(&bytes))
-            .map_err(|e| format!("read failed: {}", e))
+        // Bounded read prevents TOCTOU memory exhaustion if the remote file grows after stat.
+        let file = sftp
+            .open(&path)
+            .await
+            .map_err(|e| format!("read failed: {}", e))?;
+        let mut bytes = Vec::with_capacity((file_size.min(limit) as usize).min(1024 * 1024));
+        let mut bounded = file.take(limit.saturating_add(1));
+        bounded
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|e| format!("read failed: {}", e))?;
+        if (bytes.len() as u64) > limit {
+            return Err(format!(
+                "文件过大 (>{} bytes)，预览限制 {} bytes",
+                limit, limit
+            ));
+        }
+        Ok(bytes)
     })
-    .await
+    .await?
 }
+
+pub async fn sftp_read_file(
+    app: Arc<Ctx>,
+    host_id: String,
+    path: String,
+    max_size: Option<u64>,
+) -> Result<String, String> {
+    let bytes = sftp_read_file_bytes(app, host_id, path, max_size).await?;
+    Ok(BASE64.encode(&bytes))
+}
+
 pub fn sftp_mkdir(
     db: &Database,
     manager: &SftpManager,
@@ -443,7 +375,7 @@ pub fn sftp_mkdir(
     }
 
     let first_error = mkdir_result.unwrap_err();
-    drop(manager.sessions.remove(&host_id));
+    let _ = manager.sessions.remove(&host_id);
     let retry_result = attempt_sftp_mkdir(db, manager, pool, &host_id, &path);
     retry_result.map_err(|e| format!("{} (重试后仍失败: {})", first_error, e))
 }
@@ -455,33 +387,30 @@ fn attempt_sftp_mkdir(
     host_id: &str,
     path: &str,
 ) -> Result<(), String> {
-    ensure_sftp_session(db, manager, pool, host_id)?;
-    let entry = manager
-        .sessions
-        .get(host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    entry
-        .lease
-        .block_on(sftp.create_dir(path))
-        .map_err(|e| format!("mkdir failed: {}", e))
+    let entry = ensure_sftp_session_blocking(db, manager, pool, host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        sftp.create_dir(path)
+            .await
+            .map_err(|e| format!("mkdir failed: {}", e))
+    })
 }
+
 pub fn sftp_rename(
     manager: &SftpManager,
     host_id: String,
     old_path: String,
     new_path: String,
 ) -> Result<(), String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    entry
-        .lease
-        .block_on(sftp.rename(&old_path, &new_path))
-        .map_err(|e| format!("rename failed: {}", e))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        sftp.rename(&old_path, &new_path)
+            .await
+            .map_err(|e| format!("rename failed: {}", e))
+    })
 }
+
 /// Sets the permission bits (`0o644` style) of a remote file or directory.
 pub fn sftp_chmod(
     manager: &SftpManager,
@@ -489,42 +418,79 @@ pub fn sftp_chmod(
     path: String,
     mode: u32,
 ) -> Result<(), String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    let attrs = FileAttributes {
-        permissions: Some(mode & 0o7777),
-        ..Default::default()
-    };
-    entry
-        .lease
-        .block_on(sftp.set_metadata(&path, attrs))
-        .map_err(|e| format!("chmod failed: {}", e))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        let attrs = FileAttributes {
+            permissions: Some(mode & 0o7777),
+            ..Default::default()
+        };
+        sftp.set_metadata(&path, attrs)
+            .await
+            .map_err(|e| format!("chmod failed: {}", e))
+    })
 }
+
 pub fn sftp_remove(manager: &SftpManager, host_id: String, path: String) -> Result<(), String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    entry
-        .lease
-        .block_on(sftp.remove_file(&path))
-        .map_err(|e| format!("remove failed: {}", e))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        sftp.remove_file(&path)
+            .await
+            .map_err(|e| format!("remove failed: {}", e))
+    })
 }
+
 pub fn sftp_rmdir(manager: &SftpManager, host_id: String, path: String) -> Result<(), String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    entry
-        .lease
-        .block_on(sftp.remove_dir(&path))
-        .map_err(|e| format!("rmdir failed: {}", e))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        sftp.remove_dir(&path)
+            .await
+            .map_err(|e| format!("rmdir failed: {}", e))
+    })
 }
+
+const SFTP_TRANSFER_IO_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// 生成与目标路径同目录的唯一 `.part` 临时文件路径，用于原子下载写入。
+pub(crate) fn part_path_for(target: &Path) -> PathBuf {
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("download");
+    let part_name = format!(".{}.{}.part", file_name, uuid::Uuid::new_v4());
+    match target.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.join(part_name),
+        _ => PathBuf::from(part_name),
+    }
+}
+
+/// 下载临时 `.part` 文件的 RAII 清理守卫：在未调用 `commit()` 前若提前返回、报错或 Future 被取消，
+/// 析构时自动删除尚未完成提交的 `.part` 残余文件。
+pub(crate) struct TempPartGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempPartGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    pub(crate) fn commit(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempPartGuard {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub async fn sftp_upload(
     app: Arc<Ctx>,
     host_id: String,
@@ -532,102 +498,100 @@ pub async fn sftp_upload(
     remote_path: String,
     transfer_id: String,
 ) -> Result<(), String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let app_for_thread = app.clone();
-    std::thread::spawn(move || {
-        let manager = app_for_thread.sftp.clone();
-        let result = upload_file_blocking(
-            app_for_thread.clone(),
-            &manager,
-            &host_id,
-            &local_path,
-            &remote_path,
-            &transfer_id,
+    reject_suspicious_local_path(&local_path)?;
+    ops_core::rt::run(async move {
+        let local = PathBuf::from(&local_path);
+        let metadata = tokio::fs::metadata(&local)
+            .await
+            .map_err(|_| format!("local file not found: {}", local_path))?;
+        let file_size = metadata.len();
+
+        let entry = get_session_entry(&app.sftp, &host_id)?;
+        // 在共享传输上开启独立 SFTP 通道，避免大文件上传长持会话锁阻塞目录浏览
+        let sftp = entry.lease.open_sftp_session().await?;
+
+        app.emit(
+            &format!("sftp-transfer:{}:start", transfer_id),
+            serde_json::json!({ "fileSize": file_size }),
         );
-        let _ = tx.send(result);
-    });
-    rx.await
-        .map_err(|e| format!("upload thread failed: {}", e))?
-}
 
-fn upload_file_blocking(
-    app: Arc<Ctx>,
-    manager: &SftpManager,
-    host_id: &str,
-    local_path: &str,
-    remote_path: &str,
-    transfer_id: &str,
-) -> Result<(), String> {
-    let local = Path::new(local_path);
-    if !local.exists() {
-        return Err(format!("local file not found: {}", local_path));
-    }
-
-    let file_size = local.metadata().map(|m| m.len()).unwrap_or(0);
-
-    let entry = manager
-        .sessions
-        .get(host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-
-    app.emit(
-        &format!("sftp-transfer:{}:start", transfer_id),
-        serde_json::json!({ "fileSize": file_size }),
-    );
-
-    let start = Instant::now();
-    let result: Result<(), String> = entry.lease.block_on(async {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        // 用 tokio async 读本地文件,避免在 async 块内同步阻塞 executor
-        let mut local_file = tokio::fs::File::open(local)
-            .await
-            .map_err(|e| format!("open local: {}", e))?;
-        let mut file = sftp
-            .create(remote_path)
-            .await
-            .map_err(|e| format!("{}", e))?;
-        let mut buffer = vec![0u8; SFTP_TRANSFER_CHUNK_SIZE];
-
-        loop {
-            let read_bytes = local_file
-                .read(&mut buffer)
+        let start = Instant::now();
+        let result: Result<(), String> = async {
+            let mut local_file = tokio::fs::File::open(&local)
                 .await
-                .map_err(|e| format!("read local: {}", e))?;
-            if read_bytes == 0 {
-                break;
-            }
-            file.write_all(&buffer[..read_bytes])
+                .map_err(|e| format!("open local: {}", e))?;
+            let mut file =
+                tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, sftp.create(&remote_path))
+                    .await
+                    .map_err(|_| "create remote file timed out".to_string())?
+                    .map_err(|e| format!("{}", e))?;
+            let mut buffer = vec![0u8; SFTP_TRANSFER_CHUNK_SIZE];
+
+            loop {
+                let read_bytes = local_file
+                    .read(&mut buffer)
+                    .await
+                    .map_err(|e| format!("read local: {}", e))?;
+                if read_bytes == 0 {
+                    break;
+                }
+                tokio::time::timeout(
+                    SFTP_TRANSFER_IO_TIMEOUT,
+                    file.write_all(&buffer[..read_bytes]),
+                )
                 .await
+                .map_err(|_| "write remote chunk timed out".to_string())?
                 .map_err(|e| format!("{}", e))?;
-        }
+            }
 
-        file.flush().await.map_err(|e| format!("{}", e))?;
-        file.shutdown().await.map_err(|e| format!("{}", e))?;
-        Ok(())
-    });
-
-    match result {
-        Ok(()) => {
-            app.emit(
-                &format!("sftp-transfer:{}:done", transfer_id),
-                serde_json::json!({
-                    "success": true,
-                    "fileSize": file_size,
-                    "durationMs": start.elapsed().as_millis() as u64,
-                }),
-            );
+            tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, file.flush())
+                .await
+                .map_err(|_| "flush remote file timed out".to_string())?
+                .map_err(|e| format!("{}", e))?;
+            tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, file.shutdown())
+                .await
+                .map_err(|_| "close remote file timed out".to_string())?
+                .map_err(|e| format!("{}", e))?;
             Ok(())
         }
-        Err(e) => {
-            app.emit(
-                &format!("sftp-transfer:{}:done", transfer_id),
-                serde_json::json!({ "success": false, "error": e.to_string() }),
-            );
-            Err(format!("upload failed: {}", e))
+        .await;
+
+        match result {
+            Ok(()) => {
+                app.emit(
+                    &format!("sftp-transfer:{}:done", transfer_id),
+                    serde_json::json!({
+                        "success": true,
+                        "fileSize": file_size,
+                        "durationMs": start.elapsed().as_millis() as u64,
+                    }),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                app.emit(
+                    &format!("sftp-transfer:{}:done", transfer_id),
+                    serde_json::json!({ "success": false, "error": e }),
+                );
+                Err(format!("upload failed: {}", e))
+            }
         }
-    }
+    })
+    .await?
 }
+
+/// 强制校验 `LocalFsManager` 授权目录边界的 SFTP 上传入口，供外部或非可信选择器路径调用。
+pub async fn sftp_upload_authorized(
+    app: Arc<Ctx>,
+    host_id: String,
+    local_path: String,
+    remote_path: String,
+    transfer_id: String,
+) -> Result<(), String> {
+    app.local_fs.ensure_authorized(&local_path)?;
+    sftp_upload(app, host_id, local_path, remote_path, transfer_id).await
+}
+
 pub async fn sftp_download(
     app: Arc<Ctx>,
     host_id: String,
@@ -635,128 +599,150 @@ pub async fn sftp_download(
     local_path: String,
     transfer_id: String,
 ) -> Result<(), String> {
-    let (tx, rx) = tokio::sync::oneshot::channel();
-    let app_for_thread = app.clone();
-    std::thread::spawn(move || {
-        let manager = app_for_thread.sftp.clone();
-        let result = download_file_blocking(
-            app_for_thread.clone(),
-            &manager,
-            &host_id,
-            &remote_path,
-            &local_path,
-            &transfer_id,
-        );
-        let _ = tx.send(result);
-    });
-    rx.await
-        .map_err(|e| format!("download thread failed: {}", e))?
-}
+    reject_suspicious_local_path(&local_path)?;
+    ops_core::rt::run(async move {
+        let entry = get_session_entry(&app.sftp, &host_id)?;
+        // 开启独立 SFTP 通道避免下载期间阻塞同一主机的目录操作
+        let sftp = entry.lease.open_sftp_session().await?;
 
-fn download_file_blocking(
-    app: Arc<Ctx>,
-    manager: &SftpManager,
-    host_id: &str,
-    remote_path: &str,
-    local_path: &str,
-    transfer_id: &str,
-) -> Result<(), String> {
-    let entry = manager
-        .sessions
-        .get(host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-
-    let metadata = entry
-        .lease
-        .block_on(sftp.metadata(remote_path))
-        .map_err(|e| format!("stat failed: {}", e))?;
-    let file_size = metadata.len();
-
-    let local_target = PathBuf::from(local_path);
-    if let Some(parent) = local_target.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create local parent: {}", e))?;
-    }
-
-    app.emit(
-        &format!("sftp-transfer:{}:start", transfer_id),
-        serde_json::json!({ "fileSize": file_size }),
-    );
-
-    let start = Instant::now();
-    let result: Result<(), String> = entry.lease.block_on(async {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let mut remote_file = sftp.open(remote_path).await.map_err(|e| format!("{}", e))?;
-        // 用 tokio async 写本地文件,避免在 async 块内同步阻塞 executor
-        let mut local_file = tokio::fs::File::create(&local_target)
+        let metadata = tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, sftp.metadata(&remote_path))
             .await
-            .map_err(|e| format!("create local: {}", e))?;
-        let mut buffer = vec![0u8; SFTP_TRANSFER_CHUNK_SIZE];
+            .map_err(|_| "stat timed out".to_string())?
+            .map_err(|e| format!("stat failed: {}", e))?;
+        let file_size = metadata.len();
 
-        loop {
-            let read_bytes = remote_file
-                .read(&mut buffer)
-                .await
-                .map_err(|e| format!("{}", e))?;
-            if read_bytes == 0 {
-                break;
+        let local_target = PathBuf::from(&local_path);
+        if let Some(parent) = local_target.parent() {
+            if !parent.as_os_str().is_empty() {
+                tokio::fs::create_dir_all(parent)
+                    .await
+                    .map_err(|e| format!("create local parent: {}", e))?;
             }
-            local_file
-                .write_all(&buffer[..read_bytes])
-                .await
-                .map_err(|e| format!("write local: {}", e))?;
         }
 
-        local_file
-            .flush()
-            .await
-            .map_err(|e| format!("flush local: {}", e))?;
-        Ok(())
-    });
+        app.emit(
+            &format!("sftp-transfer:{}:start", transfer_id),
+            serde_json::json!({ "fileSize": file_size }),
+        );
 
-    match result {
-        Ok(()) => {
-            app.emit(
-                &format!("sftp-transfer:{}:done", transfer_id),
-                serde_json::json!({
-                    "success": true,
-                    "fileSize": file_size,
-                    "durationMs": start.elapsed().as_millis() as u64,
-                }),
-            );
+        let start = Instant::now();
+        let part_path = part_path_for(&local_target);
+        let mut part_guard = TempPartGuard::new(part_path.clone());
+        let result: Result<(), String> = async {
+            let mut remote_file =
+                tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, sftp.open(&remote_path))
+                    .await
+                    .map_err(|_| "open remote file timed out".to_string())?
+                    .map_err(|e| format!("{}", e))?;
+            let mut local_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&part_path)
+                .await
+                .map_err(|e| format!("create local temp: {}", e))?;
+            let mut buffer = vec![0u8; SFTP_TRANSFER_CHUNK_SIZE];
+
+            loop {
+                let read_bytes =
+                    tokio::time::timeout(SFTP_TRANSFER_IO_TIMEOUT, remote_file.read(&mut buffer))
+                        .await
+                        .map_err(|_| "read remote chunk timed out".to_string())?
+                        .map_err(|e| format!("{}", e))?;
+                if read_bytes == 0 {
+                    break;
+                }
+                local_file
+                    .write_all(&buffer[..read_bytes])
+                    .await
+                    .map_err(|e| format!("write local: {}", e))?;
+            }
+
+            local_file
+                .flush()
+                .await
+                .map_err(|e| format!("flush local: {}", e))?;
+            local_file
+                .sync_all()
+                .await
+                .map_err(|e| format!("sync local: {}", e))?;
+            drop(local_file);
+            tokio::fs::rename(&part_path, &local_target)
+                .await
+                .map_err(|e| format!("rename local target: {}", e))?;
+            part_guard.commit();
             Ok(())
         }
-        Err(e) => {
-            app.emit(
-                &format!("sftp-transfer:{}:done", transfer_id),
-                serde_json::json!({ "success": false, "error": e.to_string() }),
-            );
-            Err(format!("download failed: {}", e))
+        .await;
+
+        match result {
+            Ok(()) => {
+                app.emit(
+                    &format!("sftp-transfer:{}:done", transfer_id),
+                    serde_json::json!({
+                        "success": true,
+                        "fileSize": file_size,
+                        "durationMs": start.elapsed().as_millis() as u64,
+                    }),
+                );
+                Ok(())
+            }
+            Err(e) => {
+                app.emit(
+                    &format!("sftp-transfer:{}:done", transfer_id),
+                    serde_json::json!({ "success": false, "error": e }),
+                );
+                Err(format!("download failed: {}", e))
+            }
         }
-    }
+    })
+    .await?
 }
+
+/// 强制校验 `LocalFsManager` 授权目录边界的 SFTP 下载入口，供外部或非可信选择器路径调用。
+pub async fn sftp_download_authorized(
+    app: Arc<Ctx>,
+    host_id: String,
+    remote_path: String,
+    local_path: String,
+    transfer_id: String,
+) -> Result<(), String> {
+    app.local_fs.ensure_authorized(&local_path)?;
+    sftp_download(app, host_id, remote_path, local_path, transfer_id).await
+}
+
 pub fn sftp_home_dir(manager: &SftpManager, host_id: String) -> Result<String, String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    entry
-        .lease
-        .block_on(sftp.canonicalize("."))
-        .map_err(|e| format!("home dir failed: {}", e))
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        sftp.canonicalize(".")
+            .await
+            .map_err(|e| format!("home dir failed: {}", e))
+    })
 }
+
 pub fn sftp_exists(manager: &SftpManager, host_id: String, path: String) -> Result<bool, String> {
-    let entry = manager
-        .sessions
-        .get(&host_id)
-        .ok_or("sftp session not found")?;
-    let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
-    match entry.lease.block_on(sftp.try_exists(&path)) {
-        Ok(exists) => Ok(exists),
-        Err(_) => Ok(false),
+    let entry = get_session_entry(manager, &host_id)?;
+    entry.lease.block_on(async {
+        let sftp = entry.sftp.lock().await;
+        // `try_exists` already maps SFTP NoSuchFile to Ok(false) and propagates transport errors.
+        sftp.try_exists(&path)
+            .await
+            .map_err(|e| format!("exists failed: {}", e))
+    })
+}
+
+/// 安全包装远端 CLI 路径：对相对路径中可能触发选项注入（`-` 开头）或 GNU `tar` 远程主机解析（含 `:`）的路径添加 `./` 前缀。
+fn safe_remote_cli_path(path: &str) -> String {
+    if !path.starts_with('/')
+        && !path.starts_with("./")
+        && (path.starts_with('-') || path.contains(':'))
+    {
+        format!("./{}", path)
+    } else {
+        path.to_string()
     }
 }
+
 pub fn sftp_extract_archive(
     db: &Database,
     pool: &crate::ssh::SshConnectionRegistry,
@@ -789,44 +775,56 @@ pub fn sftp_extract_archive(
         let parent = Path::new(&archive_path)
             .parent()
             .and_then(|p| p.to_str())
-            .unwrap_or("/tmp");
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".");
         format!("{}/{}", parent, base)
     } else {
         target_dir
     };
 
-    let quoted_target = shell_quote(&target)?;
-    let quoted_archive = shell_quote(&archive_path)?;
+    let safe_target = safe_remote_cli_path(&target);
+    let safe_archive = safe_remote_cli_path(&archive_path);
+    let quoted_target = shell_quote(&safe_target)?;
+    let quoted_archive = shell_quote(&safe_archive)?;
     let command = match ext.as_str() {
         "gz" | "tgz" => format!(
-            "mkdir -p {} && tar xzf {} -C {}",
+            "mkdir -p -- {} && tar -xzf {} -C {}",
             quoted_target, quoted_archive, quoted_target
         ),
         "bz2" | "tbz2" => format!(
-            "mkdir -p {} && tar xjf {} -C {}",
+            "mkdir -p -- {} && tar -xjf {} -C {}",
             quoted_target, quoted_archive, quoted_target
         ),
         "xz" | "txz" => format!(
-            "mkdir -p {} && tar xJf {} -C {}",
+            "mkdir -p -- {} && tar -xJf {} -C {}",
             quoted_target, quoted_archive, quoted_target
         ),
         "tar" => format!(
-            "mkdir -p {} && tar xf {} -C {}",
+            "mkdir -p -- {} && tar -xf {} -C {}",
             quoted_target, quoted_archive, quoted_target
         ),
         "zip" => format!(
-            "mkdir -p {} && unzip -o {} -d {}",
-            quoted_target, quoted_archive, quoted_target
+            "mkdir -p -- {} && unzip -o -d {} -- {}",
+            quoted_target, quoted_target, quoted_archive
         ),
         "7z" => format!(
-            "mkdir -p {} && 7z x {} -o{} -y",
-            quoted_target, quoted_archive, quoted_target
+            "mkdir -p -- {} && 7z x -y -o{} -- {}",
+            quoted_target, quoted_target, quoted_archive
         ),
         _ => return Err(format!("不支持的压缩格式: .{}", ext)),
     };
 
-    let config = load_host_config(db, pool, &host_id)?;
-    let output = pool.execute(&host_id, &config, &command, 60)?;
+    let batch = crate::hosts::load_hosts_batch(db, pool, std::slice::from_ref(&host_id))?;
+    let (config, jump_configs) = batch
+        .into_iter()
+        .find(|(id, _, _, _)| id == &host_id)
+        .map(|(_, _, cfg, jumps)| (cfg, jumps))
+        .ok_or_else(|| format!("host not found: {}", host_id))?;
+    let output = if jump_configs.is_empty() {
+        pool.execute(&host_id, &config, &command, 60)?
+    } else {
+        pool.execute_with_jump(&host_id, &config, &jump_configs, &command, 60)?
+    };
     Ok(output)
 }
 
@@ -837,140 +835,113 @@ pub struct TreeNode {
     pub is_dir: bool,
     pub children: Vec<TreeNode>,
 }
+
 pub async fn sftp_read_file_tree(
     app: Arc<Ctx>,
     host_id: String,
     path: String,
     max_depth: Option<u32>,
 ) -> Result<TreeNode, String> {
-    run_on_blocking_thread("sftp read file tree", move || {
+    ops_core::rt::run(async move {
         let depth = max_depth.unwrap_or(3);
-        let manager = app.sftp.clone();
-        let entry = manager
-            .sessions
-            .get(&host_id)
-            .ok_or("sftp session not found")?;
-        let sftp = entry.sftp.lock().map_err(|e| e.to_string())?;
+        let entry = get_session_entry(&app.sftp, &host_id)?;
+        let sftp = entry.sftp.lock().await;
         let name = Path::new(&path)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("")
             .to_string();
         let mut visited = 0usize;
-        read_tree_node(&sftp, &entry.lease, &path, &name, depth, 0, &mut visited)
+        read_tree_node(&sftp, &path, &name, depth, 0, None, &mut visited).await
     })
-    .await
+    .await?
 }
 
-fn read_tree_node(
-    sftp: &russh_sftp::client::SftpSession,
-    connection: &ssh::SharedSshChannelLease,
-    path: &str,
-    name: &str,
+fn read_tree_node<'a>(
+    sftp: &'a russh_sftp::client::SftpSession,
+    path: &'a str,
+    name: &'a str,
     max_depth: u32,
     current_depth: u32,
-    visited: &mut usize,
-) -> Result<TreeNode, String> {
-    *visited += 1;
-    if *visited > MAX_SFTP_TREE_NODES {
-        return Err("目录树节点过多，请缩小范围后重试".to_string());
-    }
-    let metadata = connection
-        .block_on(sftp.metadata(path))
-        .map_err(|e| format!("stat {} failed: {}", path, e))?;
-    let is_dir = metadata.is_dir();
-
-    if !is_dir || current_depth >= max_depth {
-        return Ok(TreeNode {
-            name: name.to_string(),
-            path: path.to_string(),
-            is_dir,
-            children: vec![],
-        });
-    }
-
-    let items: Vec<DirEntry> = connection
-        .block_on(sftp.read_dir(path))
-        .map_err(|e| format!("read_dir {} failed: {}", path, e))?
-        .collect();
-
-    let mut entries: Vec<FileEntry> = items
-        .iter()
-        .filter_map(|item| {
-            let item_name = item.file_name();
-            if item_name == "." || item_name == ".." {
-                return None;
+    known_is_dir: Option<bool>,
+    visited: &'a mut usize,
+) -> Pin<Box<dyn Future<Output = Result<TreeNode, String>> + Send + 'a>> {
+    Box::pin(async move {
+        *visited += 1;
+        if *visited > MAX_SFTP_TREE_NODES {
+            return Err(TREE_LIMIT_ERROR.to_string());
+        }
+        // 子节点直接复用父级 `read_dir` 返回的目录项类型（排除软链循环），仅根节点执行一次 lstat RTT。
+        let is_dir = match known_is_dir {
+            Some(is_dir) => is_dir,
+            None => {
+                let metadata = sftp
+                    .symlink_metadata(path)
+                    .await
+                    .map_err(|e| format!("stat {} failed: {}", path, e))?;
+                metadata.is_dir() && !metadata.is_symlink()
             }
-            Some(format_remote_metadata(item))
-        })
-        .collect();
+        };
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+        if !is_dir || current_depth >= max_depth {
+            return Ok(TreeNode {
+                name: name.to_string(),
+                path: path.to_string(),
+                is_dir,
+                children: vec![],
+            });
+        }
 
-    let child_nodes: Vec<TreeNode> = entries
-        .iter()
-        .filter_map(|child| {
-            read_tree_node(
+        let items: Vec<DirEntry> = sftp
+            .read_dir(path)
+            .await
+            .map_err(|e| format!("read_dir {} failed: {}", path, e))?
+            .collect();
+
+        let mut entries: Vec<FileEntry> = items
+            .iter()
+            .filter_map(|item| {
+                let item_name = item.file_name();
+                if item_name == "." || item_name == ".." {
+                    return None;
+                }
+                Some(format_remote_metadata(item))
+            })
+            .collect();
+
+        entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
+
+        let mut child_nodes = Vec::with_capacity(entries.len());
+        for child in &entries {
+            let child_is_dir = child.is_dir && !child.is_symlink;
+            match read_tree_node(
                 sftp,
-                connection,
                 &child.path,
                 &child.name,
                 max_depth,
                 current_depth + 1,
+                Some(child_is_dir),
                 visited,
             )
-            .ok()
-        })
-        .collect();
+            .await
+            {
+                Ok(node) => child_nodes.push(node),
+                Err(err) if err == TREE_LIMIT_ERROR => return Err(err),
+                Err(_) => {
+                    // Skip unreadable child entries (e.g. permission denied) while still propagating node cap.
+                }
+            }
+        }
 
-    Ok(TreeNode {
-        name: name.to_string(),
-        path: path.to_string(),
-        is_dir: true,
-        children: child_nodes,
+        Ok(TreeNode {
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir: true,
+            children: child_nodes,
+        })
     })
 }
 
-fn ensure_sftp_session(
-    db: &Database,
-    manager: &SftpManager,
-    pool: &ssh::SshConnectionRegistry,
-    host_id: &str,
-) -> Result<(), String> {
-    if let Some(entry) = manager.sessions.get(host_id) {
-        if !entry.lease.is_closed() {
-            eprintln!("[SFTP] Session for {} exists, reusing", host_id);
-            return Ok(());
-        }
-        eprintln!(
-            "[SFTP] Session for {} exists but connection is closed, removing stale session",
-            host_id
-        );
-    } else {
-        eprintln!("[SFTP] No session for {}, creating new one", host_id);
-    }
-    drop(manager.sessions.remove(host_id));
-    let config = load_host_config(db, pool, host_id)?;
-    eprintln!(
-        "[SFTP] Opening SFTP session for {}@{}:{}",
-        config.username, config.host, config.port
-    );
-    let pooled_sftp = pool.open_sftp_session(host_id, &config, 10)?;
-    let ssh::PooledSftpSession { sftp, lease } = pooled_sftp;
-    manager.sessions.insert(
-        host_id.to_string(),
-        SftpSessionEntry {
-            sftp: Mutex::new(sftp),
-            lease,
-        },
-    );
-    eprintln!("[SFTP] Session for {} created successfully", host_id);
-    Ok(())
-}
 pub fn sftp_write_file(
     db: &Database,
     manager: &SftpManager,
@@ -980,32 +951,16 @@ pub fn sftp_write_file(
     content: String,
 ) -> Result<(), String> {
     let data = content.into_bytes();
-    eprintln!(
-        "[SFTP] write_file host={} path={} size={}bytes",
-        host_id,
-        path,
-        data.len()
-    );
-
     let write_result = attempt_sftp_write(db, manager, pool, &host_id, &path, &data);
     if write_result.is_ok() {
-        eprintln!("[SFTP] write_file OK host={} path={}", host_id, path);
         return Ok(());
     }
 
     let first_error = write_result.unwrap_err();
     eprintln!("[SFTP] Write failed, reconnecting: {}", first_error);
-    drop(manager.sessions.remove(&host_id));
+    let _ = manager.sessions.remove(&host_id);
 
     let retry_result = attempt_sftp_write(db, manager, pool, &host_id, &path, &data);
-    if retry_result.is_ok() {
-        eprintln!("[SFTP] write_file retry OK host={} path={}", host_id, path);
-    } else {
-        eprintln!(
-            "[SFTP] write_file retry also failed: {:?}",
-            retry_result.as_ref().err()
-        );
-    }
     retry_result.map_err(|e| format!("{} (重试后仍失败: {})", first_error, e))
 }
 
@@ -1017,37 +972,21 @@ fn attempt_sftp_write(
     path: &str,
     data: &[u8],
 ) -> Result<(), String> {
-    ensure_sftp_session(db, manager, pool, host_id)?;
-    let entry = manager.sessions.get(host_id).ok_or_else(|| {
-        eprintln!("[SFTP] session not found after ensure for {}", host_id);
-        "sftp session not found".to_string()
-    })?;
-    let sftp = entry.sftp.lock().map_err(|e| {
-        eprintln!("[SFTP] mutex lock failed for {}: {}", host_id, e);
-        e.to_string()
-    })?;
-    eprintln!(
-        "[SFTP] Starting write {}bytes to {} on host {}",
-        data.len(),
-        path,
-        host_id
-    );
-    let write_result = entry.lease.block_on(async {
-        use tokio::io::AsyncWriteExt;
-
-        let mut file = sftp
-            .create(path)
-            .await
-            .map_err(|e| format!("create: {}", e))?;
-        file.write_all(data)
-            .await
-            .map_err(|e| format!("write_all: {}", e))?;
-        file.flush().await.map_err(|e| format!("flush: {}", e))?;
-        file.shutdown().await.map_err(|e| format!("close: {}", e))?;
-        Ok::<(), String>(())
-    });
-    write_result.map_err(|e| {
-        eprintln!("[SFTP] write failed: {}", e);
-        format!("write failed: {}", e)
-    })
+    let entry = ensure_sftp_session_blocking(db, manager, pool, host_id)?;
+    entry
+        .lease
+        .block_on(async {
+            let sftp = entry.sftp.lock().await;
+            let mut file = sftp
+                .create(path)
+                .await
+                .map_err(|e| format!("create: {}", e))?;
+            file.write_all(data)
+                .await
+                .map_err(|e| format!("write_all: {}", e))?;
+            file.flush().await.map_err(|e| format!("flush: {}", e))?;
+            file.shutdown().await.map_err(|e| format!("close: {}", e))?;
+            Ok::<(), String>(())
+        })
+        .map_err(|e| format!("write failed: {}", e))
 }

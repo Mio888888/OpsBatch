@@ -45,7 +45,7 @@ fn key(kind: &str, id: &str) -> String {
 fn put(kind: &str, id: &str, value: &str) -> Result<(), String> {
     store()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .insert(key(kind, id), value.to_string());
     Ok(())
 }
@@ -53,14 +53,17 @@ fn put(kind: &str, id: &str, value: &str) -> Result<(), String> {
 fn get(kind: &str, id: &str) -> Result<String, SecretError> {
     store()
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .get(&key(kind, id))
         .cloned()
         .ok_or(SecretError::Missing)
 }
 
 fn del(kind: &str, id: &str) -> Result<(), String> {
-    store().lock().unwrap().remove(&key(kind, id));
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&key(kind, id));
     Ok(())
 }
 
@@ -83,6 +86,8 @@ pub fn is_local_vault_unlocked_command() -> bool {
 pub fn unlock_local_vault(_master_key: Option<String>) -> Result<(), String> {
     Ok(())
 }
+
+pub fn lock_local_vault() {}
 
 pub fn store_api_key(provider: &str, api_key: &str) -> Result<(), String> {
     put("api_key", provider, api_key)
@@ -152,4 +157,7 @@ pub fn store_ssh_host_key(host_id: &str, fingerprint: &str) -> Result<(), String
 }
 pub fn get_ssh_host_key(host_id: &str) -> Result<String, SecretError> {
     get("ssh_host_key", host_id)
+}
+pub fn delete_ssh_host_key(host_id: &str) -> Result<(), String> {
+    del("ssh_host_key", host_id)
 }

@@ -1,5 +1,8 @@
 //! Batch command execution window. Port of `pages/Commands/CommandsPage.tsx`.
 
+use std::collections::HashMap;
+use std::ops::Range;
+
 use crate::scale::px;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
@@ -36,6 +39,30 @@ pub enum Tab {
     History,
 }
 
+struct CachedAnsi {
+    raw_output: String,
+    text: SharedString,
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+}
+
+fn build_ansi_runs(output: &str) -> (SharedString, Vec<(Range<usize>, HighlightStyle)>) {
+    let a = crate::ansi::parse(output);
+    let runs: Vec<(Range<usize>, HighlightStyle)> = a
+        .spans
+        .iter()
+        .map(|(g, c)| {
+            (
+                g.clone(),
+                HighlightStyle {
+                    color: Some(rgb(*c).into()),
+                    ..Default::default()
+                },
+            )
+        })
+        .collect();
+    (SharedString::from(a.text), runs)
+}
+
 pub struct BatchCommandsWindow {
     assets: Entity<AssetsStore>,
     library: Entity<LibraryStore>,
@@ -43,6 +70,7 @@ pub struct BatchCommandsWindow {
     concurrency: Entity<InputState>,
     timeout: Entity<InputState>,
     runs: Vec<HostRun>,
+    ansi_cache: HashMap<String, CachedAnsi>,
     active_task: Option<String>,
     executing: bool,
     tab: Tab,
@@ -52,6 +80,7 @@ pub struct BatchCommandsWindow {
     risk: Option<AiActionAssessment>,
     risk_loading: bool,
     run_task: Option<Task<()>>,
+    history_task: Option<Task<()>>,
     _subs: Vec<Subscription>,
     _tasks: Vec<Task<()>>,
 }
@@ -95,6 +124,7 @@ impl BatchCommandsWindow {
             concurrency,
             timeout,
             runs: Vec::new(),
+            ansi_cache: HashMap::new(),
             active_task: None,
             executing: false,
             tab: Tab::Execute,
@@ -104,6 +134,7 @@ impl BatchCommandsWindow {
             risk: None,
             risk_loading: false,
             run_task: None,
+            history_task: None,
             _subs: subs,
             _tasks: Vec::new(),
         };
@@ -203,7 +234,8 @@ impl BatchCommandsWindow {
 
     pub fn load_history(&mut self, cx: &mut Context<Self>) {
         let ctx = crate::services::ctx(cx);
-        self._tasks.push(cx.spawn(async move |this, cx| {
+        // 覆盖旧任务句柄，既防止句柄无限积累又自动取消过期的历史加载请求。
+        self.history_task = Some(cx.spawn(async move |this, cx| {
             let rows = ops_core::rt::run(async move {
                 ops_ssh::execution::list_execution_history(&ctx.db).await
             })
@@ -407,6 +439,7 @@ impl BatchCommandsWindow {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.run_task = None;
         self.runs.clear();
+        self.ansi_cache.clear();
         self.active_task = None;
         self.executing = false;
         cx.notify();
@@ -435,7 +468,22 @@ impl BatchCommandsWindow {
             .and_then(|r| r);
             let _ = cx.update(|window, cx| match details {
                 Ok(d) => {
-                    let view = cx.new(|_| ReplayDialog { details: d });
+                    let entries = d
+                        .into_iter()
+                        .map(|d| {
+                            let (text, runs) = if d.output.is_empty() {
+                                (SharedString::default(), Vec::new())
+                            } else {
+                                build_ansi_runs(&d.output)
+                            };
+                            ReplayEntry {
+                                detail: d,
+                                text,
+                                runs,
+                            }
+                        })
+                        .collect();
+                    let view = cx.new(|_| ReplayDialog { entries });
                     window.open_dialog(cx, move |dlg, _, _| {
                         dlg.title(t!("batchExec.replayTitle"))
                             .w(px(800.))
@@ -450,7 +498,37 @@ impl BatchCommandsWindow {
 
     // ---- rendering ----
 
-    fn output_text(r: &HostRun, theme: &gpui_kit::component::Theme) -> AnyElement {
+    fn refresh_ansi_cache(&mut self) {
+        self.ansi_cache
+            .retain(|id, _| self.runs.iter().any(|r| &r.host_id == id));
+        for r in &self.runs {
+            if r.output.is_empty() {
+                self.ansi_cache.remove(&r.host_id);
+                continue;
+            }
+            let up_to_date = self
+                .ansi_cache
+                .get(&r.host_id)
+                .is_some_and(|c| c.raw_output == r.output);
+            if !up_to_date {
+                let (text, runs) = build_ansi_runs(&r.output);
+                self.ansi_cache.insert(
+                    r.host_id.clone(),
+                    CachedAnsi {
+                        raw_output: r.output.clone(),
+                        text,
+                        runs,
+                    },
+                );
+            }
+        }
+    }
+
+    fn output_text(
+        r: &HostRun,
+        cached: Option<&CachedAnsi>,
+        theme: &gpui_kit::component::Theme,
+    ) -> AnyElement {
         if r.output.is_empty() {
             let msg = match r.status {
                 Status::Pending => t!("commands.waitingExecute"),
@@ -462,26 +540,17 @@ impl BatchCommandsWindow {
                 .child(msg)
                 .into_any_element();
         }
-        let a = crate::ansi::parse(&r.output);
-        let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = a
-            .spans
-            .iter()
-            .map(|(g, c)| {
-                (
-                    g.clone(),
-                    HighlightStyle {
-                        color: Some(rgb(*c).into()),
-                        ..Default::default()
-                    },
-                )
-            })
-            .collect();
-        StyledText::new(a.text)
-            .with_highlights(runs)
-            .into_any_element()
+        if let Some(c) = cached {
+            return StyledText::new(c.text.clone())
+                .with_highlights(c.runs.clone())
+                .into_any_element();
+        }
+        let (text, runs) = build_ansi_runs(&r.output);
+        StyledText::new(text).with_highlights(runs).into_any_element()
     }
 
-    fn execute_tab(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn execute_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.refresh_ansi_cache();
         let theme = cx.theme().clone();
         let (total, ok, failed, running) = stats(&self.runs);
         let selected = self.selected(cx);
@@ -581,9 +650,9 @@ impl BatchCommandsWindow {
                             .p_2()
                             .rounded(px(6.))
                             .bg(theme.muted)
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(12.))
-                            .child(Self::output_text(r, &theme)),
+                            .child(Self::output_text(r, self.ansi_cache.get(&r.host_id), &theme)),
                     )
                     .into_any_element()
             })
@@ -838,7 +907,7 @@ impl BatchCommandsWindow {
                             .flex_1()
                             .min_w_0()
                             .truncate()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(12.))
                             .child(cmd1),
                     )
@@ -918,7 +987,7 @@ impl BatchCommandsWindow {
 impl Render for BatchCommandsWindow {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
-        let n = self.selected(cx).len();
+        let n = self.assets.read(cx).selected.len();
         let body = match self.tab {
             Tab::Execute => self.execute_tab(cx),
             Tab::History => self.history_tab(cx),
@@ -1088,7 +1157,7 @@ impl Render for LibraryPicker {
                                     .child(
                                         div()
                                             .truncate()
-                                            .font_family("Menlo")
+                                            .font_family(crate::theme::mono_font())
                                             .text_size(px(11.))
                                             .text_color(theme.muted_foreground)
                                             .child(c.command.clone()),
@@ -1102,8 +1171,14 @@ impl Render for LibraryPicker {
 
 // ---- history replay (table) ----
 
+struct ReplayEntry {
+    detail: HistoryDetail,
+    text: SharedString,
+    runs: Vec<(Range<usize>, HighlightStyle)>,
+}
+
 struct ReplayDialog {
-    details: Vec<HistoryDetail>,
+    entries: Vec<ReplayEntry>,
 }
 
 impl Render for ReplayDialog {
@@ -1114,7 +1189,7 @@ impl Render for ReplayDialog {
             .test_support()
             .gap_2()
             .max_h(px(480.))
-            .child(if self.details.is_empty() {
+            .child(if self.entries.is_empty() {
                 div()
                     .p_6()
                     .flex()
@@ -1126,22 +1201,9 @@ impl Render for ReplayDialog {
                 v_flex()
                     .id("bx-replay-list")
                     .overflow_y_scroll()
-                    .children(self.details.iter().enumerate().map(|(ix, d)| {
+                    .children(self.entries.iter().enumerate().map(|(ix, entry)| {
+                        let d = &entry.detail;
                         let ok = d.status == "success";
-                        let a = crate::ansi::parse(&d.output);
-                        let runs: Vec<(std::ops::Range<usize>, HighlightStyle)> = a
-                            .spans
-                            .iter()
-                            .map(|(g, c)| {
-                                (
-                                    g.clone(),
-                                    HighlightStyle {
-                                        color: Some(rgb(*c).into()),
-                                        ..Default::default()
-                                    },
-                                )
-                            })
-                            .collect();
                         v_flex()
                             .id(("bx-replay-row", ix))
                             .gap_1()
@@ -1201,12 +1263,13 @@ impl Render for ReplayDialog {
                                     .p_2()
                                     .rounded(px(6.))
                                     .bg(theme.muted)
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::mono_font())
                                     .text_size(px(12.))
                                     .child(if d.output.is_empty() {
                                         StyledText::new(t!("batchExec.noOutputText"))
                                     } else {
-                                        StyledText::new(a.text).with_highlights(runs)
+                                        StyledText::new(entry.text.clone())
+                                            .with_highlights(entry.runs.clone())
                                     }),
                             )
                     }))

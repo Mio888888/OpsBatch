@@ -48,9 +48,12 @@ fn network_by_interface<'a>(
     if name.is_empty() {
         return None;
     }
-    snapshot_networks(s?)
-        .into_iter()
-        .find(|n| n.interface == name)
+    let s = s?;
+    if !s.networks.is_empty() {
+        s.networks.iter().find(|n| n.interface == name)
+    } else {
+        s.network.as_ref().filter(|n| n.interface == name)
+    }
 }
 
 /// Bytes per second received/sent between two samples of the same interface.
@@ -188,31 +191,36 @@ impl MonitorModel {
         }
     }
 
-    fn rate_at(&self, index: usize) -> (u64, u64) {
-        if index == 0 {
+    fn rate_at_for(&self, index: usize, interface: &str) -> (u64, u64) {
+        if index == 0 || interface.is_empty() {
             return (0, 0);
         }
-        let name = self.active_interface();
         let (cur, prev) = (&self.history[index], &self.history[index - 1]);
         network_rate(
-            network_by_interface(Some(cur), &name),
-            network_by_interface(Some(prev), &name),
+            network_by_interface(Some(cur), interface),
+            network_by_interface(Some(prev), interface),
             Self::elapsed_s(prev, cur),
         )
     }
 
     /// Bar heights (percent of the chart) of the receive rate for every sample.
     pub fn network_bars(&self) -> Vec<f32> {
-        let max = (0..self.history.len())
-            .map(|i| {
-                let (rx, tx) = self.rate_at(i);
-                rx.max(tx)
-            })
-            .max()
-            .unwrap_or(0)
-            .max(1);
-        (0..self.history.len())
-            .map(|i| (self.rate_at(i).0 as f32 / max as f32 * 100.0).clamp(6.0, 100.0))
+        let len = self.history.len();
+        if len == 0 {
+            return Vec::new();
+        }
+        let interface = self.active_interface();
+        let mut rx_rates = Vec::with_capacity(len);
+        let mut max_rate = 1u64;
+        for i in 0..len {
+            let (rx, tx) = self.rate_at_for(i, &interface);
+            max_rate = max_rate.max(rx).max(tx);
+            rx_rates.push(rx);
+        }
+        let max_f = max_rate as f32;
+        rx_rates
+            .into_iter()
+            .map(|rx| (rx as f32 / max_f * 100.0).clamp(6.0, 100.0))
             .collect()
     }
 

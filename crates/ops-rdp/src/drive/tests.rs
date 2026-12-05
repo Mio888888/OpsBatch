@@ -1175,3 +1175,89 @@ fn a_directory_listing_goes_through_the_channel() {
         0x8000_0006
     );
 }
+
+#[test]
+fn create_reports_file_created_and_enforces_handle_limit() {
+    let mut share = Share::new();
+    let create_info =
+        |share: &mut Share, path: &str, disp: CreateDisposition, opts: CreateOptions| {
+            let device_io_request = share.io(MajorFunction::Create, 0);
+            let request = DeviceCreateRequest {
+                device_io_request,
+                desired_access: DesiredAccess::from_bits_retain(0x0012_019f),
+                allocation_size: 0,
+                file_attributes: FileAttributes::empty(),
+                shared_access: SharedAccess::empty(),
+                create_disposition: disp,
+                create_options: opts,
+                path: path.to_string(),
+            };
+            match share
+                .backend
+                .handle(ServerDriveIoRequest::ServerCreateDriveRequest(request))
+                .remove(0)
+            {
+                RdpdrPdu::DeviceCreateResponse(r) => {
+                    (r.device_io_reply.io_status, r.file_id, r.information)
+                }
+                other => panic!("unexpected response: {}", name_of(&other)),
+            }
+        };
+
+    // 新建文件 -> FILE_CREATED (0x02)
+    let (status, id, info) = create_info(
+        &mut share,
+        "\\created.txt",
+        CreateDisposition::FILE_CREATE,
+        CreateOptions::FILE_NON_DIRECTORY_FILE,
+    );
+    assert_eq!(status, NtStatus::SUCCESS);
+    assert_eq!(info, Information::from_bits_retain(INFO_FILE_CREATED));
+    share.close(id);
+
+    // 新建目录 -> FILE_CREATED (0x02)
+    let (status, id, info) = create_info(
+        &mut share,
+        "\\created_dir",
+        CreateDisposition::FILE_CREATE,
+        CreateOptions::FILE_DIRECTORY_FILE,
+    );
+    assert_eq!(status, NtStatus::SUCCESS);
+    assert_eq!(info, Information::from_bits_retain(INFO_FILE_CREATED));
+    share.close(id);
+
+    // 超过单会话并发句柄上限时返回 STATUS_TOO_MANY_OPENED_FILES
+    let mut ids = Vec::with_capacity(MAX_OPEN_HANDLES);
+    for _ in 0..MAX_OPEN_HANDLES {
+        let (st, fid, _) = create_info(
+            &mut share,
+            "\\created_dir",
+            CreateDisposition::FILE_OPEN,
+            CreateOptions::FILE_DIRECTORY_FILE,
+        );
+        assert_eq!(st, NtStatus::SUCCESS);
+        ids.push(fid);
+    }
+    let (st, fid, _) = create_info(
+        &mut share,
+        "\\created_dir",
+        CreateDisposition::FILE_OPEN,
+        CreateOptions::FILE_DIRECTORY_FILE,
+    );
+    assert_eq!(st, NtStatus::from(STATUS_TOO_MANY_OPENED_FILES));
+    assert_eq!(fid, 0);
+
+    // 关闭一个后可以再次打开
+    share.close(ids.pop().unwrap());
+    let (st, fid, _) = create_info(
+        &mut share,
+        "\\created_dir",
+        CreateDisposition::FILE_OPEN,
+        CreateOptions::FILE_DIRECTORY_FILE,
+    );
+    assert_eq!(st, NtStatus::SUCCESS);
+    share.close(fid);
+    for id in ids {
+        share.close(id);
+    }
+}

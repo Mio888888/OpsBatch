@@ -1,6 +1,6 @@
 //! Prompts sent to the model (verbatim from the Tauri build's AiChatPanel / AiInlinePanel / TerminalPage).
 
-const MAX_BUFFER_LINES: usize = 80;
+pub const MAX_BUFFER_LINES: usize = 80;
 const MAX_SELECTION_CHARS: usize = 4000;
 
 const ASSISTANT_PROMPT: &str = r#"你是 OpsBatch 终端的 AI 运维助手。帮助用户诊断问题、生成命令、分析输出。回复简洁实用。

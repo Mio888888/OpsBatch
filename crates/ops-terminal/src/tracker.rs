@@ -11,6 +11,7 @@ use regex::Regex;
 const TRACKER_STATUS_TOKEN: &str = "__opsbatch_ai_status=$?";
 const TRACKER_DONE_PREFIX: &str = "__OPSBATCH_AI_DONE_";
 const PARTIAL_TRACKER_PREFIXES: [&str; 2] = [TRACKER_STATUS_TOKEN, TRACKER_DONE_PREFIX];
+const MAX_PENDING_BYTES: usize = 16 * 1024;
 
 /// What the tracker prints before its completion marker (an OSC sequence no terminal shows): "if the output so far
 /// does not end with a line break, start a new line". The shell cannot know the cursor column, the cleaner knows
@@ -21,7 +22,10 @@ const FRESH_LINE_PRINTF: &str = "\\033]7777;opsbatch-fresh-line\\007";
 
 fn done_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]+__:-?\d+__").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]+__:-?\d+__")
+            .expect("valid static done_marker regex")
+    })
 }
 
 fn artifact_line_re() -> &'static Regex {
@@ -30,13 +34,15 @@ fn artifact_line_re() -> &'static Regex {
         Regex::new(
             r#"(?m)^.*(?:__opsbatch_ai_status=\$\?|printf ['"][^\r\n]*__OPSBATCH_AI_DONE_[a-f0-9]+__|__OPSBATCH_AI_DONE_[a-f0-9]+__:-?\d+__).*(?:\r?\n)?"#,
         )
-        .unwrap()
+        .expect("valid static artifact_line regex")
     })
 }
 
 fn partial_done_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{4,}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{4,}").expect("valid static partial_done regex")
+    })
 }
 
 /// `__OPSBATCH_AI_DONE_` plus 0-3 hex digits at the very end of the text: a marker cut off inside its first hex
@@ -44,12 +50,18 @@ fn partial_done_re() -> &'static Regex {
 /// chunk boundary fell in that window.)
 fn trailing_done_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{0,3}\z").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{0,3}\z")
+            .expect("valid static trailing_done_prefix regex")
+    })
 }
 
 fn ansi_control_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"^(?:[\r\s]|\x1b\[[0-?]*[ -/]*[@-~])*$").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"^(?:[\r\s]|\x1b\[[0-?]*[ -/]*[@-~])*$")
+            .expect("valid static ansi_control_prefix regex")
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,10 +86,13 @@ pub fn done_pattern(execution_id: &str) -> Regex {
         r"{}(-?\d+)__",
         regex::escape(&format!("{TRACKER_DONE_PREFIX}{execution_id}__:"))
     ))
-    .unwrap()
+    .expect("escaped done_pattern regex is always valid")
 }
 
 pub fn strip_tracked_command_output_artifacts(output: &str) -> String {
+    if !output.contains("__ops") && !output.contains("__OPS") {
+        return output.to_string();
+    }
     let without_lines = artifact_line_re().replace_all(output, "");
     done_marker_re()
         .replace_all(&without_lines, "")
@@ -162,6 +177,25 @@ impl TrackedCommandOutputCleaner {
         if data.is_empty() {
             return String::new();
         }
+        // 快路径：无遗留前缀/缓冲且本块既不含标记串也不以 `\x1b` 或 `_` 截断结尾时，零正则直通返回。
+        if self.carried_marker.is_empty()
+            && self.pending.is_empty()
+            && !self.discarding_artifact_line
+        {
+            let tail_len = data
+                .len()
+                .min(FRESH_LINE_MARKER.len().max(TRACKER_STATUS_TOKEN.len()));
+            let tail = &data.as_bytes()[data.len() - tail_len..];
+            if !tail.contains(&b'\x1b')
+                && !tail.contains(&b'_')
+                && !data.contains("__ops")
+                && !data.contains("__OPS")
+                && !data.contains(FRESH_LINE_MARKER)
+            {
+                self.mid_line = !data.ends_with('\n');
+                return data.to_string();
+            }
+        }
         let resolved = self.resolve_fresh_lines(data);
         let out = self.clean_lines(&resolved);
         if !out.is_empty() {
@@ -171,15 +205,31 @@ impl TrackedCommandOutputCleaner {
     }
 
     /// Replaces every fresh-line marker by a line break, or by nothing when the text before it already ended one.
-    fn resolve_fresh_lines(&mut self, data: &str) -> String {
-        let mut text = format!("{}{}", std::mem::take(&mut self.carried_marker), data);
+    fn resolve_fresh_lines<'a>(&mut self, data: &'a str) -> std::borrow::Cow<'a, str> {
+        use std::borrow::Cow;
+        let mut text: Cow<'a, str> = if self.carried_marker.is_empty() {
+            Cow::Borrowed(data)
+        } else {
+            Cow::Owned(format!(
+                "{}{}",
+                std::mem::take(&mut self.carried_marker),
+                data
+            ))
+        };
         // a marker cut off by the end of the chunk waits for the next one
         for len in (1..FRESH_LINE_MARKER.len()).rev() {
             if text.is_char_boundary(text.len().saturating_sub(len))
                 && text.ends_with(&FRESH_LINE_MARKER[..len])
             {
                 self.carried_marker = FRESH_LINE_MARKER[..len].to_string();
-                text.truncate(text.len() - len);
+                let keep = text.len() - len;
+                match text {
+                    Cow::Borrowed(s) => text = Cow::Borrowed(&s[..keep]),
+                    Cow::Owned(mut s) => {
+                        s.truncate(keep);
+                        text = Cow::Owned(s);
+                    }
+                }
                 break;
             }
         }
@@ -199,13 +249,18 @@ impl TrackedCommandOutputCleaner {
                 mid_line = false;
             }
         }
-        out
+        Cow::Owned(out)
     }
 
     fn clean_lines(&mut self, data: &str) -> String {
-        let source = format!("{}{}", std::mem::take(&mut self.pending), data);
+        use std::borrow::Cow;
+        let source: Cow<'_, str> = if self.pending.is_empty() {
+            Cow::Borrowed(data)
+        } else {
+            Cow::Owned(format!("{}{}", std::mem::take(&mut self.pending), data))
+        };
         let mut cursor = 0usize;
-        let mut output = String::new();
+        let mut output = String::with_capacity(source.len());
 
         while cursor < source.len() {
             if self.discarding_artifact_line {
@@ -260,6 +315,18 @@ impl TrackedCommandOutputCleaner {
                 }
                 Some(rel) => cursor = tracker_index + rel + 1,
             }
+        }
+
+        if self.pending.len() > MAX_PENDING_BYTES {
+            let keep_from = self.pending.len() - MAX_PENDING_BYTES;
+            let boundary = self
+                .pending
+                .char_indices()
+                .find(|(idx, _)| *idx >= keep_from)
+                .map(|(idx, _)| idx)
+                .unwrap_or(self.pending.len());
+            output.push_str(&self.pending[..boundary]);
+            self.pending.drain(..boundary);
         }
 
         strip_tracked_command_output_artifacts(&output)

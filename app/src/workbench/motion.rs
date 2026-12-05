@@ -26,8 +26,11 @@ pub fn init(cx: &mut App) {
             .spawn(async { detect_os_reduce_motion() })
             .await;
         cx.update(|cx| {
-            cx.global_mut::<OsMotion>().reduce = reduce;
-            cx.refresh_windows();
+            // 仅当系统实际开启“减弱动画”时才更新并全局重绘，避免启动首屏无效二次渲染。
+            if reduce {
+                cx.global_mut::<OsMotion>().reduce = true;
+                cx.refresh_windows();
+            }
         });
     })
     .detach();

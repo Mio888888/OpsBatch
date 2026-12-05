@@ -31,7 +31,7 @@ on:
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -44,6 +44,7 @@ env:
 jobs:
   # The updater key is only given to the jobs that compile it in or sign with it; `test` runs without it.
   plan:
+    timeout-minutes: 10
     runs-on: ubuntu-latest
     env:
       OPSBATCH_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
@@ -79,6 +80,7 @@ jobs:
           echo "building $tag, publish=$PUBLISH"
 
   test:
+    timeout-minutes: 30
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v7
@@ -89,9 +91,11 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libx11-xcb-dev \
             libxcb1-dev libvulkan-dev libasound2-dev libfontconfig1-dev libssl-dev libgtk-3-dev libxdo-dev
-      - run: cargo test --workspace
+      - run: cargo fmt --all -- --check
+      - run: cargo test --locked --workspace --no-fail-fast
 
   macos:
+    timeout-minutes: 45
     needs: [plan, test]
     strategy:
       fail-fast: false
@@ -106,8 +110,6 @@ jobs:
     runs-on: ${{ matrix.runner }}
     env:
       OPSBATCH_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
       # secrets are not available to step-level `if`, so mirror the optional one into the job environment
       MACOS_CERT_P12: ${{ secrets.MACOS_CERT_P12 }}
     steps:
@@ -134,6 +136,7 @@ jobs:
         env:
           OPSBATCH_TARGET: ${{ matrix.target }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
+          OPSBATCH_REQUIRE_CODESIGN: ${{ (secrets.MACOS_SIGN_IDENTITY != '' || vars.OPSBATCH_REQUIRE_CODESIGN == 'true') && '1' || '0' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
@@ -144,6 +147,9 @@ jobs:
           VERSION: ${{ needs.plan.outputs.version }}
         run: COPYFILE_DISABLE=1 tar -C dist -czf "dist/OpsBatch-$VERSION-macos-${{ matrix.arch }}.app.tar.gz" OpsBatch.app
       - name: Sign updates
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
         run: scripts/sign-updates.sh dist/*.dmg dist/*.app.tar.gz
       - uses: actions/upload-artifact@v7
         with:
@@ -155,12 +161,11 @@ jobs:
           if-no-files-found: error
 
   windows:
+    timeout-minutes: 45
     needs: [plan, test]
     runs-on: windows-latest
     env:
       OPSBATCH_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
       WINDOWS_CERT_BASE64: ${{ secrets.WINDOWS_CODESIGN_CERT_BASE64 }}
     steps:
       - uses: actions/checkout@v7
@@ -177,9 +182,13 @@ jobs:
       - name: Build installer
         env:
           WINDOWS_CODESIGN_CERT_PASSWORD: ${{ secrets.WINDOWS_CODESIGN_CERT_PASSWORD }}
+          OPSBATCH_REQUIRE_CODESIGN: ${{ (secrets.WINDOWS_CODESIGN_CERT_BASE64 != '' || vars.OPSBATCH_REQUIRE_CODESIGN == 'true') && '1' || '0' }}
         shell: pwsh
         run: packaging/windows/build.ps1
       - name: Sign updates
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
         shell: bash
         run: scripts/sign-updates.sh dist/*-setup.exe
       - uses: actions/upload-artifact@v7
@@ -191,12 +200,11 @@ jobs:
           if-no-files-found: error
 
   linux:
+    timeout-minutes: 45
     needs: [plan, test]
     runs-on: ubuntu-22.04
     env:
       OPSBATCH_UPDATER_PUBKEY: ${{ secrets.TAURI_UPDATER_PUBKEY }}
-      TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
-      TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -209,13 +217,17 @@ jobs:
             libdbus-1-dev libayatana-appindicator3-1 pkg-config patchelf
       - name: Install appimagetool
         run: |
-          curl -fsSL -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          curl -fsSL --retry 3 --retry-delay 2 -o /usr/local/bin/appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
+          test -s /usr/local/bin/appimagetool
           chmod +x /usr/local/bin/appimagetool
       - name: Build AppImage and deb
         run: packaging/linux/build.sh
         env:
           APPIMAGE_EXTRACT_AND_RUN: "1"
       - name: Sign updates
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_UPDATER_PRIVATE_KEY_PASSWORD }}
         run: scripts/sign-updates.sh dist/*.AppImage
       - uses: actions/upload-artifact@v7
         with:
@@ -227,6 +239,9 @@ jobs:
           if-no-files-found: error
 
   publish:
+    timeout-minutes: 20
+    permissions:
+      contents: write
     needs: [plan, macos, windows, linux]
     if: needs.plan.outputs.publish == 'true'
     runs-on: ubuntu-latest

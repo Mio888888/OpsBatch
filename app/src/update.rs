@@ -65,7 +65,7 @@ pub fn update_store(cx: &App) -> Entity<UpdateStore> {
 }
 
 pub fn init(cx: &mut App) {
-    let dir = crate::services::ctx(cx).core.data_dir().join("updates");
+    let dir = crate::services::core(cx).data_dir().join("updates");
     let store = cx.new(|_| UpdateStore {
         info: None,
         check_busy: false,
@@ -206,18 +206,30 @@ impl UpdateStore {
         self.total = None;
         self.error = None;
         cx.notify();
-        let (source, dir, (os, arch), opener) = (
+        let (source, dir, (os, arch), opener, current_version) = (
             self.source.clone(),
             self.download_dir.clone(),
             self.platform.clone(),
             self.opener.clone(),
+            self.info
+                .as_ref()
+                .map(|i| i.current_version.clone())
+                .unwrap_or_else(|| env!("CARGO_PKG_VERSION").to_string()),
         );
         let (progress_tx, progress_rx) = flume::unbounded::<(u64, Option<u64>)>();
         let (done_tx, done_rx) = flume::bounded(1);
         ops_core::rt::spawn(async move {
-            let r = download_update(&source, &tag, &os, &arch, &dir, move |d, t| {
-                let _ = progress_tx.send((d, t));
-            })
+            let r = download_update(
+                &source,
+                &tag,
+                &current_version,
+                &os,
+                &arch,
+                &dir,
+                move |d, t| {
+                    let _ = progress_tx.send((d, t));
+                },
+            )
             .await;
             let _ = done_tx.send_async(r).await;
         });
@@ -238,7 +250,7 @@ impl UpdateStore {
             let downloaded = done_rx
                 .recv_async()
                 .await
-                .map_err(|_| "更新任务已取消".to_string())
+                .map_err(|_| t!("appUpdate.cancelled"))
                 .and_then(|r| r);
             let outcome = match downloaded {
                 Ok(path) => {
@@ -247,7 +259,7 @@ impl UpdateStore {
                         cx.notify();
                     });
                     let p = path.clone();
-                    crate::sftp::store::blocking(move || opener(&p))
+                    crate::services::blocking(move || opener(&p))
                         .await
                         .map(|_| path)
                 }

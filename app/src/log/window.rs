@@ -241,14 +241,6 @@ impl Render for GlobalLogWindow {
         let ui = crate::theme::ui(cx);
         // Following stops when the user scrolls away from the newest entries (the top).
         self.follow = f32::from(self.scroll.offset().y).abs() < 40.0;
-        let (total, loading) = {
-            let s = self.store.read(cx);
-            (
-                filter_logs(&s.logs, &self.level, &self.origin).len(),
-                s.loading,
-            )
-        };
-        let lines = self.visible(cx);
         // levelColors: error / warn / success / info(primary)
         let level_color = |level: &str| -> Hsla {
             match level {
@@ -258,13 +250,27 @@ impl Render for GlobalLogWindow {
                 _ => ui.primary,
             }
         };
-        let colors: Vec<Hsla> = {
+        let (total, loading, lines, colors) = {
             let s = self.store.read(cx);
-            filter_logs(&s.logs, &self.level, &self.origin)
-                .into_iter()
-                .take(MAX_RENDERED_LOGS)
-                .map(|l| level_color(&l.level))
-                .collect()
+            let mut total = 0usize;
+            let mut lines = Vec::new();
+            let mut colors = Vec::new();
+            for l in s.logs.iter().filter(|l| {
+                (self.level == "all" || l.level == self.level)
+                    && (self.origin == "all" || l.origin == self.origin)
+            }) {
+                total += 1;
+                if lines.len() < MAX_RENDERED_LOGS {
+                    lines.push((
+                        l.timestamp.clone(),
+                        origin_label(&l.origin),
+                        source_label(&l.source),
+                        format_log_message(&l.message),
+                    ));
+                    colors.push(level_color(&l.level));
+                }
+            }
+            (total, s.loading, lines, colors)
         };
         // `.global-log-action-btn`: 24px, 11px text, surface-soft fill, 5px corners
         let action = |id: &'static str, label: String| {
@@ -358,7 +364,7 @@ impl Render for GlobalLogWindow {
                     .px(px(18.))
                     .py(px(14.))
                     .bg(ui.main)
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono_font())
                     .text_size(px(14.))
                     .line_height(px(23.))
                     .text_color(ui.text_secondary)
@@ -428,7 +434,7 @@ mod tests {
 
     #[test]
     fn stored_chinese_messages_are_shown_in_the_current_language() {
-        ops_i18n::set_current_language(ops_i18n::Language::EnUs);
+        let _lang_guard = crate::language::test_language_guard(ops_i18n::Language::EnUs);
         let f = |m: &str| format_log_message(m);
         assert_eq!(f("主机 h1 已连接"), "Host h1 connected");
         assert_eq!(

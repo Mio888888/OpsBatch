@@ -10,6 +10,8 @@ use ops_core::theme::{parse_css_color, ResolvedTheme, Rgba8, ThemeSettings};
 pub struct AppTheme {
     pub settings: ThemeSettings,
     pub resolved: ResolvedTheme,
+    /// 预解析缓存的 UI 颜色表，避免热路径 `theme::ui(cx)` 每帧重复解析 CSS 字符串。
+    ui_colors: UiColors,
     saves: Arc<SaveOrder>,
 }
 
@@ -49,9 +51,11 @@ fn os_prefers_dark(cx: &App) -> bool {
 
 pub fn init(settings: ThemeSettings, cx: &mut App) {
     let resolved = settings.resolve(os_prefers_dark(cx));
+    let ui_colors = compute_ui_colors(&resolved);
     cx.set_global(AppTheme {
         settings,
         resolved,
+        ui_colors,
         saves: Arc::default(),
     });
     apply(cx);
@@ -104,11 +108,11 @@ fn text_colors(r: &ResolvedTheme) -> (Hsla, Hsla, Hsla) {
     }
 }
 
-pub fn ui(cx: &App) -> UiColors {
-    let r = cx.global::<AppTheme>().resolved;
+fn compute_ui_colors(r: &ResolvedTheme) -> UiColors {
     let u = r.theme.ui;
-    let (text, text_secondary, text_muted) = text_colors(&r);
+    let (text, text_secondary, text_muted) = text_colors(r);
     let bg = parse_css_color(r.theme.preview.background).unwrap_or(Rgba8::rgb(0, 0, 0));
+    let terminal_bg = hsla_of(bg);
     let panel = if r.is_dark {
         ops_core::theme::darken(bg, 8)
     } else {
@@ -130,7 +134,7 @@ pub fn ui(cx: &App) -> UiColors {
         text_muted,
         primary: css(r.accent.base),
         primary_strong: css(r.accent.strong),
-        terminal_bg: css(r.theme.preview.background),
+        terminal_bg,
         terminal_panel_bg: hsla_of(panel),
         term_fg: css(r.theme.preview.line_strong),
         term_accent: css(r.theme.preview.accent),
@@ -149,10 +153,14 @@ pub fn ui(cx: &App) -> UiColors {
                 a: 0.08,
             }
         },
-        term_shell_bg: css(r.theme.preview.background).opacity(0.85),
-        term_tab_bg: css(r.theme.preview.background).opacity(0.92),
+        term_shell_bg: terminal_bg.opacity(0.85),
+        term_tab_bg: terminal_bg.opacity(0.92),
         is_dark: r.is_dark,
     }
+}
+
+pub fn ui(cx: &App) -> UiColors {
+    cx.global::<AppTheme>().ui_colors
 }
 
 pub fn current(cx: &App) -> &AppTheme {
@@ -166,18 +174,19 @@ pub fn update(cx: &mut App, edit: impl FnOnce(&mut ThemeSettings)) {
         let t = cx.global_mut::<AppTheme>();
         edit(&mut t.settings);
         t.resolved = t.settings.resolve(os_dark);
+        t.ui_colors = compute_ui_colors(&t.resolved);
         let seq = t.saves.latest.fetch_add(1, Ordering::SeqCst) + 1;
         (t.settings.clone(), t.saves.clone(), seq)
     };
     apply(cx);
-    let ctx = crate::services::ctx(cx);
+    let core = crate::services::core(cx);
     ops_core::rt::spawn(async move {
         let _turn = saves.one_at_a_time.lock().await;
         // a newer change is already waiting and holds everything this one does
         if saves.latest.load(Ordering::SeqCst) != seq {
             return;
         }
-        if let Err(error) = settings.save(&ctx.db).await {
+        if let Err(error) = settings.save(&core.db).await {
             log::warn!("could not save theme settings: {error}");
         }
     });
@@ -188,15 +197,17 @@ pub fn on_system_appearance_changed(cx: &mut App) {
     let os_dark = os_prefers_dark(cx);
     let t = cx.global_mut::<AppTheme>();
     t.resolved = t.settings.resolve(os_dark);
+    t.ui_colors = compute_ui_colors(&t.resolved);
     apply(cx);
 }
 
 /// Push the resolved palette into gpui-component's `Theme` (same mapping the CSS variables had in Tauri).
 pub fn apply(cx: &mut App) {
-    let r = cx.global::<AppTheme>().resolved;
-    let scale = cx.global::<AppTheme>().settings.ui_scale;
+    let (r, cached, scale) = {
+        let t = cx.global::<AppTheme>();
+        (t.resolved, t.ui_colors, t.settings.ui_scale)
+    };
     crate::scale::set_percent(scale);
-    let ui = r.theme.ui;
     let accent = r.accent;
     let mode = if r.is_dark {
         ThemeMode::Dark
@@ -212,19 +223,19 @@ pub fn apply(cx: &mut App) {
         t.radius = crate::scale::px(8.0);
         t.radius_lg = crate::scale::px(14.0);
         let c = &mut t.colors;
-        let (fg, secondary_fg, muted_fg) = text_colors(&r);
-        let border = css(ui.border);
-        let border_strong = css(ui.border_strong);
-        let card = css(ui.card_bg);
-        let main = css(ui.main_bg);
-        let sidebar = css(ui.sidebar_bg);
-        let header = css(ui.header_bg);
-        let hover = css(ui.nav_hover);
-        let input_bg = css(ui.input_bg);
-        let input_border = css(ui.input_border);
-        let primary = css(accent.base);
-        let primary_strong = css(accent.strong);
-        let white = css("#ffffff");
+        let (fg, secondary_fg, muted_fg) = (cached.text, cached.text_secondary, cached.text_muted);
+        let border = cached.border;
+        let border_strong = cached.border_strong;
+        let card = cached.card;
+        let main = cached.main;
+        let sidebar = cached.sidebar;
+        let header = cached.header;
+        let hover = cached.nav_hover;
+        let input_bg = cached.input_bg;
+        let input_border = cached.input_border;
+        let primary = cached.primary;
+        let primary_strong = cached.primary_strong;
+        let white = hsla_of(Rgba8::rgb(255, 255, 255));
 
         c.background = main;
         c.foreground = fg;
@@ -342,6 +353,17 @@ pub fn apply(cx: &mut App) {
     });
     Theme::sync_base(cx);
     cx.refresh_windows();
+}
+
+/// Shared cross-platform monospace font family for code, logs, and terminal fallbacks.
+pub fn mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
 }
 
 fn css_rgb(s: &str) -> (u8, u8, u8) {

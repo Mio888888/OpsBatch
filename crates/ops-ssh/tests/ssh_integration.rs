@@ -118,11 +118,52 @@ async fn batch_execute_records_history_and_events() {
         .find(|h| h.id == task_id)
         .expect("history row");
     assert_eq!(h.host_count, 1);
+    assert_eq!((h.success_count, h.fail_count), (0, 1));
     let details = execution::get_execution_detail(&fx.ctx.db, task_id)
         .await
         .unwrap();
     assert_eq!(details.len(), 1);
     assert!(details[0].output.contains("out-line"));
+    assert_eq!(details[0].exit_code, 3);
+    assert_eq!(details[0].status, "failed");
+
+    // Also verify exit 0 reports real exit_code=0 and status="success" (not prematurely broken on Eof).
+    let ok_task_id = "task-e2e-ok".to_string();
+    let ok_rx = fx.ctx.events.subscribe(format!("exec:{ok_task_id}:*"));
+    execution::execute_command(
+        fx.ctx.clone(),
+        &fx.ctx.db,
+        ok_task_id.clone(),
+        vec![fx.host_id.clone()],
+        "echo ok-line; exit 0".into(),
+        4,
+        30,
+        None,
+    )
+    .expect("execute exit 0");
+    let (ok_out, ok_done) = wait_done(&ok_rx, 20);
+    assert!(
+        ok_done.is_some(),
+        "no done event for exit 0; output: {ok_out}"
+    );
+    assert!(ok_out.contains("ok-line"), "{ok_out}");
+
+    let history = execution::list_execution_history(&fx.ctx.db).await.unwrap();
+    let h_ok = history
+        .iter()
+        .find(|h| h.id == ok_task_id)
+        .expect("exit 0 history row");
+    assert_eq!(
+        (h_ok.host_count, h_ok.success_count, h_ok.fail_count),
+        (1, 1, 0)
+    );
+    let ok_details = execution::get_execution_detail(&fx.ctx.db, ok_task_id)
+        .await
+        .unwrap();
+    assert_eq!(ok_details.len(), 1);
+    assert!(ok_details[0].output.contains("ok-line"));
+    assert_eq!(ok_details[0].exit_code, 0);
+    assert_eq!(ok_details[0].status, "success");
 }
 
 use ops_ssh::{forward, sftp, transfer};
@@ -350,6 +391,7 @@ async fn batch_transfer_uploads_file_and_reports_done() {
         remote_path: format!("{}/payload.txt", remote_dir.display()),
         remote_paths: None,
         timeout: Some(30),
+        concurrency: None,
     };
     blk!(ctx => transfer::file_transfer(ctx.clone(), &ctx.db, req)).expect("file_transfer");
     let deadline = std::time::Instant::now() + Duration::from_secs(20);
@@ -560,4 +602,142 @@ async fn monitor_snapshot_does_not_panic_on_non_linux() {
         ),
         Err(e) => eprintln!("MONITOR err (acceptable off-Linux): {e}"),
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_cancel_skips_unstarted_hosts_while_started_host_finishes() {
+    let Some(fx) = support::fixture("exec-cancel").await else {
+        return;
+    };
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let h2 = ops_ssh::hosts::add_host(
+        &fx.ctx.db,
+        ops_ssh::hosts::NewHost {
+            name: "queued-host".into(),
+            ip: "127.0.0.1".into(),
+            port: Some(fx.sshd.port as i32),
+            auth_type: Some("key".into()),
+            username: Some(user),
+            password: None,
+            private_key: Some(fx.sshd.private_key.clone()),
+            os: Some("linux".into()),
+            tags: None,
+            group_id: None,
+            remark: None,
+            jump_chain: None,
+            rdp_settings: None,
+            proxy_settings: None,
+        },
+    )
+    .await
+    .expect("add second host");
+
+    let task_id = "task-cancel-queued".to_string();
+    let rx = fx.ctx.events.subscribe(format!("exec:{task_id}:*"));
+    execution::execute_command(
+        fx.ctx.clone(),
+        &fx.ctx.db,
+        task_id.clone(),
+        vec![fx.host_id.clone(), h2.id.clone()],
+        "sleep 1; echo still-finished".into(),
+        1,
+        30,
+        None,
+    )
+    .expect("execute");
+
+    let start_deadline = std::time::Instant::now() + Duration::from_secs(10);
+    let mut started = false;
+    while std::time::Instant::now() < start_deadline {
+        if let Ok(ev) = rx.recv_timeout(Duration::from_millis(100)) {
+            if ev.topic.ends_with(":start") {
+                started = true;
+                break;
+            }
+        }
+    }
+    assert!(started, "first host should emit start event");
+    execution::cancel_execution(&fx.ctx.db, task_id.clone())
+        .await
+        .expect("cancel_execution");
+
+    let (_out, done) = wait_done(&rx, 20);
+    assert!(done.is_some(), "cancelled batch should still emit done");
+
+    let history = execution::list_execution_history(&fx.ctx.db).await.unwrap();
+    let row = history
+        .iter()
+        .find(|h| h.id == task_id)
+        .expect("history row");
+    assert_eq!(
+        (row.host_count, row.success_count, row.fail_count),
+        (2, 1, 1)
+    );
+
+    let details = execution::get_execution_detail(&fx.ctx.db, task_id)
+        .await
+        .unwrap();
+    assert_eq!(details.len(), 2);
+    let first = details
+        .iter()
+        .find(|d| d.host_id == fx.host_id)
+        .expect("started host detail");
+    assert_eq!(first.status, "success");
+    assert_eq!(first.exit_code, 0);
+    assert_eq!(first.output.trim(), "still-finished");
+
+    let queued = details
+        .iter()
+        .find(|d| d.host_id == h2.id)
+        .expect("queued host detail");
+    assert_eq!(queued.status, "failed");
+    assert_eq!(queued.exit_code, -1);
+    assert_eq!(queued.output, "[已取消]");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn batch_exec_timeout_does_not_abort_running_command_while_sync_execute_bounds_it() {
+    let Some(fx) = support::fixture("exec-long-cmd").await else {
+        return;
+    };
+    let task_id = "task-long-running".to_string();
+    let rx = fx.ctx.events.subscribe(format!("exec:{task_id}:*"));
+    execution::execute_command(
+        fx.ctx.clone(),
+        &fx.ctx.db,
+        task_id.clone(),
+        vec![fx.host_id.clone()],
+        "sleep 3; echo long-ok".into(),
+        1,
+        2,
+        None,
+    )
+    .expect("execute");
+
+    let (out, done) = wait_done(&rx, 20);
+    assert!(done.is_some(), "no done event: {out}");
+    let details = execution::get_execution_detail(&fx.ctx.db, task_id)
+        .await
+        .unwrap();
+    assert_eq!(details.len(), 1);
+    assert_eq!(details[0].status, "success", "{:?}", details[0]);
+    assert_eq!(details[0].exit_code, 0);
+    assert_eq!(details[0].output.trim(), "long-ok");
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let cfg = ops_ssh::ssh::SshConfig {
+        host: "127.0.0.1".into(),
+        port: fx.sshd.port,
+        username: user,
+        auth_type: "key".into(),
+        password: None,
+        private_key: Some(fx.sshd.private_key.clone()),
+        proxy: None,
+    };
+    let ctx = fx.ctx.clone();
+    let hid = fx.host_id.clone();
+    let probe_err =
+        blk!(ctx, hid, cfg => ctx.registry.execute(&hid, &cfg, "sleep 2; echo late", 1))
+            .expect_err("sync execute should enforce timeout");
+    assert!(probe_err.contains("超时"), "{probe_err}");
 }

@@ -4,7 +4,7 @@ use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use ops_core::log::{get_log_history, AppLogEntry, GLOBAL_LOG_TOPIC};
 use ops_i18n::t;
 
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 
 pub const MAX_LOG_ENTRIES: usize = 600;
 const HISTORY_LIMIT: u32 = 200;
@@ -32,7 +32,7 @@ pub fn init(cx: &mut App) {
 impl LogStore {
     fn new(cx: &mut Context<Self>) -> Self {
         // Subscribe immediately so nothing logged before the window opens is lost.
-        let events = crate::services::ctx(cx).events.subscribe(GLOBAL_LOG_TOPIC);
+        let events = crate::services::core(cx).events.subscribe(GLOBAL_LOG_TOPIC);
         let task = cx.spawn(async move |this, cx| {
             while let Ok(ev) = events.recv_async().await {
                 let Some(entry) = ev.parse::<AppLogEntry>() else {
@@ -63,10 +63,10 @@ impl LogStore {
             return;
         }
         self.started = true;
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
+        let log_core = core.clone();
         cx.spawn(async move |this, cx| {
-            let core = ctx.core.clone();
-            let history = blocking(move || get_log_history(&core, Some(HISTORY_LIMIT))).await;
+            let history = blocking(move || get_log_history(&log_core, Some(HISTORY_LIMIT))).await;
             let _ = this.update(cx, |this, cx| {
                 // History is chronological; live entries that arrived meanwhile stay on top.
                 let live = std::mem::take(&mut this.logs);
@@ -78,23 +78,21 @@ impl LogStore {
                 this.loading = false;
                 cx.notify();
             });
-            ops_core::log::emit_log(
-                &ctx.core,
-                "info",
-                "system",
-                &t!("log.connectedMessage"),
-                "frontend",
-            );
+            let message = t!("log.connectedMessage");
+            let _ = blocking(move || {
+                ops_core::log::emit_log(&core, "info", "system", &message, "frontend");
+                Ok(())
+            })
+            .await;
         })
         .detach();
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         self.logs.clear();
         cx.notify();
         cx.spawn(async move |_, _| {
-            let core = ctx.core.clone();
             let _ = blocking(move || ops_core::log::clear_log_history(&core)).await;
         })
         .detach();

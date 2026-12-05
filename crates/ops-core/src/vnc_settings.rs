@@ -19,7 +19,7 @@ pub enum VncAuthMethod {
 impl VncAuthMethod {
     pub fn from_value(value: &str) -> Self {
         match value.trim().to_ascii_lowercase().as_str() {
-            "ard" | "appleRemoteDesktop" | "apple_remote_desktop" => Self::AppleRemoteDesktop,
+            "ard" | "appleremotedesktop" | "apple_remote_desktop" => Self::AppleRemoteDesktop,
             _ => Self::VncAuth,
         }
     }

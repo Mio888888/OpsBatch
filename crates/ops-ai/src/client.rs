@@ -13,18 +13,62 @@ pub struct AiConfig {
     pub enabled: bool,
 }
 
-/// Cancellation flags of in-flight streams, keyed by conversation id.
-static ACTIVE_STREAMS: std::sync::LazyLock<
-    dashmap::DashMap<String, std::sync::Arc<std::sync::atomic::AtomicBool>>,
-> = std::sync::LazyLock::new(dashmap::DashMap::new);
+#[derive(Clone, Default)]
+struct CancellationToken {
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    notify: std::sync::Arc<tokio::sync::Notify>,
+}
 
-/// Removes the registration when the stream function returns, whatever the path.
-struct StreamRegistration(String);
-impl Drop for StreamRegistration {
-    fn drop(&mut self) {
-        ACTIVE_STREAMS.remove(&self.0);
+impl CancellationToken {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn cancel(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    async fn cancelled(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.is_cancelled() {
+                return;
+            }
+            notified.await;
+        }
     }
 }
+
+static STREAM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Cancellation tokens of in-flight streams, keyed by conversation id with generation guard.
+static ACTIVE_STREAMS: std::sync::LazyLock<dashmap::DashMap<String, (u64, CancellationToken)>> =
+    std::sync::LazyLock::new(dashmap::DashMap::new);
+
+/// Removes the registration when the stream function returns, only if this generation still owns the slot.
+struct StreamRegistration {
+    conversation_id: String,
+    generation: u64,
+}
+
+impl Drop for StreamRegistration {
+    fn drop(&mut self) {
+        ACTIVE_STREAMS.remove_if(&self.conversation_id, |_, (generation, _)| {
+            *generation == self.generation
+        });
+    }
+}
+
+static SK_SECRET_RE: std::sync::LazyLock<regex::Regex> =
+    std::sync::LazyLock::new(|| regex::Regex::new(r"\bsk[-_][A-Za-z0-9_\-]{6,}").unwrap());
 
 const AI_REQUEST_TIMEOUT_SECS: u64 = 60;
 
@@ -54,24 +98,29 @@ fn default_ai_config() -> AiConfig {
     }
 }
 
+const MAX_STREAM_LINE_BYTES: usize = 8 * 1024 * 1024;
+
 fn redact_secret(text: &str) -> String {
     let mut redacted = text.to_string();
     for marker in ["Bearer ", "api_key\":\"", "api-key\":\""] {
-        while let Some(start) = redacted.find(marker) {
+        let mut offset = 0usize;
+        while let Some(rel) = redacted[offset..].find(marker) {
+            let start = offset + rel;
             let value_start = start + marker.len();
             let value_end = redacted[value_start..]
                 .find(|c: char| c == '"' || c.is_whitespace() || c == ',' || c == '}')
                 .map(|idx| value_start + idx)
                 .unwrap_or(redacted.len());
             if value_end <= value_start {
-                break;
+                offset = value_start;
+                continue;
             }
             redacted.replace_range(value_start..value_end, "***");
+            offset = value_start + "***".len();
         }
     }
     // Provider-style keys (sk-..., sk_live_...) that echo back in error bodies.
-    let re = regex::Regex::new(r"\bsk[-_][A-Za-z0-9_\-]{6,}").unwrap();
-    re.replace_all(&redacted, "***").into_owned()
+    SK_SECRET_RE.replace_all(&redacted, "***").into_owned()
 }
 
 fn format_api_error(status: reqwest::StatusCode, text: String) -> String {
@@ -189,17 +238,23 @@ fn load_ai_config(db: &Database) -> Result<AiConfig, String> {
     load_ai_config_raw(db)
 }
 
-pub async fn get_ai_config(db: &Database) -> Result<AiConfig, String> {
-    let config = load_ai_config(db)?;
-    // Mask API key for frontend display
-    let masked = if config.api_key.len() > 8 {
-        let k = &config.api_key;
-        format!("{}****{}", &k[..4], &k[k.len() - 4..])
-    } else if config.api_key.is_empty() {
+fn mask_api_key(key: &str) -> String {
+    let char_count = key.chars().count();
+    if char_count > 8 {
+        let prefix: String = key.chars().take(4).collect();
+        let suffix: String = key.chars().skip(char_count - 4).collect();
+        format!("{prefix}****{suffix}")
+    } else if key.is_empty() {
         String::new()
     } else {
         "****".to_string()
-    };
+    }
+}
+
+pub async fn get_ai_config(db: &Database) -> Result<AiConfig, String> {
+    let config = load_ai_config(db)?;
+    // Mask API key for frontend display (char-safe for non-ASCII keys)
+    let masked = mask_api_key(&config.api_key);
     Ok(AiConfig {
         api_key: masked,
         ..config
@@ -331,15 +386,14 @@ pub struct AiActionAuditEvent {
     pub assessment: AiActionAssessment,
 }
 
-#[derive(Debug, Clone)]
 struct PolicyRule {
-    id: String,
-    pattern: String,
+    id: &'static str,
+    regex: regex::Regex,
     decision: AiActionDecision,
     risk_level: AiActionRiskLevel,
     risk_score: u8,
-    reason: String,
-    capability: String,
+    reason: &'static str,
+    capability: &'static str,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -516,15 +570,15 @@ fn assess_ai_action(command: &str, custom_patterns: &[String]) -> AiActionAssess
         }
     }
 
-    for rule in builtin_policy_rules() {
-        if regex_matches(&rule.pattern, trimmed) {
+    for rule in BUILTIN_POLICY_RULES.iter() {
+        if rule.regex.is_match(trimmed) {
             return action_assessment(
-                rule.decision,
-                rule.risk_level,
+                rule.decision.clone(),
+                rule.risk_level.clone(),
                 rule.risk_score,
-                &rule.id,
-                &rule.reason,
-                &rule.capability,
+                rule.id,
+                rule.reason,
+                rule.capability,
             );
         }
     }
@@ -557,91 +611,108 @@ fn action_assessment(
     }
 }
 
-fn builtin_policy_rules() -> Vec<PolicyRule> {
-    vec![
+static BUILTIN_POLICY_RULES: std::sync::LazyLock<Vec<PolicyRule>> = std::sync::LazyLock::new(
+    || {
+        vec![
         PolicyRule {
-            id: "DESTRUCTIVE_ROOT_DELETE".into(),
-            pattern: r"(?i)(^|[;&|]\s*)(sudo\s+)?rm\s+(-[^\n\s]*[rR][fF]|-[^\n\s]*[fF][rR])\s+/(?:\s|$)".into(),
+            id: "DESTRUCTIVE_ROOT_DELETE",
+            regex: regex::Regex::new(
+                r"(?i)(^|[;&|]\s*)(sudo\s+)?rm\s+(-[^\n\s]*[rR][fF]|-[^\n\s]*[fF][rR])\s+/(?:\s|$)",
+            )
+            .unwrap(),
             decision: AiActionDecision::Block,
             risk_level: AiActionRiskLevel::Critical,
             risk_score: 100,
-            reason: "递归强制删除根目录或根路径，破坏性命令永不放行。".into(),
-            capability: "filesystem_destroy".into(),
+            reason: "递归强制删除根目录或根路径，破坏性命令永不放行。",
+            capability: "filesystem_destroy",
         },
         PolicyRule {
-            id: "DISK_FORMAT_OR_OVERWRITE".into(),
-            pattern: r"(?i)\b(mkfs(?:\.\w+)?|mkswap)\b|\bdd\b[^\n]*(\bof=/dev/|\bif=/dev/zero\b)".into(),
+            id: "DISK_FORMAT_OR_OVERWRITE",
+            regex: regex::Regex::new(
+                r"(?i)\b(mkfs(?:\.\w+)?|mkswap)\b|\bdd\b[^\n]*(\bof=/dev/|\bif=/dev/zero\b)",
+            )
+            .unwrap(),
             decision: AiActionDecision::Block,
             risk_level: AiActionRiskLevel::Critical,
             risk_score: 100,
-            reason: "检测到磁盘格式化或块设备覆盖命令。".into(),
-            capability: "disk_write".into(),
+            reason: "检测到磁盘格式化或块设备覆盖命令。",
+            capability: "disk_write",
         },
         PolicyRule {
-            id: "REMOTE_SCRIPT_TO_SHELL".into(),
-            pattern: r"(?i)\b(curl|wget)\b[^\n|;]*\|\s*(sudo\s+)?(bash|sh|zsh)\b".into(),
+            id: "REMOTE_SCRIPT_TO_SHELL",
+            regex: regex::Regex::new(
+                r"(?i)\b(curl|wget)\b[^\n|;]*\|\s*(sudo\s+)?(bash|sh|zsh)\b",
+            )
+            .unwrap(),
             decision: AiActionDecision::Block,
             risk_level: AiActionRiskLevel::Critical,
             risk_score: 95,
-            reason: "远程脚本直接管道到 shell，无法在执行前审计内容。".into(),
-            capability: "remote_code_execution".into(),
+            reason: "远程脚本直接管道到 shell，无法在执行前审计内容。",
+            capability: "remote_code_execution",
         },
         PolicyRule {
-            id: "SHELL_SUBSTITUTION".into(),
-            pattern: r"(\$\(|`[^`]+`)".into(),
+            id: "SHELL_SUBSTITUTION",
+            regex: regex::Regex::new(r"(\$\(|`[^`]+`)").unwrap(),
             decision: AiActionDecision::Block,
             risk_level: AiActionRiskLevel::High,
             risk_score: 85,
-            reason: "命令包含 shell 替换，可能隐藏额外执行逻辑。".into(),
-            capability: "shell_dynamic_execution".into(),
+            reason: "命令包含 shell 替换，可能隐藏额外执行逻辑。",
+            capability: "shell_dynamic_execution",
         },
         PolicyRule {
-            id: "SYSTEM_POWER_ACTION".into(),
-            pattern: r"(?i)\b(shutdown|reboot|poweroff|halt)\b".into(),
+            id: "SYSTEM_POWER_ACTION",
+            regex: regex::Regex::new(r"(?i)\b(shutdown|reboot|poweroff|halt)\b").unwrap(),
             decision: AiActionDecision::Block,
             risk_level: AiActionRiskLevel::Critical,
             risk_score: 100,
-            reason: "关机或重启动作会中断业务，AI 建议不得直接放行。".into(),
-            capability: "system_power".into(),
+            reason: "关机或重启动作会中断业务，AI 建议不得直接放行。",
+            capability: "system_power",
         },
         PolicyRule {
-            id: "SERVICE_MUTATION".into(),
-            pattern: r"(?i)\b(systemctl|service)\s+\S*\s*(stop|restart|disable|mask)\b|\b(systemctl|service)\s+(stop|restart|disable|mask)\b".into(),
+            id: "SERVICE_MUTATION",
+            regex: regex::Regex::new(
+                r"(?i)\b(systemctl|service)\s+\S*\s*(stop|restart|disable|mask)\b|\b(systemctl|service)\s+(stop|restart|disable|mask)\b",
+            )
+            .unwrap(),
             decision: AiActionDecision::Confirm,
             risk_level: AiActionRiskLevel::High,
             risk_score: 75,
-            reason: "服务停止、重启或禁用需要明确人工确认。".into(),
-            capability: "service_mutation".into(),
+            reason: "服务停止、重启或禁用需要明确人工确认。",
+            capability: "service_mutation",
         },
         PolicyRule {
-            id: "PACKAGE_MUTATION".into(),
-            pattern: r"(?i)\b(apt|apt-get|yum|dnf|zypper|pacman|brew)\s+.*\b(install|remove|purge|erase|upgrade|dist-upgrade)\b".into(),
+            id: "PACKAGE_MUTATION",
+            regex: regex::Regex::new(
+                r"(?i)\b(apt|apt-get|yum|dnf|zypper|pacman|brew)\s+.*\b(install|remove|purge|erase|upgrade|dist-upgrade)\b",
+            )
+            .unwrap(),
             decision: AiActionDecision::Confirm,
             risk_level: AiActionRiskLevel::High,
             risk_score: 70,
-            reason: "包管理变更可能影响运行环境，需要人工确认。".into(),
-            capability: "package_mutation".into(),
+            reason: "包管理变更可能影响运行环境，需要人工确认。",
+            capability: "package_mutation",
         },
         PolicyRule {
-            id: "PERMISSION_RECURSIVE_MUTATION".into(),
-            pattern: r"(?i)\b(chmod|chown)\s+-[^\n\s]*R\b".into(),
+            id: "PERMISSION_RECURSIVE_MUTATION",
+            regex: regex::Regex::new(r"(?i)\b(chmod|chown)\s+-[^\n\s]*R\b").unwrap(),
             decision: AiActionDecision::Confirm,
             risk_level: AiActionRiskLevel::High,
             risk_score: 70,
-            reason: "递归权限或属主变更影响范围较大，需要人工确认。".into(),
-            capability: "permission_mutation".into(),
+            reason: "递归权限或属主变更影响范围较大，需要人工确认。",
+            capability: "permission_mutation",
         },
         PolicyRule {
-            id: "FORCE_KILL".into(),
-            pattern: r"(?i)\bkill\s+-9\b|\bpkill\s+-9\b".into(),
+            id: "FORCE_KILL",
+            regex: regex::Regex::new(r"(?i)\bkill\s+-9\b|\bpkill\s+-9\b").unwrap(),
             decision: AiActionDecision::Confirm,
             risk_level: AiActionRiskLevel::Medium,
             risk_score: 55,
-            reason: "强制结束进程可能造成数据丢失，需要人工确认。".into(),
-            capability: "process_mutation".into(),
+            reason: "强制结束进程可能造成数据丢失，需要人工确认。",
+            capability: "process_mutation",
         },
     ]
-}
+    },
+);
 
 fn contains_bidi_control(text: &str) -> bool {
     text.chars().any(|ch| {
@@ -682,9 +753,14 @@ fn load_enabled_danger_patterns(db: &Database) -> Result<Vec<String>, String> {
     Ok(patterns)
 }
 
-pub fn ai_assess_action(db: &Database, command: String) -> Result<AiActionAssessment, String> {
+/// 仅执行基础危险命令规则评估（不叠加本地 `runtime_limits` 策略），供应用层叠加内存最新策略快照。
+pub fn ai_assess_action_base(db: &Database, command: &str) -> Result<AiActionAssessment, String> {
     let custom_patterns = load_enabled_danger_patterns(db)?;
-    let assessment = assess_ai_action(&command, &custom_patterns);
+    Ok(assess_ai_action(command, &custom_patterns))
+}
+
+pub fn ai_assess_action(db: &Database, command: String) -> Result<AiActionAssessment, String> {
+    let assessment = ai_assess_action_base(db, &command)?;
     Ok(apply_prefs_policy(
         assessment,
         &command,
@@ -698,6 +774,17 @@ pub fn apply_prefs_policy(
     assessment: AiActionAssessment,
     command: &str,
     limits: &crate::prefs::RuntimeLimits,
+) -> AiActionAssessment {
+    apply_prefs_policy_with_context(assessment, command, limits, None, None)
+}
+
+/// Same as [`apply_prefs_policy`], with explicit session/host scope so scoped permission grants are enforced.
+pub fn apply_prefs_policy_with_context(
+    assessment: AiActionAssessment,
+    command: &str,
+    limits: &crate::prefs::RuntimeLimits,
+    session_id: Option<&str>,
+    host_id: Option<&str>,
 ) -> AiActionAssessment {
     use crate::prefs::safety::{blocklist_match, match_grant, MatchContext};
     use crate::prefs::PermissionMode;
@@ -728,11 +815,12 @@ pub fn apply_prefs_policy(
     {
         let ctx = MatchContext {
             capability_id: "terminal.execute".into(),
+            session_id: session_id.map(str::to_string),
+            host_id: host_id.map(str::to_string),
             args: std::collections::BTreeMap::from([(
                 "command".to_string(),
                 command.trim().to_string(),
             )]),
-            ..Default::default()
         };
         if let Some(rule) = match_grant(&limits.permission_grants, &ctx) {
             return AiActionAssessment {
@@ -951,6 +1039,33 @@ fn ensure_conversation_record(
     Ok(())
 }
 
+/// 按字节缓冲切分完整 SSE 行，确保跨 chunk 拆分的多字节 UTF-8 字符不会被误解码为 U+FFFD。
+fn drain_sse_lines(buf: &mut Vec<u8>, flush: bool) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    for (idx, &b) in buf.iter().enumerate() {
+        if b == b'\n' {
+            let mut end = idx;
+            if end > start && buf[end - 1] == b'\r' {
+                end -= 1;
+            }
+            lines.push(String::from_utf8_lossy(&buf[start..end]).trim().to_string());
+            start = idx + 1;
+        }
+    }
+    if start > 0 {
+        buf.drain(..start);
+    }
+    if flush && !buf.is_empty() {
+        if buf.last() == Some(&b'\r') {
+            buf.pop();
+        }
+        lines.push(String::from_utf8_lossy(buf).trim().to_string());
+        buf.clear();
+    }
+    lines
+}
+
 pub async fn ai_chat_stream(
     core: &ops_core::Core,
     db: &Database,
@@ -1019,8 +1134,10 @@ pub async fn ai_chat_stream(
     );
 
     let idle_timeout = limits.response_idle_timeout.max(1) as u64;
+    let idle_dur = std::time::Duration::from_secs(idle_timeout);
+    // 流式请求不设整请求总超时，而是使用建连超时 + 首包/分片空闲超时，避免长回复被误中断。
     let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(idle_timeout))
+        .connect_timeout(std::time::Duration::from_secs(idle_timeout.min(30)))
         .danger_accept_invalid_certs(opts.skip_tls_verify)
         .build()
         .map_err(|e| format!("初始化请求失败: {}", e))?;
@@ -1034,10 +1151,48 @@ pub async fn ai_chat_stream(
     for (name, value) in &opts.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    let resp = builder
-        .send()
-        .await
-        .map_err(|e| format!("请求失败: {}", e))?;
+
+    // 在发起网络请求之前注册取消令牌与代次，确保首包到达前即可取消，且旧流退出不会误删新流。
+    let generation = STREAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let cancel_token = CancellationToken::new();
+    if let Some((_, prev)) =
+        ACTIVE_STREAMS.insert(conversation_id.clone(), (generation, cancel_token.clone()))
+    {
+        prev.cancel();
+    }
+    let _registration = StreamRegistration {
+        conversation_id: conversation_id.clone(),
+        generation,
+    };
+
+    let resp = tokio::select! {
+        biased;
+        _ = cancel_token.cancelled() => {
+            core.emit(
+                "ai-stream-chunk",
+                &StreamChunk {
+                    delta: String::new(),
+                    done: true,
+                    model: model.clone(),
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                    client_request_id: client_request_id.clone(),
+                },
+            );
+            return Ok(serde_json::json!({
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "client_request_id": client_request_id,
+            }));
+        }
+        sent = tokio::time::timeout(idle_dur, builder.send()) => {
+            match sent {
+                Ok(Ok(resp)) => resp,
+                Ok(Err(e)) => return Err(format!("请求失败: {}", e)),
+                Err(_) => return Err(format!("请求超时（{} 秒未收到响应）", idle_timeout)),
+            }
+        }
+    };
 
     if !resp.status().is_success() {
         let status = resp.status();
@@ -1045,13 +1200,9 @@ pub async fn ai_chat_stream(
         return Err(format_api_error(status, text));
     }
 
-    let cancelled = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    ACTIVE_STREAMS.insert(conversation_id.clone(), cancelled.clone());
-    let _registration = StreamRegistration(conversation_id.clone());
-
     let mut stream = resp.bytes_stream();
     let mut full_content = String::new();
-    let mut buffer = String::new();
+    let mut line_buf: Vec<u8> = Vec::new();
     let resp_model = model.clone();
     let mut finished = false;
     // how much of the (restored) text the UI has been given
@@ -1066,29 +1217,12 @@ pub async fn ai_chat_stream(
         }
     };
 
-    loop {
-        if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
-            break;
-        }
-        // Wake up regularly so a cancel request is noticed even while the server is silent.
-        let next = match tokio::time::timeout(std::time::Duration::from_millis(200), stream.next())
-            .await
-        {
-            Ok(n) => n,
-            Err(_) => continue,
-        };
-        let Some(chunk_result) = next else { break };
-        let chunk = chunk_result.map_err(|e| format!("流读取失败: {}", e))?;
-        buffer.push_str(&String::from_utf8_lossy(&chunk));
-
-        while let Some(line_end) = buffer.find('\n') {
-            let line = buffer[..line_end].trim().to_string();
-            buffer = buffer[line_end + 1..].to_string();
-
-            if !line.starts_with("data: ") {
-                continue;
-            }
-            let data = &line[6..];
+    let mut idle_deadline = tokio::time::Instant::now() + idle_dur;
+    let process_line =
+        |line: &str, full_content: &mut String, emitted: &mut usize, finished: &mut bool| {
+            let Some(data) = line.strip_prefix("data:").map(str::trim_start) else {
+                return;
+            };
             if data == "[DONE]" {
                 // anything held back for an unfinished placeholder is complete now
                 let rest = redactor
@@ -1096,22 +1230,26 @@ pub async fn ai_chat_stream(
                     .map(|r| {
                         r.lock()
                             .unwrap_or_else(|e| e.into_inner())
-                            .restore(&full_content)
+                            .restore(full_content)
                     })
                     .unwrap_or_else(|| full_content.clone());
-                if rest.len() > emitted {
-                    core.emit(
-                        "ai-stream-chunk",
-                        &StreamChunk {
-                            delta: rest[emitted..].to_string(),
-                            done: false,
-                            model: resp_model.clone(),
-                            conversation_id: conversation_id.clone(),
-                            message_id: message_id.clone(),
-                            client_request_id: client_request_id.clone(),
-                        },
-                    );
-                    emitted = rest.len();
+                if rest.len() > *emitted {
+                    if let Some(delta) = rest.get(*emitted..) {
+                        if !delta.is_empty() {
+                            core.emit(
+                                "ai-stream-chunk",
+                                &StreamChunk {
+                                    delta: delta.to_string(),
+                                    done: false,
+                                    model: resp_model.clone(),
+                                    conversation_id: conversation_id.clone(),
+                                    message_id: message_id.clone(),
+                                    client_request_id: client_request_id.clone(),
+                                },
+                            );
+                        }
+                    }
+                    *emitted = rest.len();
                 }
                 let chunk = StreamChunk {
                     delta: String::new(),
@@ -1122,8 +1260,8 @@ pub async fn ai_chat_stream(
                     client_request_id: client_request_id.clone(),
                 };
                 core.emit("ai-stream-chunk", &chunk);
-                finished = true;
-                break;
+                *finished = true;
+                return;
             }
 
             if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(data) {
@@ -1132,11 +1270,11 @@ pub async fn ai_chat_stream(
                     .unwrap_or("");
                 if !delta.is_empty() {
                     full_content.push_str(delta);
-                    let ready = restore_ready(&full_content);
-                    let shown = ready.get(emitted..).unwrap_or("").to_string();
-                    emitted = ready.len().max(emitted);
+                    let ready = restore_ready(full_content);
+                    let shown = ready.get(*emitted..).unwrap_or("").to_string();
+                    *emitted = ready.len().max(*emitted);
                     if shown.is_empty() {
-                        continue;
+                        return;
                     }
                     let chunk = StreamChunk {
                         delta: shown,
@@ -1149,6 +1287,67 @@ pub async fn ai_chat_stream(
                     core.emit("ai-stream-chunk", &chunk);
                 }
             }
+        };
+
+    loop {
+        let next = tokio::select! {
+            biased;
+            _ = cancel_token.cancelled() => break,
+            _ = tokio::time::sleep_until(idle_deadline) => {
+                core.emit(
+                    "ai-stream-chunk",
+                    &StreamChunk {
+                        delta: String::new(),
+                        done: true,
+                        model: resp_model.clone(),
+                        conversation_id: conversation_id.clone(),
+                        message_id: message_id.clone(),
+                        client_request_id: client_request_id.clone(),
+                    },
+                );
+                return Err(format!("流式响应空闲超时（{} 秒未收到新数据）", idle_timeout));
+            }
+            item = stream.next() => item,
+        };
+        let Some(chunk_result) = next else { break };
+        let chunk = chunk_result.map_err(|e| format!("流读取失败: {}", e))?;
+        idle_deadline = tokio::time::Instant::now() + idle_dur;
+        if line_buf.len().saturating_add(chunk.len()) > MAX_STREAM_LINE_BYTES {
+            core.emit(
+                "ai-stream-chunk",
+                &StreamChunk {
+                    delta: String::new(),
+                    done: true,
+                    model: resp_model.clone(),
+                    conversation_id: conversation_id.clone(),
+                    message_id: message_id.clone(),
+                    client_request_id: client_request_id.clone(),
+                },
+            );
+            return Err(format!(
+                "流式响应单行超过上限（{} 字节）",
+                MAX_STREAM_LINE_BYTES
+            ));
+        }
+        line_buf.extend_from_slice(&chunk);
+
+        for line in drain_sse_lines(&mut line_buf, false) {
+            process_line(&line, &mut full_content, &mut emitted, &mut finished);
+            if finished {
+                break;
+            }
+        }
+        if finished {
+            break;
+        }
+    }
+
+    if !finished && !cancel_token.is_cancelled() && !line_buf.is_empty() {
+        for line in drain_sse_lines(&mut line_buf, true) {
+            process_line(&line, &mut full_content, &mut emitted, &mut finished);
+            if finished {
+                break;
+            }
         }
     }
 
@@ -1159,17 +1358,21 @@ pub async fn ai_chat_stream(
                 .unwrap_or_else(|e| e.into_inner())
                 .restore(&full_content);
             if rest.len() > emitted {
-                core.emit(
-                    "ai-stream-chunk",
-                    &StreamChunk {
-                        delta: rest[emitted..].to_string(),
-                        done: false,
-                        model: resp_model.clone(),
-                        conversation_id: conversation_id.clone(),
-                        message_id: message_id.clone(),
-                        client_request_id: client_request_id.clone(),
-                    },
-                );
+                if let Some(delta) = rest.get(emitted..) {
+                    if !delta.is_empty() {
+                        core.emit(
+                            "ai-stream-chunk",
+                            &StreamChunk {
+                                delta: delta.to_string(),
+                                done: false,
+                                model: resp_model.clone(),
+                                conversation_id: conversation_id.clone(),
+                                message_id: message_id.clone(),
+                                client_request_id: client_request_id.clone(),
+                            },
+                        );
+                    }
+                }
             }
         }
         // Cancelled (or the server closed without [DONE]): tell the UI the stream is over.
@@ -1209,8 +1412,8 @@ pub async fn ai_chat_stream(
 }
 
 pub fn ai_chat_cancel(conversation_id: String) -> Result<(), String> {
-    if let Some(flag) = ACTIVE_STREAMS.get(&conversation_id) {
-        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(entry) = ACTIVE_STREAMS.get(&conversation_id) {
+        entry.value().1.cancel();
     }
     Ok(())
 }
@@ -1350,6 +1553,7 @@ pub async fn ai_delete_conversation(db: &Database, conversation_id: String) -> R
         params![conversation_id],
     )
     .map_err(|e| e.to_string())?;
+    crate::prefs::privacy::remove_session(&conversation_id);
     Ok(())
 }
 
@@ -1747,5 +1951,218 @@ mod ai_action_tests {
 
         assert_eq!("ssh_host", scope);
         assert_eq!("host-a", scope_id);
+    }
+
+    #[test]
+    fn mask_api_key_is_utf8_safe() {
+        assert_eq!(super::mask_api_key(""), "");
+        assert_eq!(super::mask_api_key("密钥123"), "****");
+        assert_eq!(super::mask_api_key("测试密钥ABCDE1234"), "测试密钥****1234");
+    }
+
+    #[test]
+    fn sse_byte_buffer_preserves_multibyte_utf8_across_chunks() {
+        let payload = "data: {\"choices\":[{\"delta\":{\"content\":\"你好世界🚀\"}}]}\n";
+        let bytes = payload.as_bytes();
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        // 逐字节切分，强制在 UTF-8 多字节字符中间断开
+        for &b in bytes {
+            buf.push(b);
+            out.extend(super::drain_sse_lines(&mut buf, false));
+        }
+        assert_eq!(out.len(), 1);
+        assert!(out[0].contains("你好世界🚀"));
+        assert!(!out[0].contains('\u{FFFD}'));
+    }
+
+    #[test]
+    fn apply_prefs_policy_with_context_enforces_session_and_host_scope() {
+        let mut limits = crate::prefs::RuntimeLimits::default();
+        limits
+            .permission_grants
+            .push(crate::prefs::safety::PermissionGrantRule {
+                id: "g1".into(),
+                capability_id: "terminal.execute".into(),
+                session_pattern: "host:prod-1".into(),
+                command_pattern: Some("df *".into()),
+                ..Default::default()
+            });
+        let base = assess_ai_action("df -h", &[]);
+        let denied = super::apply_prefs_policy_with_context(
+            base.clone(),
+            "df -h",
+            &limits,
+            Some("sess-1"),
+            Some("prod-2"),
+        );
+        assert_eq!(denied.decision, AiActionDecision::Confirm);
+
+        let allowed = super::apply_prefs_policy_with_context(
+            base,
+            "df -h",
+            &limits,
+            Some("sess-1"),
+            Some("prod-1"),
+        );
+        assert_eq!(allowed.decision, AiActionDecision::Safe);
+    }
+
+    #[test]
+    fn stream_generation_drop_does_not_remove_newer_stream() {
+        let conv_id = format!("conv-gen-{}", uuid::Uuid::new_v4().simple());
+        let g1 = super::STREAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t1 = super::CancellationToken::new();
+        super::ACTIVE_STREAMS.insert(conv_id.clone(), (g1, t1.clone()));
+        let reg1 = super::StreamRegistration {
+            conversation_id: conv_id.clone(),
+            generation: g1,
+        };
+
+        let g2 = super::STREAM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let t2 = super::CancellationToken::new();
+        super::ACTIVE_STREAMS.insert(conv_id.clone(), (g2, t2.clone()));
+        let reg2 = super::StreamRegistration {
+            conversation_id: conv_id.clone(),
+            generation: g2,
+        };
+
+        // 旧流释放注册表时不得误删新流
+        drop(reg1);
+        assert!(super::ACTIVE_STREAMS.contains_key(&conv_id));
+        super::ai_chat_cancel(conv_id.clone()).unwrap();
+        assert!(t2.is_cancelled());
+        drop(reg2);
+        assert!(!super::ACTIVE_STREAMS.contains_key(&conv_id));
+    }
+
+    #[tokio::test]
+    async fn stream_pre_send_cancel_and_per_chunk_idle_timeout() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        // 1. Pre-send cancel: server accepts connection and delays headers indefinitely.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let accept_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+            }
+        });
+
+        let core = ops_core::Core::open_temp("ai-stream-cancel").unwrap();
+        super::save_ai_config_blocking(
+            &core.db,
+            super::AiConfig {
+                provider: "ollama".into(),
+                api_url: format!("http://{addr}/v1"),
+                api_key: String::new(),
+                model: "test-model".into(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+        let conv_id = format!("conv-cancel-{}", uuid::Uuid::new_v4().simple());
+        let cancel_id = conv_id.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+            let _ = super::ai_chat_cancel(cancel_id);
+        });
+
+        let started = std::time::Instant::now();
+        let res = super::ai_chat_stream(
+            &core,
+            &core.db,
+            super::StreamChatRequest {
+                messages: vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hello".into(),
+                    images: None,
+                }],
+                model: None,
+                temperature: None,
+                max_tokens: None,
+                conversation_id: Some(conv_id),
+                scope: None,
+                scope_id: None,
+                client_request_id: None,
+            },
+        )
+        .await;
+        assert!(
+            res.is_ok(),
+            "pre-send cancel should return cleanly: {res:?}"
+        );
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        accept_task.abort();
+
+        // 2. Per-chunk idle timeout: server sends headers + one chunk, then stalls past 1s idle limit.
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let stall_task = tokio::spawn(async move {
+            if let Ok((mut sock, _)) = listener2.accept().await {
+                let mut buf = [0u8; 2048];
+                let _ = sock.read(&mut buf).await;
+                let headers = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+                let _ = sock.write_all(headers.as_bytes()).await;
+                let event = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n";
+                let chunk = format!("{:x}\r\n{event}\r\n", event.len());
+                let _ = sock.write_all(chunk.as_bytes()).await;
+                let _ = sock.flush().await;
+                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            }
+        });
+
+        let mut prefs = crate::prefs::load_prefs(&core.db).unwrap();
+        prefs.response_idle_timeout = 1;
+        crate::prefs::save_prefs(&core.db, &prefs).unwrap();
+        super::save_ai_config_blocking(
+            &core.db,
+            super::AiConfig {
+                provider: "ollama".into(),
+                api_url: format!("http://{addr2}/v1"),
+                api_key: String::new(),
+                model: "test-model".into(),
+                enabled: true,
+            },
+        )
+        .unwrap();
+
+        let err = super::ai_chat_stream(
+            &core,
+            &core.db,
+            super::StreamChatRequest {
+                messages: vec![ChatMessage {
+                    role: "user".into(),
+                    content: "hello".into(),
+                    images: None,
+                }],
+                model: None,
+                temperature: None,
+                max_tokens: None,
+                conversation_id: Some(format!("conv-idle-{}", uuid::Uuid::new_v4().simple())),
+                scope: None,
+                scope_id: None,
+                client_request_id: None,
+            },
+        )
+        .await
+        .expect_err("stalled stream should fail with idle timeout");
+        assert!(err.contains("空闲超时"), "unexpected error: {err}");
+        stall_task.abort();
+    }
+
+    #[test]
+    fn redact_secret_handles_bearer_and_api_key_without_looping() {
+        let out = super::redact_secret(
+            "Authorization: Bearer top_secret_123 and {\"api_key\":\"k1\",\"api-key\":\"k2\"} Bearer ",
+        );
+        assert_eq!(
+            out,
+            "Authorization: Bearer *** and {\"api_key\":\"***\",\"api-key\":\"***\"} Bearer "
+        );
     }
 }

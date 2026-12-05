@@ -474,10 +474,10 @@ fn inline_panels_insert_commands_scripts_and_docker_entries_on_the_prompt(cx: &m
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    cx.run_until_parked();
     let page = cx.update(|cx| fx.workbench.read(cx).terminal_page().unwrap().clone());
     let pane = cx.update(|cx| wsp.read(cx).active_tab().unwrap().pane.clone().unwrap());
+    common::wait_shell_ready(cx, &pane);
+    cx.run_until_parked();
 
     // Local shells get commands/scripts but no docker tab.
     cx.update_window(fx.handle.into(), |_, w, cx| {
@@ -621,10 +621,10 @@ fn docker_panel_needs_parameters_before_inserting_and_validates_required_ones(
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    cx.run_until_parked();
     let page = cx.update(|cx| fx.workbench.read(cx).terminal_page().unwrap().clone());
     let pane = cx.update(|cx| wsp.read(cx).active_tab().unwrap().pane.clone().unwrap());
+    common::wait_shell_ready(cx, &pane);
+    cx.run_until_parked();
     cx.update_window(fx.handle.into(), |_, w, cx| {
         w.render_frame(cx);
         w.click("bottom-tab-docker", cx);
@@ -682,5 +682,325 @@ fn docker_panel_needs_parameters_before_inserting_and_validates_required_ones(
     .unwrap();
     wait_until(cx, "docker logs on prompt", |cx| {
         cx.update(|cx| pane.read(cx).screen_text().contains("docker logs web-1"))
+    });
+}
+
+struct RestoreLang(ops_i18n::Language);
+
+impl Drop for RestoreLang {
+    fn drop(&mut self) {
+        ops_i18n::set_current_language(self.0);
+    }
+}
+
+#[test]
+fn category_normalization_and_localization_switch() {
+    use ops_i18n::Language;
+    use opsbatch_app::library::model::{
+        canonical_category, category_counts, category_label, category_label_key, category_matches,
+        category_options, filter_actions, filter_commands, filter_scripts, CommandEntry, Kind,
+        Platform, QuickActionEntry, Risk, ScriptEntry,
+    };
+
+    let _s = serial();
+    let _restore = RestoreLang(ops_i18n::current_language());
+
+    let canonical_keys = [
+        "cleanup",
+        "compose",
+        "containers",
+        "cpu",
+        "deployment",
+        "diagnostics",
+        "disk",
+        "images",
+        "inspection",
+        "log",
+        "maintenance",
+        "memory",
+        "monitoring",
+        "network",
+        "other",
+        "overview",
+        "packageManagement",
+        "process",
+        "registry",
+        "resources",
+        "security",
+        "service",
+        "shell",
+        "storage",
+        "system",
+        "systemInfo",
+        "troubleshooting",
+        "user",
+        "volumes",
+    ];
+    for k in canonical_keys {
+        assert_eq!(
+            category_label_key(k),
+            Some(format!("library.category.{k}").as_str())
+        );
+    }
+
+    assert_eq!(canonical_category(" 网络 "), "network");
+    assert_eq!(canonical_category("networks"), "network");
+    assert_eq!(canonical_category("logging"), "log");
+    assert_eq!(canonical_category("日志"), "log");
+    assert_eq!(
+        canonical_category("package-management"),
+        "packageManagement"
+    );
+    assert_eq!(canonical_category("Package Mgmt"), "packageManagement");
+    assert_eq!(canonical_category("软件包管理"), "packageManagement");
+    assert_eq!(canonical_category("包管理"), "packageManagement");
+    assert_eq!(canonical_category("总览"), "overview");
+    assert_eq!(canonical_category("故障排查"), "troubleshooting");
+    assert_eq!(canonical_category("巡检"), "inspection");
+    assert_eq!(canonical_category("镜像仓库"), "registry");
+    assert_eq!(canonical_category("数据卷"), "volumes");
+    // Keep short custom/test tags distinct.
+    assert_eq!(canonical_category("net"), "net");
+    assert_eq!(canonical_category("ops"), "ops");
+    assert_eq!(canonical_category("sys"), "sys");
+    assert_eq!(canonical_category("Custom"), "Custom");
+
+    let counts = category_counts([
+        "网络", "network", "networks", "日志", "logging", "net", "net", "  ",
+    ]);
+    assert_eq!(counts.get("network"), Some(&3));
+    assert_eq!(counts.get("log"), Some(&2));
+    assert_eq!(counts.get("net"), Some(&2));
+    assert_eq!(counts.len(), 3);
+
+    assert!(category_matches("网络", "networks"));
+    assert!(category_matches("logging", "日志"));
+    assert!(!category_matches("network", "disk"));
+
+    assert_eq!(
+        category_options(
+            &["network", "log"],
+            vec!["网络".into(), "logging".into(), "Ops".into(), "".into()],
+        ),
+        vec!["network", "log", "Ops"]
+    );
+
+    let cmds = vec![CommandEntry {
+        id: "c1".into(),
+        name: "Socket Check".into(),
+        command: "ss -tulpn".into(),
+        tags: vec![],
+        category: "网络".into(),
+        kind: Kind::Command,
+        is_builtin: false,
+        description: String::new(),
+        risk: Risk::Low,
+        platform: Platform::Linux,
+        parameters: vec![],
+        url: String::new(),
+        starred: false,
+    }];
+    assert_eq!(filter_commands(&cmds, false, Some("networks"), "").len(), 1);
+
+    let scripts = vec![ScriptEntry {
+        id: "s1".into(),
+        name: "Backup".into(),
+        language: "shell".into(),
+        category: "维护".into(),
+        content: String::new(),
+        is_builtin: false,
+        tags: vec![],
+        risk: Risk::Low,
+        description: String::new(),
+        parameters: vec![],
+        url: String::new(),
+        platform: Platform::Linux,
+        starred: false,
+    }];
+    assert_eq!(filter_scripts(&scripts, Some("maintenance"), "").len(), 1);
+
+    let actions = vec![QuickActionEntry {
+        id: "a1".into(),
+        name: "Inspect".into(),
+        command: "uptime".into(),
+        category: "巡检".into(),
+        parameters_json: "[]".into(),
+        order: 0,
+        starred: false,
+        description: String::new(),
+        tags: vec![],
+        language: "shell".into(),
+        last_run_at: String::new(),
+        last_status: String::new(),
+    }];
+    assert_eq!(filter_actions(&actions, Some("inspection"), "").len(), 1);
+
+    ops_i18n::set_current_language(Language::ZhCn);
+    assert_eq!(category_label("network"), "网络");
+    assert_eq!(category_label("networks"), "网络");
+    assert_eq!(category_label("troubleshooting"), "故障排查");
+    assert_eq!(category_label("inspection"), "巡检");
+    assert_eq!(category_label("registry"), "镜像仓库");
+    assert_eq!(category_label("package-management"), "软件包管理");
+    assert_eq!(category_label("volumes"), "数据卷");
+    assert_eq!(category_label("compose"), "编排");
+    assert_eq!(category_label("cpu"), "CPU");
+    assert_eq!(category_label("Custom"), "Custom");
+    for k in canonical_keys {
+        assert_ne!(category_label(k), format!("library.category.{k}"));
+    }
+
+    ops_i18n::set_current_language(Language::EnUs);
+    assert_eq!(category_label("网络"), "Network");
+    assert_eq!(category_label("故障排查"), "Troubleshooting");
+    assert_eq!(category_label("巡检"), "Inspection");
+    assert_eq!(category_label("镜像仓库"), "Registry");
+    assert_eq!(category_label("软件包管理"), "Package Management");
+    assert_eq!(category_label("数据卷"), "Volumes");
+    assert_eq!(category_label("编排"), "Compose");
+    assert_eq!(category_label("cpu"), "CPU");
+    for k in canonical_keys {
+        assert_ne!(category_label(k), format!("library.category.{k}"));
+    }
+}
+
+#[gpui_kit::test]
+fn language_switch_resyncs_cached_bilingual_repo_and_reloads_library_store(
+    cx: &mut TestAppContext,
+) {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let _s = serial();
+    let _restore = RestoreLang(ops_i18n::current_language());
+    let fx = common::setup(cx, |_| {});
+    let core = fx.ctx.core.clone();
+
+    let origin = TempDirGuard(
+        std::env::temp_dir().join(format!("opsbatch-ui-bilingual-{}", uuid::Uuid::new_v4())),
+    );
+    std::fs::create_dir_all(origin.0.join("commands")).unwrap();
+    std::fs::create_dir_all(origin.0.join("docker-commands")).unwrap();
+    std::fs::create_dir_all(origin.0.join("scripts")).unwrap();
+    std::fs::create_dir_all(origin.0.join("quick-actions")).unwrap();
+
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .current_dir(&origin.0)
+            .args(args)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git {args:?} failed");
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.name", "test"]);
+    git(&["config", "user.email", "test@example.com"]);
+    std::fs::write(origin.0.join("library_en.json"), "{}").unwrap();
+    std::fs::write(origin.0.join("library_cn.json"), "{}").unwrap();
+    std::fs::write(
+        origin.0.join("commands/net_en.yaml"),
+        "name: Network Probe\ncommand: ss -tulpn\ncategory: network\nrisk: low\ndescription: sockets\nplatform:\n  - linux\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.0.join("commands/net_cn.yaml"),
+        "name: 网络连接检查\ncommand: ss -tulpn\ncategory: 网络\nrisk: low\ndescription: 端口\nplatform:\n  - linux\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.0.join("docker-commands/reg_en.yaml"),
+        "name: Login Registry\ncommand: docker login\ncategory: registry\nrisk: low\ndescription: login\nplatform:\n  - linux\n",
+    )
+    .unwrap();
+    std::fs::write(
+        origin.0.join("docker-commands/reg_cn.yaml"),
+        "name: 登录镜像仓库\ncommand: docker login\ncategory: 镜像仓库\nrisk: low\ndescription: 登录\nplatform:\n  - linux\n",
+    )
+    .unwrap();
+    std::fs::write(origin.0.join("scripts/bak_en.sh"), "#!/bin/sh\necho en\n").unwrap();
+    std::fs::write(
+        origin.0.join("scripts/bak_en.meta.json"),
+        r#"{"name":"Backup Script","language":"shell","category":"maintenance","risk":"low","description":"en","platform":["linux"]}"#,
+    )
+    .unwrap();
+    std::fs::write(origin.0.join("scripts/bak_cn.sh"), "#!/bin/sh\necho cn\n").unwrap();
+    std::fs::write(
+        origin.0.join("scripts/bak_cn.meta.json"),
+        r#"{"name":"备份脚本","language":"shell","category":"维护","risk":"low","description":"cn","platform":["linux"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.0.join("quick-actions/inspect_en.json"),
+        r#"{"name":"Host Check","category":"inspection","steps":[{"type":"command","ref":"commands/net_en.yaml"}]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        origin.0.join("quick-actions/inspect_cn.json"),
+        r#"{"name":"主机巡检","category":"巡检","steps":[{"type":"command","ref":"commands/net_cn.yaml"}]}"#,
+    )
+    .unwrap();
+    git(&["add", "."]);
+    git(&["commit", "-m", "init bilingual"]);
+
+    let origin_url = origin.0.to_string_lossy().to_string();
+    let repo_id = ops_core::rt::block_on(async move {
+        let _ = ops_library::github::delete_repo(&core.db, "opsbatch-default-library-repo".into())
+            .await;
+        let id = ops_library::github::add_repo(&core.db, origin_url, "main".into(), None, false)
+            .await
+            .unwrap();
+        let pull = ops_library::github::pull_repo(
+            core.data_dir.clone(),
+            &core.db,
+            id.clone(),
+            Some("en-US".into()),
+        )
+        .await
+        .unwrap();
+        assert!(pull.errors.is_empty(), "{:?}", pull.errors);
+        id
+    });
+    assert!(!repo_id.is_empty());
+    // Delete upstream to ensure switching UI language resyncs offline from the local cache.
+    let _ = std::fs::remove_dir_all(&origin.0);
+
+    let store = cx.update(|cx| library_store(cx));
+    cx.update(|cx| {
+        opsbatch_app::language::set_mode(ops_i18n::LanguageMode::EnUs, cx);
+        store.update(cx, |l, cx| l.load_all(cx));
+    });
+    wait_until(cx, "en-US items loaded", |cx| {
+        cx.update(|cx| {
+            let s = store.read(cx);
+            s.commands.iter().any(|c| c.name == "Network Probe")
+                && s.commands.iter().any(|c| c.name == "Login Registry")
+                && s.scripts.iter().any(|sc| sc.name == "Backup Script")
+                && s.actions.iter().any(|a| a.name == "Host Check")
+        })
+    });
+
+    // Switch UI language to zh-CN without manually calling load_all.
+    cx.update(|cx| opsbatch_app::language::set_mode(ops_i18n::LanguageMode::ZhCn, cx));
+    wait_until(cx, "zh-CN items auto-resynced and reloaded", |cx| {
+        cx.update(|cx| {
+            let s = store.read(cx);
+            s.commands
+                .iter()
+                .any(|c| c.name == "网络连接检查" && c.category == "网络")
+                && s.commands
+                    .iter()
+                    .any(|c| c.name == "登录镜像仓库" && c.category == "镜像仓库")
+                && s.scripts
+                    .iter()
+                    .any(|sc| sc.name == "备份脚本" && sc.category == "维护")
+                && s.actions
+                    .iter()
+                    .any(|a| a.name == "主机巡检" && a.category == "巡检")
+                && !s.commands.iter().any(|c| c.name == "Network Probe")
+        })
     });
 }

@@ -20,6 +20,7 @@ fn bridged_logs_panics_and_error_toasts_are_stored_with_secrets_masked(cx: &mut 
     log::error!(target: "opsbatch_app::test", "connect failed token=abc123");
     log::warn!(target: "gpui_apple::text_system", "font chatter");
     log::info!(target: "opsbatch_app::test", "not bridged");
+    logging::flush_ui_logs();
     let h = history();
     let mine: Vec<_> = h
         .iter()

@@ -22,7 +22,7 @@ fi
 
 cd "$ROOT"
 # shellcheck disable=SC2086
-cargo build --release -p opsbatch $FEATURE_ARGS $TARGET_ARGS
+cargo build --release --locked -p opsbatch $FEATURE_ARGS $TARGET_ARGS
 
 APP="$DIST/OpsBatch.app"
 rm -rf "$APP"
@@ -32,8 +32,11 @@ cp "$ROOT/packaging/icons/icon.icns" "$APP/Contents/Resources/icon.icns"
 sed "s/@VERSION@/$VERSION/g" "$ROOT/packaging/macos/Info.plist.in" > "$APP/Contents/Info.plist"
 printf 'APPL????' > "$APP/Contents/PkgInfo"
 
-if [ -n "$MACOS_SIGN_IDENTITY" ]; then
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
   codesign --force --options runtime --timestamp --entitlements "$ROOT/packaging/macos/entitlements.plist" --sign "$MACOS_SIGN_IDENTITY" "$APP"
+elif [ "${OPSBATCH_REQUIRE_CODESIGN:-0}" = "1" ]; then
+  echo "error: OPSBATCH_REQUIRE_CODESIGN=1 set, but MACOS_SIGN_IDENTITY is empty" >&2
+  exit 1
 else
   echo "warning: MACOS_SIGN_IDENTITY not set - ad-hoc signing (Gatekeeper will warn on other machines)" >&2
   codesign --force --sign - "$APP"
@@ -42,17 +45,23 @@ codesign --verify --deep --strict "$APP"
 
 DMG="$DIST/OpsBatch-$VERSION-macos-$ARCH.dmg"
 STAGE="$(mktemp -d)"
+trap 'rm -rf "${STAGE:-}"' EXIT
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
 hdiutil create -volname "OpsBatch $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
+STAGE=""
 
-if [ -n "$MACOS_SIGN_IDENTITY" ]; then
+if [ -n "${MACOS_SIGN_IDENTITY:-}" ]; then
   codesign --force --timestamp --sign "$MACOS_SIGN_IDENTITY" "$DMG"
-  if [ -n "$APPLE_ID" ] && [ -n "$APPLE_TEAM_ID" ] && [ -n "$APPLE_APP_PASSWORD" ]; then
+  codesign --verify --strict "$DMG"
+  if [ -n "${APPLE_ID:-}" ] && [ -n "${APPLE_TEAM_ID:-}" ] && [ -n "${APPLE_APP_PASSWORD:-}" ]; then
     xcrun notarytool submit "$DMG" --apple-id "$APPLE_ID" --team-id "$APPLE_TEAM_ID" --password "$APPLE_APP_PASSWORD" --wait
     xcrun stapler staple "$DMG"
+  elif [ "${OPSBATCH_REQUIRE_NOTARIZE:-0}" = "1" ]; then
+    echo "error: OPSBATCH_REQUIRE_NOTARIZE=1 set, but APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD are incomplete" >&2
+    exit 1
   else
     echo "warning: APPLE_ID / APPLE_TEAM_ID / APPLE_APP_PASSWORD not set - dmg is signed but not notarized" >&2
   fi

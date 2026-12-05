@@ -74,6 +74,7 @@ pub(super) fn build_frame_message(
     Ok(message)
 }
 
+#[cfg(test)]
 pub(super) fn build_region_frame_message(frame: &RdpBitmapFrame) -> Result<Vec<u8>, String> {
     validate_region_frame(frame)?;
 
@@ -81,16 +82,70 @@ pub(super) fn build_region_frame_message(frame: &RdpBitmapFrame) -> Result<Vec<u
         u32::try_from(frame.rgba.len()).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
     let mut message = Vec::with_capacity(FRAME_HEADER_LEN + frame.rgba.len());
 
-    message.extend_from_slice(&frame.width.to_le_bytes());
-    message.extend_from_slice(&frame.height.to_le_bytes());
-    message.extend_from_slice(&frame.x.to_le_bytes());
-    message.extend_from_slice(&frame.y.to_le_bytes());
-    message.extend_from_slice(&frame.region_width.to_le_bytes());
-    message.extend_from_slice(&frame.region_height.to_le_bytes());
-    message.extend_from_slice(&rgba_len.to_le_bytes());
+    let header = encode_frame_header(
+        frame.width,
+        frame.height,
+        frame.x,
+        frame.y,
+        frame.region_width,
+        frame.region_height,
+        rgba_len,
+    );
+    message.extend_from_slice(&header);
     message.extend_from_slice(&frame.rgba);
 
     Ok(message)
+}
+
+/// 若 `frame.rgba` 已预留 `FRAME_HEADER_LEN` 头部容量（如 EGFX 回调），则在原缓冲区就地写入 16 字节帧头，避免二次整帧分配。
+pub(super) fn build_region_frame_message_owned(
+    mut frame: RdpBitmapFrame,
+) -> Result<Vec<u8>, String> {
+    validate_region_frame(&frame)?;
+    let rgba_len = frame.rgba.len();
+    let rgba_len_u32 =
+        u32::try_from(rgba_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
+    let header = encode_frame_header(
+        frame.width,
+        frame.height,
+        frame.x,
+        frame.y,
+        frame.region_width,
+        frame.region_height,
+        rgba_len_u32,
+    );
+
+    if frame.rgba.capacity() >= FRAME_HEADER_LEN + rgba_len {
+        frame.rgba.resize(FRAME_HEADER_LEN + rgba_len, 0);
+        frame.rgba.copy_within(0..rgba_len, FRAME_HEADER_LEN);
+        frame.rgba[..FRAME_HEADER_LEN].copy_from_slice(&header);
+        return Ok(frame.rgba);
+    }
+
+    let mut message = Vec::with_capacity(FRAME_HEADER_LEN + rgba_len);
+    message.extend_from_slice(&header);
+    message.extend_from_slice(&frame.rgba);
+    Ok(message)
+}
+
+pub(super) fn encode_frame_header(
+    width: u16,
+    height: u16,
+    x: u16,
+    y: u16,
+    region_width: u16,
+    region_height: u16,
+    rgba_len: u32,
+) -> [u8; FRAME_HEADER_LEN] {
+    let mut header = [0u8; FRAME_HEADER_LEN];
+    header[0..2].copy_from_slice(&width.to_le_bytes());
+    header[2..4].copy_from_slice(&height.to_le_bytes());
+    header[4..6].copy_from_slice(&x.to_le_bytes());
+    header[6..8].copy_from_slice(&y.to_le_bytes());
+    header[8..10].copy_from_slice(&region_width.to_le_bytes());
+    header[10..12].copy_from_slice(&region_height.to_le_bytes());
+    header[12..16].copy_from_slice(&rgba_len.to_le_bytes());
+    header
 }
 
 fn validate_region_frame(frame: &RdpBitmapFrame) -> Result<(), String> {
@@ -234,6 +289,13 @@ impl FramePacer {
             regions,
             coalesced_updates,
         })
+    }
+
+    /// 分辨率变化时清空尚未发送的旧坐标脏区，避免越界或跨分辨率花屏。
+    pub(super) fn reset(&mut self) {
+        self.pending_regions.clear();
+        self.pending_update_count = 0;
+        self.next_deadline = None;
     }
 }
 

@@ -190,7 +190,7 @@ pub fn input(state: &Entity<InputState>, width: f32) -> Div {
 pub fn mono_input(state: &Entity<InputState>) -> Div {
     div()
         .w_full()
-        .font_family("Menlo")
+        .font_family(crate::theme::mono_font())
         .text_size(px(12.))
         .child(Input::new(state))
 }
@@ -198,7 +198,7 @@ pub fn mono_input(state: &Entity<InputState>) -> Div {
 pub fn textarea(state: &Entity<TextareaState>) -> Div {
     div()
         .w_full()
-        .font_family("Menlo")
+        .font_family(crate::theme::mono_font())
         .text_size(px(12.))
         .child(Textarea::new(state))
 }
@@ -323,7 +323,11 @@ pub fn open_folder(path: &std::path::Path) -> Result<(), String> {
     let status = Command::new("explorer").arg(path).status();
     #[cfg(all(unix, not(target_os = "macos")))]
     let status = Command::new("xdg-open").arg(path).status();
-    status.map(|_| ()).map_err(|e| e.to_string())
+    match status {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("打开目录失败: {s}")),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// Parses a whole number from a field, or `None` for empty / invalid text.
@@ -469,7 +473,7 @@ impl Render for CopyBlock {
                             .pl(px(12.))
                             .pr(px(if has_label { 12. } else { 72. }))
                             .py(px(10.))
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .text_size(px(12.))
                             .line_height(relative(1.5))
                             .text_color(if empty { ui.text_muted } else { ui.text })

@@ -5,7 +5,7 @@ param(
   [string]$CertificatePath = $env:WINDOWS_CODESIGN_CERT_PATH,
   [string]$CertificatePassword = $env:WINDOWS_CODESIGN_CERT_PASSWORD,
   [string]$CertificateThumbprint = $env:WINDOWS_CODESIGN_CERT_THUMBPRINT,
-  [string]$TimestampUrl = $(if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) { $env:WINDOWS_CODESIGN_TIMESTAMP_URL } else { 'http://timestamp.digicert.com' }),
+  [string]$TimestampUrl = $(if ($env:WINDOWS_CODESIGN_TIMESTAMP_URL) { $env:WINDOWS_CODESIGN_TIMESTAMP_URL } else { 'https://timestamp.digicert.com' }),
   [string]$DigestAlgorithm = $(if ($env:WINDOWS_CODESIGN_DIGEST_ALGORITHM) { $env:WINDOWS_CODESIGN_DIGEST_ALGORITHM } else { 'sha256' }),
   [string]$SignTool = $env:SIGNTOOL_PATH
 )

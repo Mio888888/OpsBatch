@@ -10,7 +10,7 @@ pub mod asset_menu;
 pub mod asset_tree;
 pub mod batch_exec;
 pub mod broadcast;
-pub mod cloud_dialog;
+pub mod cloud;
 pub mod editor;
 pub mod forward;
 pub mod group_dialog;

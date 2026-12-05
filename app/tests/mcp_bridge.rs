@@ -76,7 +76,10 @@ fn call(tool: &str, args: Value) -> Value {
 }
 
 fn wait_reply(cx: &mut TestAppContext, reply: &Reply) -> (u16, Value) {
-    wait_until(cx, "bridge answered", |_| reply.lock().unwrap().is_some());
+    wait_until(cx, "bridge answered", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        reply.lock().unwrap().is_some()
+    });
     reply.lock().unwrap().clone().unwrap()
 }
 
@@ -108,7 +111,8 @@ fn running_bridge_seeded(
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    std::thread::sleep(Duration::from_millis(600));
+    let pane = cx.update(|cx| wsp.read(cx).active_tab().unwrap().pane.clone().unwrap());
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
     let store = cx.update(prefs_store::shared);
     wait_until(cx, "preferences loaded", |cx| {
@@ -477,11 +481,9 @@ fn the_server_follows_the_settings_and_keeps_a_discovery_file(cx: &mut TestAppCo
     wait_until(cx, "moved to a loopback port", |cx| {
         b.read_with(cx, |b, _| matches!(b.status(), BridgeStatus::Running(u) if !u.contains(&format!(":{port}/"))))
     });
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(
-        TcpStream::connect(("127.0.0.1", port)).is_err(),
-        "the configured port is released"
-    );
+    wait_until(cx, "the configured port is released", |_| {
+        TcpStream::connect(("127.0.0.1", port)).is_err()
+    });
     let found = ops_ai::mcp_bridge::read_discovery(&discovery).unwrap();
     assert!(
         found.url.starts_with("http://127.0.0.1:") && !found.url.contains(&format!(":{port}/")),
@@ -1803,18 +1805,20 @@ fn answering_an_approval_does_not_move_the_records(cx: &mut TestAppContext) {
     let id = cx.update(|cx| activity.read(cx).pending()[0].id.clone());
     cx.update(|cx| activity.update(cx, |a, cx| a.decide(&id, Decision::Approve, cx)));
     let mut frames = vec![layout(cx)];
-    for _ in 0..5 {
-        std::thread::sleep(Duration::from_millis(120));
-        cx.run_until_parked();
+    wait_until(cx, "approved command replied", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
         frames.push(layout(cx));
-    }
-    let v = wait_reply(cx, &reply).1;
+        reply.lock().unwrap().is_some()
+    });
+    let v = reply.lock().unwrap().clone().unwrap().1;
     assert_eq!(v["result"]["isError"], false);
-    for _ in 0..3 {
-        std::thread::sleep(Duration::from_millis(80));
-        cx.run_until_parked();
-        frames.push(layout(cx));
-    }
+    wait_until(cx, "approval card cleared", |cx| {
+        cx.executor().advance_clock(Duration::from_millis(10));
+        let f = layout(cx);
+        let cleared = f.3.is_none();
+        frames.push(f);
+        cleared
+    });
     // the card is gone, and through approve -> running -> done nothing else moved or changed size
     let last = frames.last().unwrap();
     assert!(last.3.is_none(), "the card disappeared once answered");
@@ -2222,5 +2226,646 @@ fn output_without_a_final_newline_is_kept(cx: &mut TestAppContext) {
             .nth(idx + 1)
             .is_some_and(|l| !l.trim().is_empty()),
         "no blank line after the output: {screen:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 多云管理 MCP 工具端到端集成测试
+// ---------------------------------------------------------------------------
+
+/// 构造测试用缓存云实例数据。
+fn sample_cloud_instance(
+    account: &ops_cloud::CloudAccount,
+    region: &str,
+    instance_id: &str,
+    name: &str,
+    public_ip: &str,
+    private_ip: &str,
+    status: &str,
+) -> ops_cloud::CloudInstance {
+    ops_cloud::CloudInstance {
+        account_id: account.id.clone(),
+        provider: account.provider,
+        account_name: account.name.clone(),
+        env: account.env.clone(),
+        region: region.to_string(),
+        instance_id: instance_id.to_string(),
+        kind: ops_cloud::InstanceKind::Vm,
+        name: name.to_string(),
+        public_ip: public_ip.to_string(),
+        private_ip: private_ip.to_string(),
+        os: "Ubuntu 22.04".to_string(),
+        status: status.to_string(),
+        instance_type: "ecs.c6.large".to_string(),
+        zone: format!("{region}-a"),
+        charge_type: "PostPaid".to_string(),
+        expire_at: String::new(),
+        tags: std::collections::BTreeMap::from([("env".to_string(), account.env.clone())]),
+        gone: false,
+        synced_at: "2026-12-05 00:00:00".to_string(),
+        linked_host_id: None,
+    }
+}
+
+#[gpui_kit::test]
+fn cloud_tools_list_accounts_and_instances_without_approval(cx: &mut TestAppContext) {
+    let _s = serial();
+    let mut ali_id = String::new();
+    let mut aws_id = String::new();
+    let (_fx, port) = running_bridge_seeded(cx, PermissionMode::Confirm, |core| {
+        let ali = ops_cloud::service::create_account(
+            &core.db,
+            ops_cloud::AccountInput {
+                provider: ops_cloud::ProviderKind::Aliyun,
+                name: "ali-ro".into(),
+                access_key_id: "AK_ALI_RO".into(),
+                access_key_secret: Some("SUPER_SECRET_ALI_KEY".into()),
+                regions: vec!["cn-hangzhou".into(), "cn-shanghai".into()],
+                env: "prod".into(),
+                read_only: true,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let aws = ops_cloud::service::create_account(
+            &core.db,
+            ops_cloud::AccountInput {
+                provider: ops_cloud::ProviderKind::Aws,
+                name: "aws-rw".into(),
+                access_key_id: "AK_AWS_RW".into(),
+                access_key_secret: Some("SUPER_SECRET_AWS_KEY".into()),
+                regions: vec!["us-east-1".into()],
+                env: "test".into(),
+                read_only: false,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        ali_id = ali.id.clone();
+        aws_id = aws.id.clone();
+
+        let i1 = sample_cloud_instance(
+            &ali,
+            "cn-hangzhou",
+            "i-ali-1",
+            "web-prod-1",
+            "1.1.1.1",
+            "10.0.0.1",
+            "Running",
+        );
+        let i2 = sample_cloud_instance(
+            &ali,
+            "cn-shanghai",
+            "i-ali-2",
+            "db-prod-2",
+            "",
+            "10.0.0.2",
+            "Stopped",
+        );
+        let i_gone = sample_cloud_instance(
+            &ali,
+            "cn-hangzhou",
+            "i-ali-gone",
+            "old-gone",
+            "1.1.1.9",
+            "10.0.0.9",
+            "Stopped",
+        );
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &ali.id,
+            &["cn-hangzhou".into(), "cn-shanghai".into()],
+            &[i1.clone(), i2.clone(), i_gone],
+        )
+        .unwrap();
+        // 二次同步仅保留 i1，使 cn-hangzhou 中的 i-ali-gone 标记为 gone=true
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &ali.id,
+            &["cn-hangzhou".into()],
+            &[i1],
+        )
+        .unwrap();
+
+        let i_aws = sample_cloud_instance(
+            &aws,
+            "us-east-1",
+            "i-aws-1",
+            "api-test-1",
+            "2.2.2.2",
+            "10.1.0.1",
+            "Running",
+        );
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &aws.id,
+            &["us-east-1".into()],
+            &[i_aws],
+        )
+        .unwrap();
+    });
+
+    // tools/list 应暴露 4 个云管理工具
+    let list_reply = send(
+        port,
+        Some("test-token"),
+        json!({"jsonrpc": "2.0", "id": 10, "method": "tools/list"}),
+    );
+    let tools = wait_reply(cx, &list_reply).1["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .clone();
+    for expected in [
+        "cloud_list_accounts",
+        "cloud_list_instances",
+        "cloud_instance_action",
+        "cloud_create_snapshot",
+    ] {
+        assert!(
+            tools.iter().any(|t| t["name"] == expected),
+            "tools/list 缺少 {expected}"
+        );
+    }
+
+    let activity = act(cx);
+
+    // 1. 只读查询 cloud_list_accounts 在 Confirm 模式下无需审批，且绝不泄露密钥
+    let acc_resp = call_plain(cx, port, "cloud_list_accounts", json!({}));
+    assert_eq!(
+        acc_resp["result"]["isError"],
+        false,
+        "{}",
+        text_of(&acc_resp)
+    );
+    assert!(cx.update(|cx| activity.read(cx).pending().is_empty()));
+    let acc_text = text_of(&acc_resp);
+    assert!(
+        !acc_text.contains("SUPER_SECRET_ALI_KEY") && !acc_text.contains("SUPER_SECRET_AWS_KEY"),
+        "cloud_list_accounts 不应包含任何明文密钥: {acc_text}"
+    );
+    let accounts: Value = serde_json::from_str(&acc_text).unwrap();
+    assert_eq!(accounts.as_array().unwrap().len(), 2);
+    assert!(accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == ali_id.as_str() && a["read_only"] == true && a["has_secret"] == true));
+    assert!(accounts
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|a| a["id"] == aws_id.as_str() && a["read_only"] == false && a["has_secret"] == true));
+
+    // 2. 只读查询 cloud_list_instances 支持默认及多维过滤，并跳过 gone 实例
+    let all_resp = call_plain(cx, port, "cloud_list_instances", json!({}));
+    assert_eq!(
+        all_resp["result"]["isError"],
+        false,
+        "{}",
+        text_of(&all_resp)
+    );
+    let all_inst: Value = serde_json::from_str(&text_of(&all_resp)).unwrap();
+    assert_eq!(all_inst.as_array().unwrap().len(), 3);
+    assert!(!text_of(&all_resp).contains("i-ali-gone"));
+
+    let by_acc: Value = serde_json::from_str(&text_of(&call_plain(
+        cx,
+        port,
+        "cloud_list_instances",
+        json!({"account_id": ali_id}),
+    )))
+    .unwrap();
+    assert_eq!(by_acc.as_array().unwrap().len(), 2);
+
+    let by_region: Value = serde_json::from_str(&text_of(&call_plain(
+        cx,
+        port,
+        "cloud_list_instances",
+        json!({"region": "cn-shanghai"}),
+    )))
+    .unwrap();
+    assert_eq!(by_region.as_array().unwrap().len(), 1);
+    assert_eq!(by_region[0]["instance_id"], "i-ali-2");
+
+    let by_status: Value = serde_json::from_str(&text_of(&call_plain(
+        cx,
+        port,
+        "cloud_list_instances",
+        json!({"status": "stopped"}),
+    )))
+    .unwrap();
+    assert_eq!(by_status.as_array().unwrap().len(), 1);
+    assert_eq!(by_status[0]["instance_id"], "i-ali-2");
+
+    let by_query: Value = serde_json::from_str(&text_of(&call_plain(
+        cx,
+        port,
+        "cloud_list_instances",
+        json!({"query": "2.2.2.2"}),
+    )))
+    .unwrap();
+    assert_eq!(by_query.as_array().unwrap().len(), 1);
+    assert_eq!(by_query[0]["instance_id"], "i-aws-1");
+
+    // 参数类型错误时明确报错
+    let bad_query = call_plain(cx, port, "cloud_list_instances", json!({"query": 123}));
+    assert_eq!(bad_query["result"]["isError"], true);
+    assert!(text_of(&bad_query).contains("must be a string"));
+
+    cx.update(|cx| {
+        let a = activity.read(cx);
+        assert!(a.pending().is_empty());
+        assert!(a
+            .records()
+            .iter()
+            .any(|r| r.tool == "cloud_list_accounts" && r.status == Status::Done));
+        assert!(a
+            .records()
+            .iter()
+            .any(|r| r.tool == "cloud_list_instances" && r.status == Status::Done));
+    });
+}
+
+#[gpui_kit::test]
+fn cloud_write_tools_enforce_approval_read_only_block_and_audit(cx: &mut TestAppContext) {
+    let _s = serial();
+    let mut ro_ali_id = String::new();
+    let mut rw_aws_id = String::new();
+    let mut rw_linode_id = String::new();
+    let (fx, port) = running_bridge_seeded(cx, PermissionMode::Confirm, |core| {
+        ro_ali_id = ops_cloud::service::create_account(
+            &core.db,
+            ops_cloud::AccountInput {
+                provider: ops_cloud::ProviderKind::Aliyun,
+                name: "ali-ro".into(),
+                access_key_id: "AK_RO_ALI".into(),
+                access_key_secret: Some("RO_ALI_SECRET_999".into()),
+                regions: vec!["cn-hangzhou".into()],
+                env: "prod".into(),
+                read_only: true,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+        rw_aws_id = ops_cloud::service::create_account(
+            &core.db,
+            ops_cloud::AccountInput {
+                provider: ops_cloud::ProviderKind::Aws,
+                name: "aws-rw".into(),
+                access_key_id: "AK_RW_AWS".into(),
+                access_key_secret: Some("RW_AWS_SECRET_999".into()),
+                regions: vec!["us-east-1".into()],
+                env: "dev".into(),
+                read_only: false,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+        rw_linode_id = ops_cloud::service::create_account(
+            &core.db,
+            ops_cloud::AccountInput {
+                provider: ops_cloud::ProviderKind::Linode,
+                name: "linode-rw".into(),
+                access_key_id: String::new(),
+                access_key_secret: Some("RW_LINODE_SECRET_999".into()),
+                regions: vec!["us-east".into()],
+                env: "dev".into(),
+                read_only: false,
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+        .id;
+    });
+
+    let activity = act(cx);
+    let store = cx.update(prefs_store::shared);
+    let set_mode = |cx: &mut TestAppContext, mode: PermissionMode| {
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.update(cx, |p| p.global_permission_mode = mode)
+            })
+        })
+    };
+
+    // 1. 非法参数在 Confirm 模式下先于审批直接拒绝（绝不弹窗打扰用户）
+    for (tool, args, needle) in [
+        (
+            "cloud_instance_action",
+            json!({"account_id": "nope", "region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "start"}),
+            "Unknown account_id",
+        ),
+        (
+            "cloud_instance_action",
+            json!({"account_id": ro_ali_id, "region": "bad/region", "instance_ids": ["i-1"], "action": "start"}),
+            "无效的区域",
+        ),
+        (
+            "cloud_instance_action",
+            json!({"account_id": ro_ali_id, "region": "cn-hangzhou", "instance_ids": [], "action": "start"}),
+            "at least one",
+        ),
+        (
+            "cloud_instance_action",
+            json!({"account_id": ro_ali_id, "region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "terminate"}),
+            "`action` must be",
+        ),
+        (
+            "cloud_instance_action",
+            json!({"account_id": ro_ali_id, "region": "cn-hangzhou", "instance_ids": ["i-1"], "action": "start", "kind": "unknown"}),
+            "`kind` must be",
+        ),
+        (
+            "cloud_create_snapshot",
+            json!({"account_id": ro_ali_id, "region": "cn-hangzhou", "disk_id": ""}),
+            "`disk_id` is required",
+        ),
+        (
+            "cloud_create_snapshot",
+            json!({"account_id": ro_ali_id, "region": "cn-hangzhou", "disk_id": "d-1", "name": 42}),
+            "`name` must be a string",
+        ),
+    ] {
+        let v = call_plain(cx, port, tool, args);
+        assert!(
+            v["result"]["isError"] == true && text_of(&v).contains(needle),
+            "{tool}: {}",
+            text_of(&v)
+        );
+        assert!(cx.update(|cx| activity.read(cx).pending().is_empty()));
+    }
+
+    // 2. Confirm 模式下拒绝审批：直接返回 Rejected，且不写任何 cloud_operations 审计
+    let reply = send(
+        port,
+        Some("test-token"),
+        call(
+            "cloud_instance_action",
+            json!({
+                "account_id": ro_ali_id,
+                "region": "cn-hangzhou",
+                "instance_ids": ["i-ro-1"],
+                "action": "stop"
+            }),
+        ),
+    );
+    wait_until(cx, "cloud action approval requested", |cx| {
+        cx.update(|cx| activity.read(cx).pending().len() == 1)
+    });
+    let pending = cx.update(|cx| activity.read(cx).pending()[0].clone());
+    assert!(
+        pending.summary.contains("ali-ro")
+            && pending.summary.contains("cn-hangzhou")
+            && pending.summary.contains("i-ro-1")
+            && pending.summary.contains("stop")
+            && !pending.summary.contains("RO_ALI_SECRET_999"),
+        "{}",
+        pending.summary
+    );
+    cx.update(|cx| activity.update(cx, |a, cx| a.decide(&pending.id, Decision::Reject, cx)));
+    let rejected = wait_reply(cx, &reply).1;
+    assert_eq!(rejected["result"]["isError"], true);
+    assert!(text_of(&rejected).starts_with("Rejected"));
+    assert!(
+        ops_cloud::service::list_operations(&fx.ctx.db, None, 20)
+            .unwrap()
+            .is_empty(),
+        "审批拒绝后不应写入 cloud_operations 审计"
+    );
+
+    // 3. 只读账号在审批通过后进入 ops_cloud::service，触发 read_only 强制拦截并写 source="ai", status="blocked" 审计
+    let blocked_action = call_approved(
+        cx,
+        port,
+        "cloud_instance_action",
+        json!({
+            "account_id": ro_ali_id,
+            "region": "cn-hangzhou",
+            "instance_ids": ["i-ro-1"],
+            "action": "stop"
+        }),
+    );
+    assert_eq!(blocked_action["result"]["isError"], true);
+    let blocked_text = text_of(&blocked_action);
+    assert!(
+        blocked_text.starts_with("Refused")
+            && blocked_text.contains("只读")
+            && !blocked_text.contains("RO_ALI_SECRET_999"),
+        "{blocked_text}"
+    );
+    let ro_ops = ops_cloud::service::list_operations(&fx.ctx.db, Some(&ro_ali_id), 10).unwrap();
+    assert_eq!(ro_ops.len(), 1);
+    assert_eq!(
+        (
+            ro_ops[0].source.as_str(),
+            ro_ops[0].status.as_str(),
+            ro_ops[0].action.as_str(),
+            ro_ops[0].resource_id.as_str(),
+            ro_ops[0].region.as_str(),
+        ),
+        ("ai", "blocked", "stop", "i-ro-1", "cn-hangzhou")
+    );
+
+    let blocked_snap = call_approved(
+        cx,
+        port,
+        "cloud_create_snapshot",
+        json!({
+            "account_id": ro_ali_id,
+            "region": "cn-hangzhou",
+            "disk_id": "d-ro-1",
+            "name": "ro-snap"
+        }),
+    );
+    assert_eq!(blocked_snap["result"]["isError"], true);
+    assert!(text_of(&blocked_snap).starts_with("Refused"));
+    let ro_ops = ops_cloud::service::list_operations(&fx.ctx.db, Some(&ro_ali_id), 10).unwrap();
+    assert_eq!(ro_ops.len(), 2);
+    assert_eq!(
+        (
+            ro_ops[0].source.as_str(),
+            ro_ops[0].status.as_str(),
+            ro_ops[0].action.as_str(),
+            ro_ops[0].resource_id.as_str(),
+        ),
+        ("ai", "blocked", "create_snapshot", "d-ro-1")
+    );
+
+    // 4. 非只读账号通过审批通道正常调度进入服务层与驱动，并记录 source="ai" 审计；AlwaysAllow 记住授权规则
+    let reply = send(
+        port,
+        Some("test-token"),
+        call(
+            "cloud_instance_action",
+            json!({
+                "account_id": rw_aws_id,
+                "region": "us-east-1",
+                "instance_ids": ["i-aws-1"],
+                "action": "reboot",
+                "kind": "swas"
+            }),
+        ),
+    );
+    wait_until(cx, "aws cloud action approval requested", |cx| {
+        cx.update(|cx| activity.read(cx).pending().len() == 1)
+    });
+    let pending = cx.update(|cx| activity.read(cx).pending()[0].clone());
+    assert!(
+        pending.summary.contains("aws-rw") && pending.summary.contains("i-aws-1"),
+        "{}",
+        pending.summary
+    );
+    cx.update(|cx| activity.update(cx, |a, cx| a.decide(&pending.id, Decision::AlwaysAllow, cx)));
+    let dispatched = wait_reply(cx, &reply).1;
+    // 驱动层本地校验立即拒绝 AWS + swas（不发起公网请求），且已越过 read_only 检查并写 source="ai" 审计
+    assert_eq!(dispatched["result"]["isError"], true);
+    assert!(
+        text_of(&dispatched).contains("AWS") && !text_of(&dispatched).contains("RW_AWS_SECRET_999"),
+        "{}",
+        text_of(&dispatched)
+    );
+    let grants = store.read_with(cx, |s, _| s.prefs().permission_grants.clone());
+    assert!(grants.iter().any(|g| {
+        g.capability_id == "cloud.instance.action"
+            && g.args_pattern.get("account_id").map(String::as_str) == Some(rw_aws_id.as_str())
+            && g.args_pattern.get("action").map(String::as_str) == Some("reboot")
+    }));
+    let aws_ops = ops_cloud::service::list_operations(&fx.ctx.db, Some(&rw_aws_id), 10).unwrap();
+    assert_eq!(aws_ops.len(), 1);
+    assert_eq!(
+        (
+            aws_ops[0].source.as_str(),
+            aws_ops[0].status.as_str(),
+            aws_ops[0].action.as_str(),
+            aws_ops[0].resource_id.as_str(),
+        ),
+        ("ai", "failed", "reboot", "i-aws-1")
+    );
+
+    // 已有同账号同动作 cloud.instance.action 授权后，再次调用相同 action 不再触发审批弹窗
+    let second_aws = call_plain(
+        cx,
+        port,
+        "cloud_instance_action",
+        json!({
+            "account_id": rw_aws_id,
+            "region": "us-east-1",
+            "instance_ids": ["i-aws-2"],
+            "action": "reboot",
+            "kind": "swas"
+        }),
+    );
+    assert_eq!(second_aws["result"]["isError"], true);
+    assert!(cx.update(|cx| activity.read(cx).pending().is_empty()));
+    let aws_ops = ops_cloud::service::list_operations(&fx.ctx.db, Some(&rw_aws_id), 10).unwrap();
+    assert_eq!(aws_ops.len(), 2);
+    assert_eq!(aws_ops[0].action, "reboot");
+    assert_eq!(aws_ops[0].source, "ai");
+
+    // 同账号但不同 action（如 start/stop）不应沿用 reboot 的 AlwaysAllow，仍须重新审批
+    let start_aws = call_approved(
+        cx,
+        port,
+        "cloud_instance_action",
+        json!({
+            "account_id": rw_aws_id,
+            "region": "us-east-1",
+            "instance_ids": ["i-aws-2"],
+            "action": "start",
+            "kind": "swas"
+        }),
+    );
+    assert_eq!(start_aws["result"]["isError"], true);
+    let aws_ops = ops_cloud::service::list_operations(&fx.ctx.db, Some(&rw_aws_id), 10).unwrap();
+    assert_eq!(aws_ops.len(), 3);
+    assert_eq!(aws_ops[0].action, "start");
+
+    // cloud_create_snapshot 通过审批通道调度进入 Linode 驱动（不支持快照，本地立即返回 Unsupported 且记录 source="ai" 审计）
+    let snap_dispatched = call_approved(
+        cx,
+        port,
+        "cloud_create_snapshot",
+        json!({
+            "account_id": rw_linode_id,
+            "region": "us-east",
+            "disk_id": "vol-linode-1",
+            "name": "mcp-snap-1"
+        }),
+    );
+    assert_eq!(snap_dispatched["result"]["isError"], true);
+    assert!(
+        !text_of(&snap_dispatched).contains("只读")
+            && !text_of(&snap_dispatched).contains("RW_LINODE_SECRET_999"),
+        "{}",
+        text_of(&snap_dispatched)
+    );
+    let linode_ops =
+        ops_cloud::service::list_operations(&fx.ctx.db, Some(&rw_linode_id), 10).unwrap();
+    assert_eq!(linode_ops.len(), 1);
+    assert_eq!(
+        (
+            linode_ops[0].source.as_str(),
+            linode_ops[0].status.as_str(),
+            linode_ops[0].action.as_str(),
+            linode_ops[0].resource_id.as_str(),
+            linode_ops[0].params["name"].as_str(),
+        ),
+        (
+            "ai",
+            "failed",
+            "create_snapshot",
+            "vol-linode-1",
+            Some("mcp-snap-1"),
+        )
+    );
+
+    // 5. 观察者模式拒绝云写操作（不进入服务层），但允许只读查询
+    set_mode(cx, PermissionMode::Observer);
+    let before_count = ops_cloud::service::list_operations(&fx.ctx.db, None, 50)
+        .unwrap()
+        .len();
+    for (tool, args) in [
+        (
+            "cloud_instance_action",
+            json!({
+                "account_id": rw_aws_id,
+                "region": "us-east-1",
+                "instance_ids": ["i-aws-3"],
+                "action": "start"
+            }),
+        ),
+        (
+            "cloud_create_snapshot",
+            json!({
+                "account_id": rw_linode_id,
+                "region": "us-east",
+                "disk_id": "vol-linode-2",
+                "name": "obs-snap"
+            }),
+        ),
+    ] {
+        let v = call_plain(cx, port, tool, args);
+        assert!(
+            v["result"]["isError"] == true && text_of(&v).starts_with("Refused by OpsBatch"),
+            "{tool}: {}",
+            text_of(&v)
+        );
+    }
+    assert_eq!(
+        ops_cloud::service::list_operations(&fx.ctx.db, None, 50)
+            .unwrap()
+            .len(),
+        before_count
+    );
+    assert_eq!(
+        call_plain(cx, port, "cloud_list_accounts", json!({}))["result"]["isError"],
+        false
     );
 }

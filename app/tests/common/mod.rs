@@ -148,3 +148,22 @@ pub fn open_sidebar(cx: &mut TestAppContext, fx: &Fixture, expected: usize) -> E
     });
     store
 }
+
+/// Wait until an interactive shell (local PTY or SSH) has painted its prompt.
+pub fn wait_shell_ready(
+    cx: &mut TestAppContext,
+    pane: &Entity<opsbatch_app::terminal::pane::TerminalPane>,
+) {
+    wait_until(cx, "shell prompt ready", |cx| {
+        pane.read_with(cx, |p, _| {
+            let text = p.screen_text();
+            let trimmed = text.trim_end();
+            !trimmed.is_empty()
+                && (p
+                    .engine()
+                    .mode()
+                    .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+                    || trimmed.ends_with(['%', '$', '#', '>']))
+        })
+    });
+}

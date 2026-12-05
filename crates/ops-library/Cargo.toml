@@ -1,6 +1,6 @@
 [package]
 name = "ops-library"
-description = "OpsBatch command/script/quick-action library, repo sync, cloud import (TASKS M6)."
+description = "OpsBatch command/script/quick-action library and repo sync (TASKS M6)."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 ops-core.workspace = true
+ops-i18n.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true

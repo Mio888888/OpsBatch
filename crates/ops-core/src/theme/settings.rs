@@ -59,7 +59,7 @@ pub fn normalize_terminal_font_family(value: Option<&str>) -> String {
         return DEFAULT_TERMINAL_FONT_FAMILY.to_string();
     }
     // /(["']?)consolai\1/gi -> "Consolas"
-    let lower = trimmed.to_lowercase();
+    let lower = trimmed.to_ascii_lowercase();
     let mut out = String::new();
     let mut i = 0;
     while i < trimmed.len() {

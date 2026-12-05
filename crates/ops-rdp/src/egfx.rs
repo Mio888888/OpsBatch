@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use ironrdp_egfx::client::{
     BitmapUpdate, EncodedAvc420Frame, GraphicsPipelineClient, GraphicsPipelineHandler, Surface,
@@ -9,13 +10,46 @@ use ironrdp_egfx::pdu::{
 };
 use tokio::sync::mpsc;
 
+use super::frame::FRAME_HEADER_LEN;
 use super::types::{RdpBitmapFrame, RdpEncodedVideoCodec, RdpEncodedVideoFrame, RdpStatusDetail};
+
+const EGFX_ENCODED_CHANNEL_CAPACITY: usize = 64;
+const EGFX_BITMAP_CHANNEL_CAPACITY: usize = 64;
+const EGFX_STATUS_CHANNEL_CAPACITY: usize = 16;
+
+/// 最新桌面分辨率单槽通道：满时覆盖旧值而非丢弃新值，避免 ResetGraphics 变更丢失。
+#[derive(Clone)]
+pub(super) struct LatestResizeSender(Arc<Mutex<Option<(u16, u16)>>>);
+
+impl LatestResizeSender {
+    fn send(&self, dims: (u16, u16)) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = Some(dims);
+    }
+}
+
+pub(super) struct LatestResizeReceiver(Arc<Mutex<Option<(u16, u16)>>>);
+
+impl LatestResizeReceiver {
+    pub(super) fn try_recv(&mut self) -> Result<(u16, u16), ()> {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .ok_or(())
+    }
+}
+
+fn latest_resize_channel() -> (LatestResizeSender, LatestResizeReceiver) {
+    let slot = Arc::new(Mutex::new(None));
+    (LatestResizeSender(slot.clone()), LatestResizeReceiver(slot))
+}
 
 pub(super) struct RdpEgfxBridge {
     session_id: String,
-    encoded_tx: mpsc::UnboundedSender<RdpEncodedVideoFrame>,
-    bitmap_tx: mpsc::UnboundedSender<RdpBitmapFrame>,
-    status_tx: mpsc::UnboundedSender<RdpStatusDetail>,
+    encoded_tx: mpsc::Sender<RdpEncodedVideoFrame>,
+    bitmap_tx: mpsc::Sender<RdpBitmapFrame>,
+    status_tx: mpsc::Sender<RdpStatusDetail>,
+    resize_tx: LatestResizeSender,
     surfaces: HashMap<u16, EgfxSurfaceState>,
     desktop_width: u16,
     desktop_height: u16,
@@ -102,25 +136,28 @@ pub(super) fn egfx_capability_diagnostics(caps: &CapabilitySet) -> EgfxCapabilit
 }
 
 impl RdpEgfxBridge {
-    /// 构建图形管道客户端并返回多条输出 channel。返回的不是 Self（含外部类型
+    /// 构建图形管道客户端并返回多条有界输出 channel。返回的不是 Self（含外部类型
     /// GraphicsPipelineClient），故抑制 new_should_return Self。
-    #[allow(clippy::new_ret_no_self)]
+    #[allow(clippy::new_ret_no_self, clippy::type_complexity)]
     pub(super) fn new(
         session_id: String,
     ) -> (
         GraphicsPipelineClient,
-        mpsc::UnboundedReceiver<RdpEncodedVideoFrame>,
-        mpsc::UnboundedReceiver<RdpBitmapFrame>,
-        mpsc::UnboundedReceiver<RdpStatusDetail>,
+        mpsc::Receiver<RdpEncodedVideoFrame>,
+        mpsc::Receiver<RdpBitmapFrame>,
+        mpsc::Receiver<RdpStatusDetail>,
+        LatestResizeReceiver,
     ) {
-        let (encoded_tx, encoded_rx) = mpsc::unbounded_channel();
-        let (bitmap_tx, bitmap_rx) = mpsc::unbounded_channel();
-        let (status_tx, status_rx) = mpsc::unbounded_channel();
+        let (encoded_tx, encoded_rx) = mpsc::channel(EGFX_ENCODED_CHANNEL_CAPACITY);
+        let (bitmap_tx, bitmap_rx) = mpsc::channel(EGFX_BITMAP_CHANNEL_CAPACITY);
+        let (status_tx, status_rx) = mpsc::channel(EGFX_STATUS_CHANNEL_CAPACITY);
+        let (resize_tx, resize_rx) = latest_resize_channel();
         let handler = Self {
             session_id,
             encoded_tx,
             bitmap_tx,
             status_tx,
+            resize_tx,
             surfaces: HashMap::new(),
             desktop_width: 0,
             desktop_height: 0,
@@ -128,26 +165,31 @@ impl RdpEgfxBridge {
         };
         let client = GraphicsPipelineClient::new(Box::new(handler), None);
 
-        (client, encoded_rx, bitmap_rx, status_rx)
+        (client, encoded_rx, bitmap_rx, status_rx, resize_rx)
     }
 
     #[cfg(test)]
     pub(super) fn new_for_tests(
         session_id: String,
-        bitmap_tx: mpsc::UnboundedSender<RdpBitmapFrame>,
-    ) -> Self {
-        let (encoded_tx, _) = mpsc::unbounded_channel();
-        let (status_tx, _) = mpsc::unbounded_channel();
-        Self {
-            session_id,
-            encoded_tx,
-            bitmap_tx,
-            status_tx,
-            surfaces: HashMap::new(),
-            desktop_width: 0,
-            desktop_height: 0,
-            h264_unavailable_reported: false,
-        }
+        bitmap_tx: mpsc::Sender<RdpBitmapFrame>,
+    ) -> (Self, LatestResizeReceiver) {
+        let (encoded_tx, _) = mpsc::channel(EGFX_ENCODED_CHANNEL_CAPACITY);
+        let (status_tx, _) = mpsc::channel(EGFX_STATUS_CHANNEL_CAPACITY);
+        let (resize_tx, resize_rx) = latest_resize_channel();
+        (
+            Self {
+                session_id,
+                encoded_tx,
+                bitmap_tx,
+                status_tx,
+                resize_tx,
+                surfaces: HashMap::new(),
+                desktop_width: 0,
+                desktop_height: 0,
+                h264_unavailable_reported: false,
+            },
+            resize_rx,
+        )
     }
 
     fn timestamp_ms(frame: &EncodedAvc420Frame) -> u64 {
@@ -157,7 +199,7 @@ impl RdpEgfxBridge {
 
 impl GraphicsPipelineHandler for RdpEgfxBridge {
     fn capabilities(&self) -> Vec<CapabilitySet> {
-        let capabilities = vec![
+        vec![
             CapabilitySet::V10_7 {
                 flags: CapabilitiesV107Flags::SMALL_CACHE,
             },
@@ -167,8 +209,7 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
             CapabilitySet::V8 {
                 flags: CapabilitiesV8Flags::SMALL_CACHE,
             },
-        ];
-        capabilities
+        ]
     }
 
     fn wants_encoded_avc420(&self) -> bool {
@@ -179,17 +220,29 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
         let diagnostics = egfx_capability_diagnostics(caps);
         if !diagnostics.avc420 && !diagnostics.avc444 && !self.h264_unavailable_reported {
             self.h264_unavailable_reported = true;
-            let _ = self.status_tx.send(RdpStatusDetail::H264DirectUnavailable {
-                reason: "Windows RDPGFX 未协商 AVC/H.264，服务端正在发送 ClearCodec/bitmap。"
-                    .to_string(),
-            });
+            let _ = self
+                .status_tx
+                .try_send(RdpStatusDetail::H264DirectUnavailable {
+                    reason: "Windows RDPGFX 未协商 AVC/H.264，服务端正在发送 ClearCodec/bitmap。"
+                        .to_string(),
+                });
         }
     }
 
     fn on_reset_graphics(&mut self, width: u32, height: u32) {
         self.surfaces.clear();
-        self.desktop_width = u16::try_from(width).unwrap_or(u16::MAX);
-        self.desktop_height = u16::try_from(height).unwrap_or(u16::MAX);
+        let Some((w, h)) = super::validate_desktop_dimensions(width, height) else {
+            self.desktop_width = 0;
+            self.desktop_height = 0;
+            eprintln!(
+                "[RDP][backend][{}] egfx_reset_graphics_rejected width={} height={}",
+                self.session_id, width, height
+            );
+            return;
+        };
+        self.desktop_width = w;
+        self.desktop_height = h;
+        self.resize_tx.send((w, h));
     }
 
     fn on_surface_created(&mut self, surface: &Surface) {
@@ -221,7 +274,7 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
         let Some(surface) = self.surfaces.get(&update.surface_id).copied() else {
             return;
         };
-        if !surface.mapped {
+        if !surface.mapped || update.width == 0 || update.height == 0 {
             return;
         }
 
@@ -237,7 +290,15 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
         let height = self
             .desktop_height
             .max(surface.origin_y.saturating_add(surface.height));
-        let _ = self.bitmap_tx.send(RdpBitmapFrame {
+        if u32::from(x) + u32::from(update.width) > u32::from(width)
+            || u32::from(y) + u32::from(update.height) > u32::from(height)
+        {
+            return;
+        }
+        // 预留 16 字节帧头容量，后续 build_region_frame_message_owned 就地填头，避免二次整帧拷贝分配。
+        let mut rgba = Vec::with_capacity(FRAME_HEADER_LEN + update.data.len());
+        rgba.extend_from_slice(&update.data);
+        let _ = self.bitmap_tx.try_send(RdpBitmapFrame {
             session_id: self.session_id.clone(),
             surface_id: update.surface_id,
             width,
@@ -246,12 +307,12 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
             y,
             region_width: update.width,
             region_height: update.height,
-            rgba: update.data.clone(),
+            rgba,
         });
     }
 
     fn on_encoded_avc420(&mut self, frame: &EncodedAvc420Frame) {
-        let _ = self.encoded_tx.send(RdpEncodedVideoFrame {
+        let _ = self.encoded_tx.try_send(RdpEncodedVideoFrame {
             session_id: self.session_id.clone(),
             codec: RdpEncodedVideoCodec::H264AvcLengthPrefixed,
             frame_id: frame.frame_id.unwrap_or(0),
@@ -265,5 +326,7 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
 
     fn on_unhandled_pdu(&mut self, _pdu: &GfxPdu) {}
 
-    fn on_close(&mut self) {}
+    fn on_close(&mut self) {
+        self.surfaces.clear();
+    }
 }

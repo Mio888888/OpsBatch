@@ -44,6 +44,7 @@ pub struct ScriptLibPage {
     store: Entity<LibraryStore>,
     search: Entity<InputState>,
     category: Option<String>,
+    scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -61,6 +62,7 @@ impl ScriptLibPage {
             store,
             search,
             category: None,
+            scroll: UniformListScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -181,8 +183,6 @@ impl ScriptLibPage {
 
 impl Render for ScriptLibPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let ui = crate::theme::ui(cx);
         let query = self.search.read(cx).value().to_string();
         let (rows, total, counts): (Vec<ScriptEntry>, usize, _) = {
             let all = &self.store.read(cx).scripts;
@@ -195,172 +195,188 @@ impl Render for ScriptLibPage {
                 category_counts(all.iter().map(|s| s.category.as_str())),
             )
         };
-        let weak = cx.entity().downgrade();
-        let rail_weak = weak.clone();
+        let rail_weak = cx.entity().downgrade();
         let filtered = rows.len();
 
         let list = if rows.is_empty() {
             empty_state(t!("scriptLib.noScripts"), cx).into_any_element()
         } else {
+            let rows = std::sync::Arc::new(rows);
             v_flex()
                 .id("sl-list")
                 .test_support()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scroll()
                 .p(px(4.))
-                .gap(px(2.))
-                .children(rows.into_iter().enumerate().map(|(ix, s)| {
-                    let text = s.display_text();
-                    let preview: String = if text.chars().count() > 120 {
-                        text.chars().take(120).collect::<String>() + "…"
-                    } else {
-                        text
-                    };
-                    let (w_view, w_quick, w_edit, w_del) =
-                        (weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                    let (s_view, s_quick, s_edit, id) =
-                        (s.clone(), s.clone(), s.clone(), s.id.clone());
-                    h_flex()
-                        .id(("sl-row", ix))
-                        .test_support()
-                        .group("slib-row")
-                        .h(px(53.))
-                        .gap(px(12.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .hover(move |d| {
-                            d.bg(ui.text_muted.opacity(0.04))
-                                .border_color(ui.border.opacity(0.7))
-                        })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .rounded(px(3.))
-                                                .bg(Hsla {
-                                                    a: 0.15,
-                                                    ..theme.primary
-                                                })
-                                                .text_color(theme.primary)
-                                                .text_size(px(10.))
-                                                .child(lang_label(&s.language)),
-                                        )
-                                        .child(
-                                            div()
-                                                .max_w(px(240.))
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(13.))
-                                                .text_color(ui.text)
-                                                .child(s.name.clone()),
-                                        )
-                                        .when(!s.url.is_empty(), |d| {
-                                            d.child(tag_chip(t!("library.remote"), cx))
-                                        })
-                                        .when(!s.parameters.is_empty(), |d| {
-                                            d.child(tag_chip(t!("library.parameters"), cx))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family("Menlo")
-                                        .text_size(px(11.))
-                                        .text_color(theme.muted_foreground)
-                                        .child(preview),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .child(risk_chip(s.risk, cx))
-                                .child(
-                                    div()
-                                        .whitespace_nowrap()
-                                        .text_right()
-                                        .text_size(px(11.))
-                                        .text_color(ui.text_muted)
-                                        .child(s.category.clone()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .text_color(ui.text_muted)
-                                .opacity(0.4)
-                                .group_hover("slib-row", |d| d.opacity(1.))
-                                .child(act_button(
-                                    ("sl-view", ix),
-                                    IconName::Eye,
-                                    t!("library.view"),
-                                    move |_, window, cx| {
-                                        let s = s_view.clone();
-                                        let _ = w_view.update(cx, |this, cx| {
-                                            drop(this.open_view(s, window, cx))
-                                        });
-                                    },
-                                ))
-                                .child(act_button(
-                                    ("sl-quick", ix),
-                                    IconName::Zap,
-                                    t!("library.addToQuickActions"),
-                                    move |_, window, cx| {
-                                        let s = s_quick.clone();
-                                        let _ = w_quick.update(cx, |this, cx| {
-                                            this.add_to_quick_actions(&s, window, cx)
-                                        });
-                                    },
-                                ))
-                                .when(!s.is_builtin, |d| {
-                                    d.child(act_button(
-                                        ("sl-edit", ix),
-                                        IconName::SquarePen,
-                                        t!("common.edit"),
-                                        move |_, window, cx| {
-                                            let s = s_edit.clone();
-                                            let _ = w_edit.update(cx, |this, cx| {
-                                                drop(this.open_edit(s, window, cx))
-                                            });
-                                        },
-                                    ))
-                                    .child(act_button(
-                                        ("sl-delete", ix),
-                                        IconName::Trash,
-                                        t!("common.delete"),
-                                        move |_, window, cx| {
-                                            let id = id.clone();
-                                            let _ = w_del.update(cx, |this, cx| {
-                                                let task = this
-                                                    .store
-                                                    .update(cx, |st, cx| st.delete_script(id, cx));
-                                                Self::toast_result(
-                                                    task,
-                                                    t!("library.deleted"),
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        },
-                                    ))
-                                }),
-                        )
-                }))
+                .child(
+                    uniform_list(
+                        "sl-scroll-list",
+                        filtered,
+                        cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
+                            let theme = cx.theme().clone();
+                            let ui = crate::theme::ui(cx);
+                            let weak = cx.entity().downgrade();
+                            range
+                                .map(|ix| {
+                                    let s = &rows[ix];
+                                    let text = s.display_text();
+                                    let preview: String = if text.chars().count() > 120 {
+                                        text.chars().take(120).collect::<String>() + "…"
+                                    } else {
+                                        text
+                                    };
+                                    let (w_view, w_quick, w_edit, w_del) =
+                                        (weak.clone(), weak.clone(), weak.clone(), weak.clone());
+                                    let (s_view, s_quick, s_edit, id) =
+                                        (s.clone(), s.clone(), s.clone(), s.id.clone());
+                                    div().pb(px(2.)).child(
+                                        h_flex()
+                                            .id(("sl-row", ix))
+                                            .test_support()
+                                            .group("slib-row")
+                                            .h(px(53.))
+                                            .gap(px(12.))
+                                            .px(px(10.))
+                                            .py(px(7.))
+                                            .items_center()
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(gpui_kit::transparent_black())
+                                            .hover(move |d| {
+                                                d.bg(ui.text_muted.opacity(0.04))
+                                                    .border_color(ui.border.opacity(0.7))
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .rounded(px(3.))
+                                                                    .bg(Hsla {
+                                                                        a: 0.15,
+                                                                        ..theme.primary
+                                                                    })
+                                                                    .text_color(theme.primary)
+                                                                    .text_size(px(10.))
+                                                                    .child(lang_label(&s.language)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(240.))
+                                                                    .truncate()
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_size(px(13.))
+                                                                    .text_color(ui.text)
+                                                                    .child(s.name.clone()),
+                                                            )
+                                                            .when(!s.url.is_empty(), |d| {
+                                                                d.child(tag_chip(t!("library.remote"), cx))
+                                                            })
+                                                            .when(!s.parameters.is_empty(), |d| {
+                                                                d.child(tag_chip(t!("library.parameters"), cx))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(crate::theme::mono_font())
+                                                            .text_size(px(11.))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(preview),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .child(risk_chip(s.risk, cx))
+                                                    .child(
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .text_right()
+                                                            .text_size(px(11.))
+                                                            .text_color(ui.text_muted)
+                                                            .child(crate::library::model::category_label(&s.category)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(2.))
+                                                    .text_color(ui.text_muted)
+                                                    .opacity(0.4)
+                                                    .group_hover("slib-row", |d| d.opacity(1.))
+                                                    .child(act_button(
+                                                        ("sl-view", ix),
+                                                        IconName::Eye,
+                                                        t!("library.view"),
+                                                        move |_, window, cx| {
+                                                            let s = s_view.clone();
+                                                            let _ = w_view.update(cx, |this, cx| {
+                                                                drop(this.open_view(s, window, cx))
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(act_button(
+                                                        ("sl-quick", ix),
+                                                        IconName::Zap,
+                                                        t!("library.addToQuickActions"),
+                                                        move |_, window, cx| {
+                                                            let s = s_quick.clone();
+                                                            let _ = w_quick.update(cx, |this, cx| {
+                                                                this.add_to_quick_actions(&s, window, cx)
+                                                            });
+                                                        },
+                                                    ))
+                                                    .when(!s.is_builtin, |d| {
+                                                        d.child(act_button(
+                                                            ("sl-edit", ix),
+                                                            IconName::SquarePen,
+                                                            t!("common.edit"),
+                                                            move |_, window, cx| {
+                                                                let s = s_edit.clone();
+                                                                let _ = w_edit.update(cx, |this, cx| {
+                                                                    drop(this.open_edit(s, window, cx))
+                                                                });
+                                                            },
+                                                        ))
+                                                        .child(act_button(
+                                                            ("sl-delete", ix),
+                                                            IconName::Trash,
+                                                            t!("common.delete"),
+                                                            move |_, window, cx| {
+                                                                let id = id.clone();
+                                                                let _ = w_del.update(cx, |this, cx| {
+                                                                    let task = this
+                                                                        .store
+                                                                        .update(cx, |st, cx| st.delete_script(id, cx));
+                                                                    Self::toast_result(
+                                                                        task,
+                                                                        t!("library.deleted"),
+                                                                        window,
+                                                                        cx,
+                                                                    );
+                                                                });
+                                                            },
+                                                        ))
+                                                    }),
+                                            ),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .size_full(),
+                )
                 .into_any_element()
         };
 
@@ -435,7 +451,10 @@ impl Render for ScriptViewDialog {
                         t!("library.riskPrefix", risk = t!(s.risk.label_key())),
                         cx,
                     ))
-                    .child(tag_chip(s.category.clone(), cx))
+                    .child(tag_chip(
+                        crate::library::model::category_label(&s.category),
+                        cx,
+                    ))
                     .children(s.tags.iter().map(|tg| tag_chip(tg.clone(), cx))),
             )
             .child(
@@ -735,19 +754,21 @@ impl ScriptAddDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let presets = [
-            t!("scriptLib.categories.deployment"),
-            t!("scriptLib.categories.inspection"),
-            t!("scriptLib.categories.maintenance"),
-            t!("scriptLib.categories.monitoring"),
-            t!("scriptLib.categories.security"),
+            "deployment",
+            "inspection",
+            "log",
+            "maintenance",
+            "monitoring",
+            "security",
+            "service",
+            "shell",
         ];
-        let refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-        let categories = category_options(&refs, existing);
+        let categories = category_options(&presets, existing);
         let category = cx.new(|cx| {
             new_select(
                 categories
                     .iter()
-                    .map(|c| Choice::new(c.clone(), c.clone()))
+                    .map(|c| Choice::new(c.clone(), crate::library::model::category_label(c)))
                     .collect(),
                 "",
                 window,
@@ -759,7 +780,10 @@ impl ScriptAddDialog {
         let code = cx.new(|cx| CodeBox::new("", "shell", false, px(280.), window, cx));
         let subs = vec![
             cx.subscribe_in(&category, window, |this, _, ev, _, cx| {
-                this.category_value = confirmed_value(ev);
+                this.category_value = confirmed_value(ev)
+                    .map(|v| crate::library::model::canonical_category(&v))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
                 cx.notify();
             }),
             cx.subscribe_in(&language, window, |this, _, ev, window, cx| {
@@ -798,10 +822,19 @@ impl ScriptAddDialog {
     }
 
     pub fn set_category(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.category_value = Some(value.to_string());
-        let v = value.to_string();
-        self.category
-            .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        let v = crate::library::model::canonical_category(value)
+            .trim()
+            .to_string();
+        if v.is_empty() {
+            let empty = String::new();
+            self.category_value = None;
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&empty, window, cx));
+        } else {
+            self.category_value = Some(v.clone());
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        }
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -814,7 +847,11 @@ impl ScriptAddDialog {
         if name.is_empty() {
             self.errors.push("name");
         }
-        if self.category_value.is_none() {
+        if self
+            .category_value
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty())
+        {
             self.errors.push("category");
         }
         if content.trim().is_empty() {

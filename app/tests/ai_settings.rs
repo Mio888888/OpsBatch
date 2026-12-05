@@ -500,12 +500,7 @@ fn permission_grants_can_be_added_edited_exported_and_imported(cx: &mut TestAppC
             rule.command_pattern.as_deref(),
             rule.note.as_deref()
         ),
-        (
-            id.as_str(),
-            "portforward.rules.create",
-            None,
-            Some("cpu info")
-        )
+        (id.as_str(), "cloud.instance.action", None, Some("cpu info"))
     );
     tab.update_in_test(cx, &fx, |t, cx| {
         t.set_grant_capability(&id, "terminal.execute", cx)

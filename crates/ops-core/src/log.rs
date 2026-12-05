@@ -20,7 +20,7 @@ pub struct AppLogEntry {
     pub origin: String,
 }
 
-/// Create the app_logs table.
+/// Ensure the `app_logs` table exists and prune older rows to keep startup bounded.
 pub fn init_app_logs_table(conn: &rusqlite::Connection) -> Result<(), String> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS app_logs (
@@ -35,34 +35,40 @@ pub fn init_app_logs_table(conn: &rusqlite::Connection) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
-    // Prune old logs on startup — keep last 10000 rows
+    prune_app_logs(conn)
+}
+
+/// Keep only the newest 10,000 rows in `app_logs`.
+pub fn prune_app_logs(conn: &rusqlite::Connection) -> Result<(), String> {
     conn.execute_batch(
-        "DELETE FROM app_logs WHERE id NOT IN (
-            SELECT id FROM app_logs ORDER BY id DESC LIMIT 10000
+        "DELETE FROM app_logs WHERE id < (
+            SELECT id FROM app_logs ORDER BY id DESC LIMIT 1 OFFSET 9999
         );",
     )
-    .map_err(|e| e.to_string())?;
-
-    Ok(())
+    .map_err(|e| e.to_string())
 }
 
 /// Persist a log entry and broadcast it to every window.
 pub fn emit_log(core: &Core, level: &str, source: &str, message: &str, origin: &str) {
-    let timestamp = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
-    let entry = AppLogEntry {
-        timestamp: timestamp.clone(),
-        level: level.to_string(),
-        source: source.to_string(),
-        message: message.to_string(),
-        origin: origin.to_string(),
-    };
+    let sanitized = sanitize_log_message(message);
+    emit_sanitized_log(core, level, source, sanitized, origin);
+}
 
+fn emit_sanitized_log(core: &Core, level: &str, source: &str, sanitized: String, origin: &str) {
+    let timestamp = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
     if let Ok(conn) = core.db.pool.get() {
         let _ = conn.execute(
             "INSERT INTO app_logs (timestamp, level, source, message, origin) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![timestamp, level, source, message, origin],
+            rusqlite::params![timestamp, level, source, &sanitized, origin],
         );
     }
+    let entry = AppLogEntry {
+        timestamp,
+        level: level.to_string(),
+        source: source.to_string(),
+        message: sanitized,
+        origin: origin.to_string(),
+    };
     core.emit(GLOBAL_LOG_TOPIC, &entry);
 }
 
@@ -106,29 +112,35 @@ pub fn clear_log_history(core: &Core) -> Result<(), String> {
 pub fn emit_frontend_log(core: &Core, level: &str, source: &str, message: &str) {
     let level = normalize_level(level);
     let source = normalize_source(source);
-    let message = truncate_frontend_log_message(&sanitize_log_message(message));
-    emit_log(core, &level, &source, &message, "frontend");
-    // Warnings and errors from the UI layer are kept in the diagnostics file as well (it survives log clearing).
-    if matches!(level.as_str(), "error" | "warn") {
-        append_diagnostic_log(core.data_dir(), &format!("frontend.{source}"), &message);
+    let sanitized = sanitize_log_message(message);
+    let message = truncate_frontend_log_message(&sanitized);
+    // 已完成脱敏与长度截断，直接写入日志与诊断文件，避免重复多轮正则扫描。
+    if matches!(level, "error" | "warn") {
+        let diag_source = format!("frontend.{source}");
+        emit_sanitized_log(core, level, &source, message.clone(), "frontend");
+        append_sanitized_diagnostic_log(core.data_dir(), &diag_source, &message);
+    } else {
+        emit_sanitized_log(core, level, &source, message, "frontend");
     }
 }
 
 fn truncate_frontend_log_message(message: &str) -> String {
+    if message.len() <= MAX_FRONTEND_LOG_MESSAGE_CHARS {
+        return message.to_string();
+    }
     message
         .chars()
         .take(MAX_FRONTEND_LOG_MESSAGE_CHARS)
         .collect::<String>()
 }
 
-fn normalize_level(level: &str) -> String {
+fn normalize_level(level: &str) -> &'static str {
     match level {
         "error" => "error",
         "warn" => "warn",
         "success" => "success",
         _ => "info",
     }
-    .to_string()
 }
 
 fn normalize_source(source: &str) -> String {
@@ -142,12 +154,21 @@ fn normalize_source(source: &str) -> String {
 
 // ---- diagnostics file ----
 
+fn format_single_line_diagnostic(message: &str) -> String {
+    if !message.contains(['\r', '\n']) && message.len() <= 2000 {
+        return message.to_string();
+    }
+    let replaced = message.replace(['\r', '\n'], " ");
+    if replaced.len() <= 2000 {
+        replaced
+    } else {
+        replaced.chars().take(2000).collect()
+    }
+}
+
 fn redact_diagnostic_message(message: &str) -> String {
-    sanitize_log_message(message)
-        .replace(['\r', '\n'], " ")
-        .chars()
-        .take(2000)
-        .collect()
+    let sanitized = sanitize_log_message(message);
+    format_single_line_diagnostic(&sanitized)
 }
 
 const MAX_LOG_MESSAGE_CHARS: usize = 12000;
@@ -156,30 +177,58 @@ const MAX_LOG_MESSAGE_CHARS: usize = 12000;
 /// (port of `sanitizeLogMessage` in `utils/globalLogger.ts`), then cap it at 12 000 characters.
 pub fn sanitize_log_message(message: &str) -> String {
     use regex::Regex;
+    use std::borrow::Cow;
     use std::sync::OnceLock;
-    static PATTERNS: OnceLock<[(Regex, &str); 3]> = OnceLock::new();
+    static PATTERNS: OnceLock<[(Regex, &str); 7]> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             (Regex::new(r#"(?i)(Bearer\s+)[^\s"']+"#).unwrap(), "${1}***"),
             (Regex::new(r#"(?i)("(?:[^"]*)(?:api[_-]?key|apikey|token|password)[^"]*"\s*:\s*")[^"]*(")"#).unwrap(), "${1}***${2}"),
             (Regex::new(r#"(?i)((?:api[_-]?key|token|password)\s*[:=]\s*)[^\s,"']+"#).unwrap(), "${1}***"),
+            (Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(), "[REDACTED PRIVATE KEY]"),
+            // 兜底脱敏缺少结束分隔符的截断 PEM 私钥
+            (Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*").unwrap(), "[REDACTED PRIVATE KEY]"),
+            (Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+):[^@/\s]+@").unwrap(), "${1}:***@" ),
+            // 补充脱敏不含冒号的单 Token URL（例如 https://ghp_xxx@github.com/org/repo.git）
+            (Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^:/\s@]+@").unwrap(), "${1}***@"),
         ]
     });
-    let mut out = message.to_string();
+    let mut out = Cow::Borrowed(message);
     for (re, replacement) in patterns {
-        out = re.replace_all(&out, *replacement).into_owned();
+        if let Cow::Owned(replaced) = re.replace_all(&out, *replacement) {
+            out = Cow::Owned(replaced);
+        }
+    }
+    if out.len() <= MAX_LOG_MESSAGE_CHARS {
+        return out.into_owned();
     }
     out.chars().take(MAX_LOG_MESSAGE_CHARS).collect()
 }
 
-/// Append one line to `<data_dir>/opsbatch-diagnostics.log`.
+const MAX_DIAGNOSTICS_LOG_BYTES: u64 = 5 * 1024 * 1024;
+static DIAGNOSTIC_LOG_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Append one line to `<data_dir>/opsbatch-diagnostics.log`, rotating at 5 MiB.
 pub fn append_diagnostic_log(data_dir: &Path, source: &str, message: &str) {
+    let redacted = redact_diagnostic_message(message);
+    append_sanitized_diagnostic_log(data_dir, source, &redacted);
+}
+
+fn append_sanitized_diagnostic_log(data_dir: &Path, source: &str, message: &str) {
+    let message = format_single_line_diagnostic(message);
+    let _guard = DIAGNOSTIC_LOG_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     if std::fs::create_dir_all(data_dir).is_err() {
         return;
     }
     let path = data_dir.join("opsbatch-diagnostics.log");
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() >= MAX_DIAGNOSTICS_LOG_BYTES) {
+        let rotated = data_dir.join("opsbatch-diagnostics.log.1");
+        let _ = std::fs::remove_file(&rotated);
+        let _ = std::fs::rename(&path, &rotated);
+    }
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    let message = redact_diagnostic_message(message);
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{timestamp} [{source}] {message}");
     }
@@ -200,6 +249,10 @@ mod tests {
                 r#"{"vncPassword":"secret","proxyPassword":"proxy-secret","apiKey":"live-key"}"#
             ),
             r#"{"vncPassword":"***","proxyPassword":"***","apiKey":"***"}"#
+        );
+        assert_eq!(
+            sanitize_log_message("https://ghp_secret@github.com/org/repo.git and -----BEGIN RSA PRIVATE KEY-----\nMIIE"),
+            "https://***@github.com/org/repo.git and [REDACTED PRIVATE KEY]"
         );
     }
 

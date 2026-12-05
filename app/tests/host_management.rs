@@ -1,15 +1,24 @@
-//! M3 headless UI tests: host add/edit dialog, groups, cloud import, drag & drop, menus — all against a real SQLite
+//! M3 headless UI tests: host add/edit dialog, groups, drag & drop, menus — all against a real SQLite
 //! database through the real services.
 
 mod common;
 
+use std::collections::BTreeMap;
+
 use common::*;
+use gpui_kit::component::WindowExt as _;
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext, Entity, TestAppContext};
+use ops_cloud::{
+    AccountInput, CloudAccount, CloudInstance, EnrollOptions, InstanceAction, InstanceKind,
+    ProviderKind,
+};
 use ops_core::security::SECRET_PLACEHOLDER;
 use opsbatch_app::asset_menu::{self, MenuEnv};
 use opsbatch_app::asset_tree::{build_rows, ExpandState, TreeRow};
-use opsbatch_app::cloud_dialog::CloudImportDialog;
+use opsbatch_app::cloud::actions::{
+    request_lifecycle_targets, InstanceActionTarget, SnapshotDialog, SnapshotDialogTarget,
+};
 use opsbatch_app::group_dialog::{GroupDialog, GroupDialogMode};
 use opsbatch_app::host_dialog::{HostDialog, Tab};
 use opsbatch_app::host_form::{Field, OsKind};
@@ -213,7 +222,17 @@ fn switching_system_type_retargets_fields_and_tabs(cx: &mut TestAppContext) {
         ] {
             assert!(window.try_find(id).is_some(), "missing {id} on the RDP tab");
         }
-        assert!(window.try_find("rdp-disk-path").is_none() || true);
+        let disk_path_id = dialog.read(cx).inputs.rdp_disk_path.entity_id();
+        assert!(!dialog.read(cx).values().rdp_map_disk);
+        assert!(window.try_find(("input", disk_path_id)).is_none());
+        window.click("rdp-map-disk", cx);
+        window.render_frame(cx);
+        assert!(dialog.read(cx).values().rdp_map_disk);
+        assert!(window.try_find(("input", disk_path_id)).is_some());
+        window.click("rdp-map-disk", cx);
+        window.render_frame(cx);
+        assert!(!dialog.read(cx).values().rdp_map_disk);
+        assert!(window.try_find(("input", disk_path_id)).is_none());
     })
     .unwrap();
     cx.update(|cx| assert_eq!(dialog.read(cx).tab(), Tab::Advanced));
@@ -545,62 +564,26 @@ fn delete_confirmation_opens_and_deleting_removes_host_and_secret(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-fn cloud_import_lists_selects_and_imports_instances(cx: &mut TestAppContext) {
+fn asset_sidebar_does_not_render_legacy_cloud_import_button(cx: &mut TestAppContext) {
     let _s = serial();
     let fx = setup(cx, |_| {});
-    let store = open_sidebar(cx, &fx, 0);
-    let dialog = cx
-        .update_window(fx.handle.into(), |_, window, cx| {
-            CloudImportDialog::open_with_handle(store.clone(), window, cx)
-        })
-        .unwrap();
-    let mk = |id: &str, name: &str, ip: &str, os: &str| ops_library::cloud::CloudInstance {
-        instance_id: id.into(),
-        name: name.into(),
-        ip: ip.into(),
-        inner_ip: String::new(),
-        os: os.into(),
-        status: "Running".into(),
-        region: "cn-hangzhou".into(),
-        instance_type: "ecs.c6".into(),
-    };
-    cx.update_window(fx.handle.into(), |_, window, cx| {
-        dialog.update(cx, |d, cx| {
-            d.set_instances(
-                vec![
-                    mk("i-1", "api", "8.8.8.1", "linux"),
-                    mk("i-2", "win", "8.8.8.2", "Windows Server"),
-                ],
-                cx,
-            )
-        });
-        window.render_frame(cx);
+    let _store = open_sidebar(cx, &fx, 0);
+    render(cx, &fx);
+    cx.update_window(fx.handle.into(), |_, window, _| {
         assert!(
-            window.try_find(("cloud-row", 0usize)).is_some()
-                && window.try_find(("cloud-row", 1usize)).is_some()
+            window.try_find("asset-panel").is_some(),
+            "打开资产侧边栏后应渲染 asset-panel"
         );
-        assert_eq!(
-            window.find("cloud-import").disabled(),
-            Some(true),
-            "nothing selected yet"
+        assert!(
+            window.try_find("assets-add").is_some(),
+            "资产侧边栏保留新增主机按钮，用于确认工具栏已完整渲染"
         );
-        window.click(("cloud-check", 1usize), cx);
-        window.render_frame(cx);
+        assert!(
+            window.try_find("assets-cloud").is_none(),
+            "旧版云导入入口 assets-cloud 必须已从资产侧边栏彻底移除"
+        );
     })
     .unwrap();
-    cx.update(|cx| assert_eq!(dialog.read(cx).selected_ids().len(), 1));
-    cx.update_window(fx.handle.into(), |_, window, cx| {
-        window.click("cloud-import", cx)
-    })
-    .unwrap();
-    wait_until(cx, "instance imported", |cx| {
-        cx.update(|cx| store.read(cx).hosts.len() == 1)
-    });
-    let h = cx.update(|cx| store.read(cx).hosts[0].clone());
-    assert_eq!(
-        (h.name.as_str(), h.os.as_str(), h.ip.as_str()),
-        ("win", "windows", "8.8.8.2")
-    );
 }
 
 #[gpui_kit::test]
@@ -689,4 +672,340 @@ fn deleting_a_group_ungroups_its_hosts_after_confirmation(cx: &mut TestAppContex
             store.read(cx).hosts.len() == 1 && store.read(cx).hosts[0].group_id.is_none()
         })
     });
+}
+
+fn cloud_inst_for_host_test(
+    acc: &CloudAccount,
+    region: &str,
+    instance_id: &str,
+    name: &str,
+    public_ip: &str,
+) -> CloudInstance {
+    CloudInstance {
+        account_id: acc.id.clone(),
+        provider: acc.provider,
+        account_name: acc.name.clone(),
+        env: acc.env.clone(),
+        region: region.to_string(),
+        instance_id: instance_id.to_string(),
+        kind: InstanceKind::Vm,
+        name: name.to_string(),
+        public_ip: public_ip.to_string(),
+        private_ip: "10.0.0.10".to_string(),
+        os: "Ubuntu 22.04".to_string(),
+        status: "Running".to_string(),
+        instance_type: "ecs.c6.large".to_string(),
+        zone: format!("{region}-a"),
+        charge_type: "PostPaid".to_string(),
+        expire_at: String::new(),
+        tags: BTreeMap::new(),
+        gone: false,
+        synced_at: "2026-12-05 00:00:00".to_string(),
+        linked_host_id: None,
+    }
+}
+
+#[gpui_kit::test]
+fn enrolled_cloud_hosts_show_cloud_badges_and_cloud_action_submenus(cx: &mut TestAppContext) {
+    let _s = serial();
+    let fx = setup(cx, |core| {
+        let acc_prod = ops_cloud::service::create_account(
+            &core.db,
+            AccountInput {
+                provider: ProviderKind::Aliyun,
+                name: "生产云账号".into(),
+                access_key_id: "AK_PROD".into(),
+                access_key_secret: Some("SK_PROD".into()),
+                regions: vec!["cn-hangzhou".into()],
+                env: "prod".into(),
+                read_only: false,
+                enabled: true,
+                auto_sync_minutes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let acc_ro = ops_cloud::service::create_account(
+            &core.db,
+            AccountInput {
+                provider: ProviderKind::Tencent,
+                name: "只读云账号".into(),
+                access_key_id: "AK_RO".into(),
+                access_key_secret: Some("SK_RO".into()),
+                regions: vec!["ap-guangzhou".into()],
+                env: "test".into(),
+                read_only: true,
+                enabled: true,
+                auto_sync_minutes: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+        let prod_live = cloud_inst_for_host_test(
+            &acc_prod,
+            "cn-hangzhou",
+            "i-prod-live",
+            "prod-live",
+            "47.1.1.10",
+        );
+        let prod_gone = cloud_inst_for_host_test(
+            &acc_prod,
+            "cn-hangzhou",
+            "i-prod-gone",
+            "prod-gone",
+            "47.1.1.11",
+        );
+        let ro_live = cloud_inst_for_host_test(
+            &acc_ro,
+            "ap-guangzhou",
+            "ins-ro-live",
+            "ro-live",
+            "119.29.1.12",
+        );
+
+        // 先写入 prod_live 与 prod_gone 并纳管，随后二次对账忽略 prod_gone 以触发 gone=true
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &acc_prod.id,
+            &["cn-hangzhou".into()],
+            &[prod_live.clone(), prod_gone.clone()],
+        )
+        .unwrap();
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &acc_ro.id,
+            &["ap-guangzhou".into()],
+            std::slice::from_ref(&ro_live),
+        )
+        .unwrap();
+
+        ops_cloud::service::enroll_instances(
+            &core.db,
+            &[prod_live.clone(), prod_gone, ro_live],
+            &EnrollOptions::default(),
+        )
+        .unwrap();
+
+        // 二次同步移除 prod_gone，使其标记 gone = true
+        ops_cloud::store::upsert_instances_and_reconcile(
+            &core.db,
+            &acc_prod.id,
+            &["cn-hangzhou".into()],
+            &[prod_live],
+        )
+        .unwrap();
+
+        // 额外新增一台普通手工主机（未关联任何云实例）
+        ops_core::rt::block_on(async {
+            ops_ssh::hosts::add_host(&core.db, new_host("manual-host", "10.9.9.9", "linux", None))
+                .await
+                .unwrap();
+        });
+    });
+
+    let store = open_sidebar(cx, &fx, 4);
+    let find_host_row = |cx: &mut TestAppContext, name: &str| {
+        cx.update(|cx| {
+            let s = store.read(cx);
+            let rows = build_rows(
+                &s.hosts,
+                &s.groups,
+                "",
+                "默认分组",
+                &ExpandState::default(),
+                &s.selected,
+            );
+            rows.iter()
+                .position(|r| {
+                    matches!(r, TreeRow::Host { id, .. } if s.host(id).is_some_and(|h| h.name == name))
+                })
+                .expect("host row present")
+        })
+    };
+
+    let prod_row = find_host_row(cx, "prod-live");
+    let gone_row = find_host_row(cx, "prod-gone");
+    let ro_row = find_host_row(cx, "ro-live");
+    let manual_row = find_host_row(cx, "manual-host");
+
+    // 等待 AssetPanel 异步加载云关联并在 3 台已纳管主机行渲染云徽标
+    wait_until(cx, "资产树渲染已纳管云主机徽标", |cx| {
+        cx.update_window(fx.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find(("asset-cloud-badge", prod_row)).is_some()
+                && window.try_find(("asset-cloud-badge", gone_row)).is_some()
+                && window.try_find(("asset-cloud-badge", ro_row)).is_some()
+        })
+        .unwrap()
+    });
+    cx.update_window(fx.handle.into(), |_, window, _| {
+        assert!(
+            window.try_find(("asset-cloud-badge", manual_row)).is_none(),
+            "未关联云实例的普通主机不得显示云徽标"
+        );
+    })
+    .unwrap();
+
+    // 悬停正常与失联云主机的云关联徽标，验证零延迟 Tooltip 渲染路径及正常/失联文案区分
+    cx.update(|cx| {
+        gpui_kit::component::tooltip::TooltipDefaults::new()
+            .with_show_delay(std::time::Duration::ZERO)
+            .install(cx);
+    });
+    cx.update_window(fx.handle.into(), |_, window, cx| {
+        window.hover(("asset-cloud-badge", prod_row), cx);
+        window.render_frame(cx);
+        window.hover(("asset-cloud-badge", gone_row), cx);
+        window.render_frame(cx);
+        window.hover(("asset-cloud-badge", ro_row), cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+
+    // 验证 AssetPanel 自身异步加载到的云关联状态区分正常实例与 gone=true 失联实例
+    let inspect_panel = cx
+        .update_window(fx.handle.into(), |_, window, cx| {
+            cx.new(|cx| {
+                opsbatch_app::workbench::asset_panel::AssetPanel::new(store.clone(), window, cx)
+            })
+        })
+        .unwrap();
+    wait_until(cx, "AssetPanel 异步加载云关联状态完成", |cx| {
+        cx.update(|cx| !inspect_panel.read(cx).cloud_links_loading())
+    });
+
+    // 验证 host_menu 构建带「云操作」子菜单及右键弹出正常，且生产强确认与只读拦截逻辑正确
+    let (prod_host, gone_host, ro_host, manual_host) = cx.update(|cx| {
+        let s = store.read(cx);
+        let by_name = |n: &str| s.hosts.iter().find(|h| h.name == n).cloned().unwrap();
+        (
+            by_name("prod-live"),
+            by_name("prod-gone"),
+            by_name("ro-live"),
+            by_name("manual-host"),
+        )
+    });
+
+    cx.update(|cx| {
+        let panel = inspect_panel.read(cx);
+        let p_link = panel
+            .cloud_link(&prod_host.id)
+            .expect("prod cloud link loaded");
+        assert!(!p_link.gone);
+        assert_eq!(p_link.region, "cn-hangzhou");
+        let g_link = panel
+            .cloud_link(&gone_host.id)
+            .expect("gone cloud link loaded");
+        assert!(g_link.gone);
+        assert!(panel.cloud_link(&manual_host.id).is_none());
+
+        // 核对正常与失联云主机徽标的 tooltip 字典文本区分
+        let normal_tip = ops_i18n::t!(
+            "assets.cloudBadgeTooltip",
+            provider = opsbatch_app::cloud::provider_label(p_link.provider),
+            account = p_link.account_name.clone(),
+            region = p_link.region.clone(),
+            instance = p_link.instance_id.clone()
+        );
+        let gone_tip = ops_i18n::t!(
+            "assets.cloudBadgeGoneTooltip",
+            provider = opsbatch_app::cloud::provider_label(g_link.provider),
+            account = g_link.account_name.clone(),
+            instance = g_link.instance_id.clone()
+        );
+        assert!(normal_tip.contains("cn-hangzhou"));
+        assert!(normal_tip.contains(&p_link.instance_id));
+        assert!(gone_tip.contains(&g_link.instance_id));
+        assert_ne!(normal_tip, gone_tip);
+    });
+
+    cx.update_window(fx.handle.into(), |_, window, cx| {
+        let env = MenuEnv {
+            store: store.clone(),
+            panel: gpui_kit::WeakEntity::new_invalid(),
+        };
+        let prod_link = asset_menu::resolve_host_cloud_link(&env, &prod_host.id, cx).unwrap();
+        assert!(!prod_link.read_only);
+        assert!(!prod_link.gone);
+        let gone_link = asset_menu::resolve_host_cloud_link(&env, &gone_host.id, cx).unwrap();
+        assert!(gone_link.gone);
+        let ro_link = asset_menu::resolve_host_cloud_link(&env, &ro_host.id, cx).unwrap();
+        assert!(ro_link.read_only);
+        assert!(asset_menu::resolve_host_cloud_link(&env, &manual_host.id, cx).is_none());
+
+        for h in [&prod_host, &gone_host, &ro_host, &manual_host] {
+            let e = env.clone();
+            let h = h.clone();
+            let menu = gpui_kit::component::menu::PopupMenu::build(window, cx, move |m, w, cx| {
+                asset_menu::host_menu(e, h, m, w, cx)
+            });
+            assert!(!menu.read(cx).is_empty());
+        }
+
+        // 右键弹出已纳管主机菜单后按 Esc 收起
+        window.right_click(("host", prod_row), cx);
+        window.render_frame(cx);
+        window.press("escape", cx);
+        window.render_frame(cx);
+
+        // 只读与失联主机发起生命周期写操作必须被拦截（不会打开确认框）
+        request_lifecycle_targets(
+            vec![InstanceActionTarget::from_host_link(&ro_link)],
+            InstanceAction::Stop,
+            std::rc::Rc::new(|_, _, _, _| {}),
+            window,
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+
+        request_lifecycle_targets(
+            vec![InstanceActionTarget::from_host_link(&gone_link)],
+            InstanceAction::Reboot,
+            std::rc::Rc::new(|_, _, _, _| {}),
+            window,
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(!window.has_active_dialog(cx));
+
+        // 生产账号主机执行停止操作必须弹出强确认弹窗，且精确输入实例名后才启用确认按钮
+        request_lifecycle_targets(
+            vec![InstanceActionTarget::from_host_link(&prod_link)],
+            InstanceAction::Stop,
+            std::rc::Rc::new(|_, _, _, _| {}),
+            window,
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("cloud-prod-confirm-dialog").is_some());
+        assert_eq!(window.find("cloud-confirm-ok").disabled(), Some(true));
+        window.input("prod-live", cx);
+        window.render_frame(cx);
+        assert_ne!(window.find("cloud-confirm-ok").disabled(), Some(true));
+        window.click("cloud-confirm-cancel", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("cloud-prod-confirm-dialog").is_none());
+
+        // 资产树打快照弹窗可打开且包含备注输入框
+        SnapshotDialog::open(
+            SnapshotDialogTarget {
+                account_id: prod_link.account_id,
+                region: prod_link.region,
+                instance_id: prod_link.instance_id,
+                instance_name: prod_link.instance_name,
+                read_only: prod_link.read_only,
+                preselected_disk: None,
+            },
+            None,
+            window,
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("cloud-snapshot-dialog").is_some());
+        assert!(window.try_find("cloud-snapshot-name-input").is_some());
+        window.click("cloud-snapshot-cancel", cx);
+    })
+    .unwrap();
 }

@@ -70,7 +70,8 @@ impl VncState {
 
 /// Text from the other side is only mirrored when it is small enough and actually new.
 pub fn is_syncable_clipboard_text(text: &str, last: Option<&str>) -> bool {
-    text.chars().count() <= CLIPBOARD_MAX_CHARS && last != Some(text)
+    // 先判重再统计字符数，避免剪贴板未变动时每次轮询都遍历整段文本。
+    last != Some(text) && text.chars().count() <= CLIPBOARD_MAX_CHARS
 }
 
 pub struct VncWindow {
@@ -128,6 +129,15 @@ impl VncWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let weak_quit = cx.entity().downgrade();
+        let hook_id = crate::app::register_quit_hook(
+            move |cx| {
+                let _ = weak_quit.update(cx, |this, _| this.disconnect_active());
+            },
+            cx,
+        );
+        cx.on_release(move |_, cx| crate::app::unregister_quit_hook(hook_id, cx))
+            .detach();
         let focus = cx.focus_handle();
         // Leaving the window (or the picture) must not leave keys and buttons held down on the remote machine.
         let subscriptions = vec![
@@ -248,11 +258,11 @@ impl VncWindow {
         self.clipboard_status = None;
         cx.notify();
 
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let host_id = host.host_id.clone();
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
             let loaded = ops_core::rt::run(async move {
-                let db = ctx.db.clone();
+                let db = core.db.clone();
                 ops_core::rt::spawn_blocking(move || ops_vnc::load_vnc_host_config(&db, &host_id))
                     .await
                     .map_err(|e| e.to_string())?
@@ -351,6 +361,7 @@ impl VncWindow {
         if self.generation != generation {
             return;
         }
+        let mut changed = false;
         for event in batch {
             match event {
                 VncEvent::Connected {
@@ -366,6 +377,7 @@ impl VncWindow {
                     self.status_message = (!name.is_empty()).then_some(name);
                     // 会话连上后自动聚焦桌面，剪贴板同步延后到首帧画面就绪后触发（避免首帧前抢发 CutText）。
                     window.focus(&self.focus, cx);
+                    changed = true;
                 }
                 VncEvent::Frame(regions) => {
                     for (rect, bgra) in regions {
@@ -375,12 +387,15 @@ impl VncWindow {
                             .is_err()
                         {
                             log::warn!("vnc: dropped an out-of-range update");
+                        } else {
+                            changed = true;
                         }
                     }
                 }
                 VncEvent::Resized { width, height } => {
                     self.desktop = (width, height);
                     self.surface.resize(width, height);
+                    changed = true;
                 }
                 VncEvent::Clipboard(text) => {
                     self.remote_clipboard = Some(text.clone());
@@ -389,6 +404,7 @@ impl VncWindow {
                         self.last_clipboard = Some(text.clone());
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
+                    changed = true;
                 }
                 VncEvent::Bell => {}
                 VncEvent::Closed { clean, reason } => {
@@ -403,13 +419,16 @@ impl VncWindow {
                     self.status_message = Some(if clean {
                         t!("vnc.state.disconnected")
                     } else {
-                        reason.unwrap_or_else(|| "VNC connection closed unexpectedly".into())
+                        reason.unwrap_or_else(|| t!("vnc.connectionClosedUnexpectedly"))
                     });
                     self.session = None;
+                    changed = true;
                 }
             }
         }
-        cx.notify();
+        if changed {
+            cx.notify();
+        }
     }
 
     fn sync_local_clipboard(
@@ -1055,7 +1074,7 @@ impl Render for VncWindow {
                                         .p_2()
                                         .rounded(px(6.))
                                         .bg(theme.muted)
-                                        .font_family("Menlo")
+                                        .font_family(crate::theme::mono_font())
                                         .text_size(px(11.))
                                         .child(format!("$ opsbatch vnc connect --target {target}")),
                                 ),
@@ -1340,7 +1359,7 @@ impl Render for VncWindow {
                                         .child(
                                             div()
                                                 .w_full()
-                                                .font_family("Menlo")
+                                                .font_family(crate::theme::mono_font())
                                                 .text_size(px(12.))
                                                 .child(Textarea::new(&self.clipboard_input)),
                                         )
@@ -1430,7 +1449,7 @@ impl Render for VncWindow {
                                                 .border_1()
                                                 .border_color(theme.border)
                                                 .bg(theme.muted)
-                                                .font_family("Menlo")
+                                                .font_family(crate::theme::mono_font())
                                                 .text_size(px(11.))
                                                 .text_color(if has_remote {
                                                     theme.foreground

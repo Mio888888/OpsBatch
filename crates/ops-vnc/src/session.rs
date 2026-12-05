@@ -11,9 +11,9 @@ use crate::client::{
     ard_fetch_pasteboard_message, ard_key_message, connect, cut_text_message,
     cut_text_message_utf8, decode_extended_clipboard_utf8, encode_apple_packed_text,
     extended_clipboard_caps_message, extended_clipboard_notify_message,
-    extended_clipboard_provide_utf8_message, extended_clipboard_request_utf8_message,
-    key_message, parse_extended_clipboard_caps, pointer_message_for, Options, Rect, RfbWriter,
-    ServerEvent, CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PEEK, CLIP_ACTION_PROVIDE,
+    extended_clipboard_provide_utf8_message, extended_clipboard_request_utf8_message, key_message,
+    parse_extended_clipboard_caps, pointer_message_for, Options, Rect, RfbWriter, ServerEvent,
+    CLIP_ACTION_CAPS, CLIP_ACTION_NOTIFY, CLIP_ACTION_PEEK, CLIP_ACTION_PROVIDE,
     CLIP_ACTION_REQUEST, CLIP_FORMAT_UTF8,
 };
 use crate::config::VncHostConfig;
@@ -46,12 +46,24 @@ pub enum VncEvent {
 
 #[derive(Debug, Clone)]
 pub enum VncCommand {
-    Pointer { x: u16, y: u16, buttons: u8 },
-    Key { keysym: u32, down: bool },
+    Pointer {
+        x: u16,
+        y: u16,
+        buttons: u8,
+    },
+    Key {
+        keysym: u32,
+        down: bool,
+    },
     /// 原子粘贴流程：先同步剪贴板、等待远端消化，再按节奏发送粘贴组合键。
-    Paste { text: String, remote_is_mac: bool },
+    Paste {
+        text: String,
+        remote_is_mac: bool,
+    },
     /// 按节奏向远端发送复制组合键（macOS 为 Super+C，其他系统为 Ctrl+C）。
-    Copy { remote_is_mac: bool },
+    Copy {
+        remote_is_mac: bool,
+    },
     /// 逐字符向远端发送模拟按键输入（当远端未同步 CutText 或剪贴板拦截时作为兜底）。
     TypeText(String),
     CtrlAltDel,
@@ -87,10 +99,29 @@ impl Drop for VncSession {
     }
 }
 
+const VNC_EVENT_CHANNEL_CAPACITY: usize = 64;
+const VNC_READER_CHANNEL_CAPACITY: usize = 64;
+const CLOSED_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+
+pub(crate) async fn send_closed_event(
+    event_tx: &flume::Sender<VncEvent>,
+    closed: VncEvent,
+    timeout: Duration,
+) -> bool {
+    match event_tx.try_send(closed) {
+        Ok(()) => true,
+        Err(flume::TrySendError::Full(closed)) => matches!(
+            tokio::time::timeout(timeout, event_tx.send_async(closed)).await,
+            Ok(Ok(()))
+        ),
+        Err(flume::TrySendError::Disconnected(_)) => false,
+    }
+}
+
 /// Start a session for a loaded host configuration.
 pub fn start_session(config: VncHostConfig) -> VncSession {
     let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-    let (event_tx, event_rx) = flume::unbounded();
+    let (event_tx, event_rx) = flume::bounded(VNC_EVENT_CHANNEL_CAPACITY);
     let task = ops_core::rt::spawn(async move {
         let result = run(config, cmd_rx, &event_tx).await;
         let closed = match result {
@@ -103,7 +134,8 @@ pub fn start_session(config: VncHostConfig) -> VncSession {
                 reason: Some(e),
             },
         };
-        let _ = event_tx.send(closed);
+        // 退出前尽力异步发送 Closed 事件，避免阻塞 Tokio 工作线程
+        let _ = send_closed_event(&event_tx, closed, CLOSED_EVENT_SEND_TIMEOUT).await;
     });
     VncSession {
         commands: cmd_tx,
@@ -264,6 +296,27 @@ impl ClipboardState {
     }
 }
 
+/// 发送 VNC 事件到 UI 通道：高频画面/铃声在通道满时直接丢弃避免阻塞协议主循环；关键状态受断开/超时约束。
+async fn emit_vnc_event(
+    events: &flume::Sender<VncEvent>,
+    event: VncEvent,
+    deadline: Option<tokio::time::Instant>,
+) -> bool {
+    if matches!(event, VncEvent::Frame(_) | VncEvent::Bell) {
+        return match events.try_send(event) {
+            Ok(()) | Err(flume::TrySendError::Full(_)) => true,
+            Err(flume::TrySendError::Disconnected(_)) => false,
+        };
+    }
+    match deadline {
+        Some(until) => match tokio::time::timeout_at(until, events.send_async(event)).await {
+            Ok(Ok(())) | Err(_) => true,
+            Ok(Err(_)) => false,
+        },
+        None => events.send_async(event).await.is_ok(),
+    }
+}
+
 /// 统一处理 reader 读出的服务端事件（画面、Resize、Extended Clipboard 交互）。
 async fn handle_reader_msg(
     msg: Option<Result<ReaderMsg, String>>,
@@ -271,6 +324,7 @@ async fn handle_reader_msg(
     events: &flume::Sender<VncEvent>,
     clip: &mut ClipboardState,
     view_only: bool,
+    deadline: Option<tokio::time::Instant>,
 ) -> Result<(bool, bool), String> {
     match msg {
         Some(Ok(ReaderMsg::Event(event))) => {
@@ -281,7 +335,7 @@ async fn handle_reader_msg(
                     .await
                     .map_err(|e| e.to_string())?;
             }
-            if events.send(event).is_err() {
+            if !emit_vnc_event(events, event, deadline).await {
                 return Ok((false, false));
             }
             Ok((true, false))
@@ -292,7 +346,7 @@ async fn handle_reader_msg(
                 writer.send_raw(&raw).await.map_err(|e| e.to_string())?;
             }
             if let Some(ev) = ui_event {
-                if events.send(ev).is_err() {
+                if !emit_vnc_event(events, ev, deadline).await {
                     return Ok((false, fulfilled));
                 }
             }
@@ -331,7 +385,7 @@ async fn send_key_chord_paced(
 
 /// 在截止时间前持续消费读通道上的服务端消息，确保剪贴板先行被对端落盘或完成 Extended Clipboard `REQUEST -> PROVIDE` 握手。
 async fn settle_clipboard_deadline(
-    read_rx: &mut mpsc::UnboundedReceiver<Result<ReaderMsg, String>>,
+    read_rx: &mut mpsc::Receiver<Result<ReaderMsg, String>>,
     writer: &mut RfbWriter<WriteHalf<TcpStream>>,
     events: &flume::Sender<VncEvent>,
     clip: &mut ClipboardState,
@@ -348,7 +402,7 @@ async fn settle_clipboard_deadline(
             _ = tokio::time::sleep_until(deadline) => return Ok(true),
             msg = read_rx.recv() => {
                 let (keep_going, fulfilled) =
-                    handle_reader_msg(msg, writer, events, clip, view_only).await?;
+                    handle_reader_msg(msg, writer, events, clip, view_only, Some(deadline)).await?;
                 if !keep_going {
                     return Ok(false);
                 }
@@ -380,12 +434,18 @@ async fn run(
     let apple = info.apple;
     let apple_pasteboard = info.apple_pasteboard;
     let key_encoder = KeyEncoder::new(info.ard_key);
-    let _ = events.send(VncEvent::Connected {
-        width: info.width,
-        height: info.height,
-        name: info.name,
-        apple,
-    });
+    if events
+        .send_async(VncEvent::Connected {
+            width: info.width,
+            height: info.height,
+            name: info.name,
+            apple,
+        })
+        .await
+        .is_err()
+    {
+        return Ok(());
+    }
     writer
         .request_update(false)
         .await
@@ -397,7 +457,8 @@ async fn run(
     reader.set_update_hook(move || {
         let _ = want_tx.send(());
     });
-    let (read_tx, mut read_rx) = mpsc::unbounded_channel::<Result<ReaderMsg, String>>();
+    let (read_tx, mut read_rx) =
+        mpsc::channel::<Result<ReaderMsg, String>>(VNC_READER_CHANNEL_CAPACITY);
     let _reader_guard = AbortOnDrop(tokio::spawn(async move {
         loop {
             let msg = match reader.next_event().await {
@@ -429,11 +490,11 @@ async fn run(
                 Ok(ServerEvent::Bell) => ReaderMsg::Event(VncEvent::Bell),
                 Ok(ServerEvent::ColorMap) => continue,
                 Err(e) => {
-                    let _ = read_tx.send(Err(e.to_string()));
+                    let _ = read_tx.send(Err(e.to_string())).await;
                     return;
                 }
             };
-            if read_tx.send(Ok(msg)).is_err() {
+            if read_tx.send(Ok(msg)).await.is_err() {
                 return;
             }
         }
@@ -446,7 +507,7 @@ async fn run(
     let result = loop {
         tokio::select! {
             msg = read_rx.recv() => {
-                match handle_reader_msg(msg, &mut writer, events, &mut clip, view_only).await {
+                match handle_reader_msg(msg, &mut writer, events, &mut clip, view_only, None).await {
                     Ok((true, _)) => {}
                     Ok((false, _)) => break Ok(()),
                     Err(e) => break Err(e),

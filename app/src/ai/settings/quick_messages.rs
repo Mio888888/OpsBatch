@@ -150,7 +150,7 @@ impl Render for QuickMessagesSection {
                                             )
                                             .child(
                                                 div()
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::theme::mono_font())
                                                     .text_size(px(11.))
                                                     .text_color(ui_colors.primary)
                                                     .child(format!("/{}", m.slug)),

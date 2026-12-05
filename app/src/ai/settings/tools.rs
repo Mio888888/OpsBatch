@@ -168,7 +168,7 @@ impl ToolsTab {
     pub fn reload_skills(&mut self, cx: &mut Context<Self>) {
         self.skills_loading = true;
         cx.notify();
-        let dir = crate::services::ctx(cx).core.data_dir.clone();
+        let dir = crate::services::core(cx).data_dir.clone();
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move { user_skills::scan(&dir) })
                 .await
@@ -187,11 +187,18 @@ impl ToolsTab {
     }
 
     fn open_skills_folder(&mut self, cx: &mut Context<Self>) {
-        let dir = crate::services::ctx(cx).core.data_dir.clone();
-        if let Ok(path) = user_skills::ensure_dir(&dir) {
-            let _ = ui::open_folder(&path);
-        }
-        self.reload_skills(cx);
+        let dir = crate::services::core(cx).data_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let _ = crate::services::blocking(move || {
+                if let Ok(path) = user_skills::ensure_dir(&dir) {
+                    let _ = ui::open_folder(&path);
+                }
+                Ok::<(), String>(())
+            })
+            .await;
+            let _ = this.update(cx, |this, cx| this.reload_skills(cx));
+        })
+        .detach();
     }
 }
 
@@ -411,7 +418,7 @@ impl Render for ToolsTab {
                                         .child(ui::muted_text(s.description.clone(), cx))
                                         .child(
                                             div()
-                                                .font_family("Menlo")
+                                                .font_family(crate::theme::mono_font())
                                                 .text_size(px(11.))
                                                 .text_color(ui_colors.text_muted)
                                                 .child(s.directory_name.clone()),

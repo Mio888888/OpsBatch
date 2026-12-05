@@ -514,7 +514,7 @@ impl WorkflowPage {
                                     .text_size(px(18.))
                                     .font_weight(FontWeight::BOLD)
                                     .line_height(relative(1.))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::mono_font())
                                     .text_color(if accent {
                                         crate::widgets::form::mix(ui.text, ui.primary, 0.82)
                                     } else {
@@ -589,7 +589,7 @@ impl WorkflowPage {
                                                 )
                                                 .child(
                                                     div()
-                                                        .font_family("Menlo")
+                                                        .font_family(crate::theme::mono_font())
                                                         .text_size(px(11.))
                                                         .text_color(ui.text_muted)
                                                         .child(t!(
@@ -899,7 +899,7 @@ impl WorkflowPage {
                             .child(
                                 div()
                                     .w(px(160.))
-                                    .font_family("Menlo")
+                                    .font_family(crate::theme::mono_font())
                                     .text_size(px(12.))
                                     .child(task.cron.clone()),
                             )
@@ -1005,7 +1005,7 @@ impl Render for WorkflowPage {
                         .rounded_full()
                         .bg(ui.text_muted.opacity(0.09))
                         .text_center()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::mono_font())
                         .text_size(px(11.))
                         .child(count.to_string()),
                 )

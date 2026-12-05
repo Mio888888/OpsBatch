@@ -2,15 +2,107 @@
 //! crates, panics and handled UI errors all reach the global log window (origin "frontend") and the diagnostics file.
 
 use std::cell::Cell;
+use std::sync::mpsc::{sync_channel, SyncSender};
 use std::sync::OnceLock;
 
 use ops_core::Core;
 
 static CORE: OnceLock<Core> = OnceLock::new();
 
+struct QueuedUiLog {
+    core: Core,
+    level: String,
+    source: String,
+    message: String,
+}
+
+enum UiLogMsg {
+    Entry(QueuedUiLog),
+    Flush(std::sync::mpsc::SyncSender<()>),
+}
+
+static UI_LOG_TX: OnceLock<Option<SyncSender<UiLogMsg>>> = OnceLock::new();
+static DROPPED_UI_LOGS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn ui_log_sender() -> Option<&'static SyncSender<UiLogMsg>> {
+    UI_LOG_TX
+        .get_or_init(|| {
+            let (tx, rx) = sync_channel::<UiLogMsg>(512);
+            match std::thread::Builder::new()
+                .name("opsbatch-ui-log".into())
+                .spawn(move || {
+                    while let Ok(msg) = rx.recv() {
+                        match msg {
+                            UiLogMsg::Entry(item) => {
+                                if let Some(_guard) = BridgeGuard::try_enter() {
+                                    ops_core::log::emit_frontend_log(
+                                        &item.core,
+                                        &item.level,
+                                        &item.source,
+                                        &item.message,
+                                    );
+                                }
+                            }
+                            UiLogMsg::Flush(ack) => {
+                                let _ = ack.send(());
+                            }
+                        }
+                    }
+                }) {
+                Ok(_) => Some(tx),
+                Err(error) => {
+                    eprintln!("[opsbatch-ui-log] 后台日志线程启动失败: {error}");
+                    None
+                }
+            }
+        })
+        .as_ref()
+}
+
+fn enqueue_ui_log(item: QueuedUiLog) {
+    let Some(tx) = ui_log_sender() else {
+        return;
+    };
+    if tx.try_send(UiLogMsg::Entry(item)).is_err() {
+        let dropped = DROPPED_UI_LOGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        if dropped == 1 || dropped.is_multiple_of(64) {
+            eprintln!("[opsbatch-ui-log] UI 日志队列已满或已关闭，已累计丢弃 {dropped} 条日志");
+        }
+    }
+}
+
+/// 刷新异步 UI 日志队列并有限等待后台写盘完成，用于退出清理阶段。
+pub fn flush_ui_logs() {
+    let Some(tx) = ui_log_sender() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = sync_channel::<()>(1);
+    if tx.send(UiLogMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(std::time::Duration::from_millis(500));
+    }
+}
+
 thread_local! {
     /// Writing a log entry can itself log (database errors); never feed that back in.
     static IN_BRIDGE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct BridgeGuard;
+
+impl BridgeGuard {
+    fn try_enter() -> Option<Self> {
+        if IN_BRIDGE.with(|f| f.replace(true)) {
+            None
+        } else {
+            Some(Self)
+        }
+    }
+}
+
+impl Drop for BridgeGuard {
+    fn drop(&mut self) {
+        IN_BRIDGE.with(|f| f.set(false));
+    }
 }
 
 /// Targets whose warnings/errors are ours (third-party chatter such as font warnings stays on stderr only).
@@ -57,14 +149,13 @@ impl log::Log for BridgeLogger {
         }
         if record.level() <= log::Level::Warn && is_own_target(record.target()) {
             if let Some(core) = CORE.get() {
-                if !IN_BRIDGE.with(|f| f.replace(true)) {
-                    ops_core::log::emit_frontend_log(
-                        core,
-                        level_name(record.level()),
-                        record.target(),
-                        &record.args().to_string(),
-                    );
-                    IN_BRIDGE.with(|f| f.set(false));
+                if let Some(_guard) = BridgeGuard::try_enter() {
+                    enqueue_ui_log(QueuedUiLog {
+                        core: core.clone(),
+                        level: level_name(record.level()).to_string(),
+                        source: record.target().to_string(),
+                        message: record.args().to_string(),
+                    });
                 }
             }
         }
@@ -99,18 +190,22 @@ pub fn attach(core: &Core) {
         previous(info);
         if let Some(core) = CORE.get() {
             let message = panic_message(info.payload(), info.location());
-            if !IN_BRIDGE.with(|f| f.replace(true)) {
+            if let Some(_guard) = BridgeGuard::try_enter() {
                 ops_core::log::emit_frontend_log(core, "error", "panic", &message);
-                IN_BRIDGE.with(|f| f.set(false));
             }
         }
     }));
 }
 
-/// A handled UI error (port of `logHandledError`).
+/// A handled UI error (port of `logHandledError`), queued onto a dedicated bounded writer thread.
 pub fn log_handled_error(source: &str, error: &str, level: &str) {
     if let Some(core) = CORE.get() {
-        ops_core::log::emit_frontend_log(core, level, source, error);
+        enqueue_ui_log(QueuedUiLog {
+            core: core.clone(),
+            level: level.to_string(),
+            source: source.to_string(),
+            message: error.to_string(),
+        });
     }
 }
 

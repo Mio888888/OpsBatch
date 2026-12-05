@@ -2,7 +2,8 @@
 
 use std::path::PathBuf;
 
-/// 读取系统剪贴板中的文件路径列表
+/// 读取系统剪贴板中的文件路径列表（仅供显式用户授权场景调用，禁止后台自动轮询广播）。
+#[allow(dead_code)]
 pub(super) fn read_clipboard_file_paths() -> Vec<PathBuf> {
     #[cfg(target_os = "macos")]
     {

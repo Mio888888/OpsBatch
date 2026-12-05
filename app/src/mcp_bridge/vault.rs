@@ -10,7 +10,7 @@ use ops_library::library::{CustomScript, NewScript};
 use ops_ssh::groups::HostGroup;
 use ops_ssh::hosts::{Host, NewHost, UpdateHost};
 
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 use serde_json::{json, Value};
 
 pub(super) fn handles(tool: &str) -> bool {

@@ -8,7 +8,7 @@ use ops_workflow::model::{
 use ops_workflow::store as db;
 use ops_workflow::store::{ScheduledTask, WorkflowTemplate};
 
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 
 #[derive(Default)]
 pub struct WorkflowStore {
@@ -42,11 +42,11 @@ impl WorkflowStore {
     }
 
     pub fn reload_workflows(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         self.loading = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let list = blocking(move || db::list_workflows(&ctx.db)).await;
+            let list = blocking(move || db::list_workflows(&core.db)).await;
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
                 this.workflows = list.unwrap_or_default();
@@ -57,9 +57,9 @@ impl WorkflowStore {
     }
 
     pub fn reload_templates(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let list = blocking(move || db::list_templates(&ctx.db)).await;
+            let list = blocking(move || db::list_templates(&core.db)).await;
             let _ = this.update(cx, |this, cx| {
                 this.templates = list.unwrap_or_default();
                 cx.notify();
@@ -69,9 +69,9 @@ impl WorkflowStore {
     }
 
     pub fn reload_tasks(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let list = blocking(move || db::list_scheduled_tasks(&ctx.db)).await;
+            let list = blocking(move || db::list_scheduled_tasks(&core.db)).await;
             let _ = this.update(cx, |this, cx| {
                 this.tasks = list.unwrap_or_default();
                 cx.notify();
@@ -86,9 +86,9 @@ impl WorkflowStore {
         description: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<WorkflowRecord, String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let wf = blocking(move || db::create_workflow(&ctx.db, &name, &description)).await?;
+            let wf = blocking(move || db::create_workflow(&core.db, &name, &description)).await?;
             let _ = this.update(cx, |this, cx| this.reload_workflows(cx));
             Ok(wf)
         })
@@ -99,9 +99,9 @@ impl WorkflowStore {
         wf: WorkflowRecord,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            blocking(move || db::update_workflow(&ctx.db, &wf)).await?;
+            blocking(move || db::update_workflow(&core.db, &wf)).await?;
             let _ = this.update(cx, |this, cx| this.reload_workflows(cx));
             Ok(())
         })
@@ -112,9 +112,9 @@ impl WorkflowStore {
         id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            blocking(move || db::delete_workflow(&ctx.db, &id)).await?;
+            blocking(move || db::delete_workflow(&core.db, &id)).await?;
             let _ = this.update(cx, |this, cx| this.reload_workflows(cx));
             Ok(())
         })
@@ -126,14 +126,14 @@ impl WorkflowStore {
         name_suffix: &str,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let name = format!("{} {}", wf.name, name_suffix);
         let description = wf.description.clone();
         let nodes = stringify_nodes_payload(&wf.nodes, wf.settings);
         let connections = serde_json::to_string(&wf.connections).unwrap_or_else(|_| "[]".into());
         cx.spawn(async move |this, cx| {
             blocking(move || {
-                db::save_template(&ctx.db, &name, &description, &nodes, &connections).map(|_| ())
+                db::save_template(&core.db, &name, &description, &nodes, &connections).map(|_| ())
             })
             .await?;
             let _ = this.update(cx, |this, cx| this.reload_templates(cx));
@@ -147,7 +147,7 @@ impl WorkflowStore {
         template: WorkflowTemplate,
         cx: &mut Context<Self>,
     ) -> Task<Result<WorkflowRecord, String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
             let payload = parse_nodes_payload(&template.nodes)?;
             let connections: Vec<Connection> =
@@ -158,12 +158,12 @@ impl WorkflowStore {
                 })
                 .map_err(|e| e.to_string())?;
             let record = blocking(move || {
-                let mut wf = db::create_workflow(&ctx.db, &template.name, &template.description)?;
+                let mut wf = db::create_workflow(&core.db, &template.name, &template.description)?;
                 wf.nodes = payload.nodes;
                 wf.connections = connections;
                 wf.settings = payload.settings;
                 wf.status = WorkflowStatus::Draft;
-                db::update_workflow(&ctx.db, &wf)?;
+                db::update_workflow(&core.db, &wf)?;
                 wf.status = WorkflowStatus::Ready;
                 Ok(wf)
             })
@@ -178,9 +178,9 @@ impl WorkflowStore {
         id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            blocking(move || db::delete_template(&ctx.db, &id)).await?;
+            blocking(move || db::delete_template(&core.db, &id)).await?;
             let _ = this.update(cx, |this, cx| this.reload_templates(cx));
             Ok(())
         })
@@ -193,10 +193,10 @@ impl WorkflowStore {
         workflow_id: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
             blocking(move || {
-                db::add_scheduled_task(&ctx.db, &name, &rule, &workflow_id).map(|_| ())
+                db::add_scheduled_task(&core.db, &name, &rule, &workflow_id).map(|_| ())
             })
             .await?;
             let _ = this.update(cx, |this, cx| this.reload_tasks(cx));
@@ -211,10 +211,17 @@ impl WorkflowStore {
         cx: &mut Context<Self>,
     ) -> Option<Task<Result<(), String>>> {
         let t = self.tasks.iter().find(|t| t.id == id)?.clone();
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         Some(cx.spawn(async move |this, cx| {
             blocking(move || {
-                db::update_scheduled_task(&ctx.db, &t.id, &t.name, &t.cron, &t.workflow_id, enabled)
+                db::update_scheduled_task(
+                    &core.db,
+                    &t.id,
+                    &t.name,
+                    &t.cron,
+                    &t.workflow_id,
+                    enabled,
+                )
             })
             .await?;
             let _ = this.update(cx, |this, cx| this.reload_tasks(cx));
@@ -223,9 +230,9 @@ impl WorkflowStore {
     }
 
     pub fn delete_task(&mut self, id: String, cx: &mut Context<Self>) -> Task<Result<(), String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            blocking(move || db::delete_scheduled_task(&ctx.db, &id)).await?;
+            blocking(move || db::delete_scheduled_task(&core.db, &id)).await?;
             let _ = this.update(cx, |this, cx| this.reload_tasks(cx));
             Ok(())
         })

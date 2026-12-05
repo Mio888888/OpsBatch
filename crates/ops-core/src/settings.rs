@@ -21,7 +21,7 @@ pub struct FontFamilyInfo {
     pub styles: Vec<String>,
 }
 pub async fn list_danger_rules(db: &Database) -> Result<Vec<DangerRule>, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
+    let mut conn = db.pool.get().map_err(|e| e.to_string())?;
     let mut stmt = conn.prepare(
         "SELECT id, name, pattern, enabled, is_builtin FROM danger_rules ORDER BY is_builtin DESC, name"
     ).map_err(|e| e.to_string())?;
@@ -38,49 +38,73 @@ pub async fn list_danger_rules(db: &Database) -> Result<Vec<DangerRule>, String>
         .map_err(|e| e.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())?;
+    drop(stmt);
 
+    let rm_flags = r"(?:--?[a-zA-Z0-9_-]+\s+)*(?:-[a-zA-Z]*[rR][a-zA-Z]*f[a-zA-Z]*|-[a-zA-Z]*f[a-zA-Z]*[rR][a-zA-Z]*|(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*f[a-zA-Z]*|--force)|(?:-[a-zA-Z]*f[a-zA-Z]*|--force)(?:\s+--?[a-zA-Z0-9_-]+)*\s+(?:-[a-zA-Z]*[rR][a-zA-Z]*|--recursive))(?:\s+--?[a-zA-Z0-9_-]+)*";
+    let rm_danger_prefix =
+        format!(r"(?:^|[\s;|&(])(?:sudo\s+)?(?:/usr/bin/|/bin/)?rm\s+{rm_flags}\s+['\x22]?");
     let builtin = vec![
-        ("rm -rf /", "rm\\s+-rf\\s+/"),
-        ("rm -rf ~", "rm\\s+-rf\\s+~"),
-        ("rm -rf (危险路径)", "rm\\s+-rf\\s+[/.*~]"),
-        ("fork bomb", ":\\(\\)\\{\\s*:\\|:\\&\\s*\\}\\s*;"),
-        ("dd overwrite", "dd\\s+if="),
-        ("mkfs", "mkfs\\."),
-        ("/dev/sda redirect", ">\\s*/dev/sda"),
-        ("chmod 777 /", "chmod\\s+-R\\s+777\\s+/"),
-        ("chown /", "chown\\s+-R\\s+\\w+\\s+/"),
-        ("shutdown", "shutdown\\s+"),
-        ("reboot", "reboot\\b"),
-        ("init 0/6", "init\\s+[06]\\b"),
-        ("drop database", "(?:DROP|drop)\\s+(?:DATABASE|database|SCHEMA|schema)"),
-        ("truncate table", "(?:TRUNCATE|truncate)\\s+(?:TABLE|table)?\\s*\\w"),
-        ("systemctl stop critical", "systemctl\\s+(?:stop|disable|mask)\\s+(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\\b"),
-        ("iptables flush", "iptables\\s+-F"),
-        ("rm -rf var/log", "rm\\s+-rf\\s+/var/log"),
-        ("wipefs", "wipefs\\s+-a"),
-        ("> /etc/passwd", ">\\s*/etc/passwd"),
-        ("mv /* /dev/null", "mv\\s+/\\S*\\s+/dev/null"),
+        ("rm -rf /", format!(r"{rm_danger_prefix}/"), r"rm\s+-rf\s+/"),
+        ("rm -rf ~", format!(r"{rm_danger_prefix}~"), r"rm\s+-rf\s+~"),
+        ("rm -rf (危险路径)", format!(r"{rm_danger_prefix}[/.*~]"), r"rm\s+-rf\s+[/.*~]"),
+        ("fork bomb", r":\(\)\{\s*:\|:\&\s*\}\s*;".to_string(), r":\(\)\{\s*:\|:\&\s*\}\s*;"),
+        ("dd overwrite", r"\bdd\s+(?:[^\n;|&]*\s)?(?:if=|of=/dev/)".to_string(), r"dd\s+if="),
+        ("mkfs", r"\bmkfs(?:\.|\s+-t\s+)".to_string(), r"mkfs\."),
+        ("/dev/sda redirect", r"(?:>|tee\s+(?:-a\s+)?)\s*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z]|xvd[a-z])".to_string(), r">\s*/dev/sda"),
+        ("chmod 777 /", r"\bchmod\s+(?:-R\s+0?777|0?777\s+-R|-R\s+a\+rwx)\s+/".to_string(), r"chmod\s+-R\s+777\s+/"),
+        ("chown /", r"\bchown\s+-R\s+[\w.:-]+\s+/".to_string(), r"chown\s+-R\s+\w+\s+/"),
+        ("shutdown", r"\bshutdown\s+".to_string(), r"shutdown\s+"),
+        ("reboot", r"\breboot\b".to_string(), r"reboot\b"),
+        ("init 0/6", r"\binit\s+[06]\b".to_string(), r"init\s+[06]\b"),
+        ("drop database", r"(?:DROP|drop)\s+(?:DATABASE|database|SCHEMA|schema)".to_string(), r"(?:DROP|drop)\s+(?:DATABASE|database|SCHEMA|schema)"),
+        ("truncate table", r"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w".to_string(), r"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w"),
+        ("systemctl stop critical", r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:--now\s+)?(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b".to_string(), r"systemctl\s+(?:stop|disable|mask)\s+(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b"),
+        ("iptables flush", r"\b(?:iptables\s+(?:-F|--flush)|nft\s+flush\s+ruleset)".to_string(), r"iptables\s+-F"),
+        ("rm -rf var/log", format!(r"(?:^|[\s;|&(])(?:sudo\s+)?(?:/usr/bin/|/bin/)?rm\s+{rm_flags}\s+/var/log"), r"rm\s+-rf\s+/var/log"),
+        ("wipefs", r"\bwipefs\s+-a".to_string(), r"wipefs\s+-a"),
+        ("> /etc/passwd", r"(?:>|tee\s+(?:-a\s+)?)\s*/etc/passwd".to_string(), r">\s*/etc/passwd"),
+        ("mv /* /dev/null", r"\bmv\s+/\S*\s+/dev/null".to_string(), r"mv\s+/\S*\s+/dev/null"),
     ];
 
-    let existing_names: Vec<String> = rules
+    let mut rules = rules;
+    let mut updates: Vec<(usize, &str)> = Vec::new();
+    for (idx, rule) in rules.iter_mut().enumerate() {
+        if !rule.is_builtin {
+            continue;
+        }
+        if let Some((_, hardened, legacy)) = builtin.iter().find(|(name, _, _)| *name == rule.name)
+        {
+            if rule.pattern == *legacy && rule.pattern != *hardened {
+                rule.pattern = hardened.clone();
+                updates.push((idx, hardened.as_str()));
+            }
+        }
+    }
+
+    let missing: Vec<(&str, &str)> = builtin
         .iter()
-        .filter(|r| r.is_builtin)
-        .map(|r| r.name.clone())
+        .filter(|(name, _, _)| !rules.iter().any(|r| r.is_builtin && r.name == *name))
+        .map(|(name, pattern, _)| (*name, pattern.as_str()))
         .collect();
 
-    let missing: Vec<_> = builtin
-        .into_iter()
-        .filter(|(name, _)| !existing_names.iter().any(|n| n == *name))
-        .collect();
-
-    if !missing.is_empty() {
+    if !missing.is_empty() || !updates.is_empty() {
+        // 使用单次事务合并所有内置规则同步更新与补插，减少 SQLite fsync 次数。
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        for &(idx, hardened) in &updates {
+            let _ = tx.execute(
+                "UPDATE danger_rules SET pattern = ?1 WHERE id = ?2",
+                params![hardened, &rules[idx].id],
+            );
+        }
         for (name, pattern) in &missing {
             let id = uuid::Uuid::new_v4().to_string();
-            conn.execute(
+            let _ = tx.execute(
                 "INSERT INTO danger_rules (id, name, pattern, enabled, is_builtin) VALUES (?1, ?2, ?3, 1, 1)",
                 params![id, name, pattern],
-            ).ok();
+            );
         }
+        tx.commit().map_err(|e| e.to_string())?;
+
         let mut stmt2 = conn.prepare(
             "SELECT id, name, pattern, enabled, is_builtin FROM danger_rules ORDER BY is_builtin DESC, name"
         ).map_err(|e| e.to_string())?;
@@ -154,22 +178,27 @@ pub async fn save_general_settings(
     db: &Database,
     settings: HashMap<String, String>,
 ) -> Result<(), String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
+    let mut conn = db.pool.get().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
     for (key, value) in &settings {
-        conn.execute(
+        tx.execute(
             "INSERT INTO general_settings (key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=?2",
             params![key, value],
         ).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    tx.commit().map_err(|e| e.to_string())
 }
 pub async fn list_system_font_families() -> Result<Vec<FontFamilyInfo>, String> {
-    let mut families: HashMap<String, BTreeSet<String>> = HashMap::new();
-    collect_platform_font_families(&mut families);
-    for dir in font_search_dirs() {
-        collect_font_files(&dir, &mut families);
-    }
-    Ok(font_family_infos(families))
+    tokio::task::spawn_blocking(|| {
+        let mut families: HashMap<String, BTreeSet<String>> = HashMap::new();
+        collect_platform_font_families(&mut families);
+        for dir in font_search_dirs() {
+            collect_font_files(&dir, &mut families);
+        }
+        font_family_infos(families)
+    })
+    .await
+    .map_err(|e| format!("font scan task failed: {e}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -480,9 +509,43 @@ fn font_style_rank(style: &str) -> u8 {
     }
 }
 pub async fn export_database_backup(core: &crate::Core, destination: String) -> Result<(), String> {
-    let source = core.data_dir().join("opsbatch.db");
-    std::fs::copy(&source, &destination).map_err(|e| e.to_string())?;
-    Ok(())
+    let pool = core.db.pool.clone();
+    tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let dest_path = PathBuf::from(&destination);
+        if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp_name = format!(
+            ".{}.backup.{}.{}",
+            dest_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("opsbatch.db"),
+            std::process::id(),
+            uuid::Uuid::new_v4()
+        );
+        let tmp_path = dest_path.with_file_name(tmp_name);
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let vacuum_res = conn.execute(
+            "VACUUM INTO ?1",
+            params![tmp_path.to_string_lossy().as_ref()],
+        );
+        if let Err(e) = vacuum_res {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(e.to_string());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| format!("database backup task failed: {e}"))?
+}
+
+pub fn minimize_to_tray_from_map(map: &HashMap<String, String>) -> bool {
+    map.get("minimizeToTray").is_none_or(|v| v != "false")
 }
 
 /// `minimizeToTray` (default true): closing the main window keeps the app alive in the tray. Sync on purpose — it is

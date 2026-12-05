@@ -422,7 +422,8 @@ fn the_ai_preferences_wait_for_the_vault(cx: &mut TestAppContext) {
     // a store created while the vault is locked reads nothing (it would see blank keys and could erase them)
     let store = cx.update(|cx| cx.new(opsbatch_app::ai::prefs_store::PrefsStore::new));
     cx.run_until_parked();
-    std::thread::sleep(std::time::Duration::from_millis(200));
+    ops_core::rt::block_on(tokio::task::yield_now());
+    cx.run_until_parked();
     assert!(!store.read_with(cx, |s, _| s.loaded()));
     cx.update(|cx| store.update(cx, |s, cx| s.update(cx, |p| p.max_iterations = 5)));
     assert!(
@@ -480,4 +481,65 @@ fn the_keyboard_unlocks_and_the_button_works(cx: &mut TestAppContext) {
         w.click("vault-unlock", cx);
     });
     wait_until(cx, "unlocked by the button", |_| fake.is_unlocked());
+}
+
+#[cfg(feature = "real-vault")]
+#[test]
+fn system_vault_isolates_directories_and_real_vault_roundtrips_secrets() {
+    use ops_core::keychain as k;
+    use ops_core::Core;
+
+    let _s = serial();
+    k::lock_local_vault();
+    let core1 = Core::open_temp("real-vault-a").unwrap();
+    let dir1 = core1.data_dir().to_path_buf();
+    let sys = vault::SystemVault;
+    assert!(!sys.is_unlocked());
+    assert!(matches!(
+        k::get_api_key("openai"),
+        Err(k::SecretError::Locked)
+    ));
+    assert!(k::is_locked_error_message(
+        &k::SecretError::Locked.to_string()
+    ));
+
+    let service = k::system_keychain_service();
+    if service != "com.opsbatch.app" {
+        // Throw-away keychain service is configured: test unlock, secret storage and cleanup.
+        let _ = k::verification::delete_system_master_key();
+        k::unlock_local_vault(Some("vault-test-passphrase-1".into())).unwrap();
+        assert!(sys.is_unlocked());
+        k::store_api_key("openai", "sk-real-vault-check").unwrap();
+        assert_eq!(k::get_api_key("openai").unwrap(), "sk-real-vault-check");
+        assert!(dir1.join("opsbatch-secrets.vault.json").exists());
+
+        // Opening a second temp core switches LOCAL_VAULT_DIR cleanly.
+        k::lock_local_vault();
+        let core2 = Core::open_temp("real-vault-b").unwrap();
+        let dir2 = core2.data_dir().to_path_buf();
+        assert!(!sys.is_unlocked());
+        k::unlock_local_vault(None).unwrap();
+        assert!(matches!(
+            k::get_api_key("openai"),
+            Err(k::SecretError::Missing)
+        ));
+        k::store_api_key("openai", "sk-dir2-only").unwrap();
+        assert!(dir2.join("opsbatch-secrets.vault.json").exists());
+
+        // Re-opening core1 still decrypts dir1's separate secret store.
+        Core::open(&dir1).unwrap();
+        assert_eq!(k::get_api_key("openai").unwrap(), "sk-real-vault-check");
+        k::delete_api_key("openai").unwrap();
+
+        k::lock_local_vault();
+        let _ = k::verification::delete_system_master_key();
+        let _ = std::fs::remove_dir_all(&dir2);
+    } else {
+        // Never touch the user's real default service (`com.opsbatch.app`); switch temp dir safely.
+        let core2 = Core::open_temp("real-vault-b").unwrap();
+        assert_ne!(dir1, core2.data_dir());
+        assert!(!sys.is_unlocked());
+        let _ = std::fs::remove_dir_all(core2.data_dir());
+    }
+    let _ = std::fs::remove_dir_all(&dir1);
 }

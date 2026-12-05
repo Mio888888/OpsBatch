@@ -13,6 +13,7 @@ use tokio::io::{
 
 use crate::auth::{
     ard_client_response_with_key, ard_key_event_block, vnc_auth_response, ArdServerHello,
+    MAX_DH_KEY_BYTES, MIN_DH_KEY_BYTES,
 };
 
 pub const SEC_NONE: u8 = 1;
@@ -26,16 +27,17 @@ pub struct Options {
     pub shared: bool,
 }
 
-/// Pick one of the server's offered types from what the user filled in. A username asks for Apple ARD (account name +
-/// password) when the server offers it; a password alone is classic VNC auth and never falls back to ARD, which would
-/// send an empty account name and fail. Without a password only servers without authentication can be used.
+/// 根据用户填写的凭据严格选择认证模式，禁止从认证模式静默降级到 `None` 或更弱认证模式：
+/// - 填写了用户名+密码 -> 仅接受 Apple ARD（绝不静默降级到 VNC 密码或无认证）；
+/// - 仅填写了密码 -> 仅接受 VNC 密码认证（绝不静默降级到无认证）；
+/// - 未填写密码 -> 仅接受无认证（None）。
 pub fn choose_security(offered: &[u8], has_username: bool, has_password: bool) -> Option<u8> {
-    let order: &[u8] = match (has_username, has_password) {
-        (true, true) => &[SEC_ARD, SEC_VNC, SEC_NONE],
-        (false, true) => &[SEC_VNC, SEC_NONE],
+    let allowed: &[u8] = match (has_username, has_password) {
+        (true, true) => &[SEC_ARD],
+        (false, true) => &[SEC_VNC],
         (_, false) => &[SEC_NONE],
     };
-    order.iter().copied().find(|t| offered.contains(t))
+    allowed.iter().copied().find(|t| offered.contains(t))
 }
 
 /// Why [`choose_security`] found nothing, in terms of what to fill in.
@@ -45,6 +47,21 @@ pub fn no_usable_security(
     has_username: bool,
     has_password: bool,
 ) -> String {
+    if has_username && has_password && !offered.contains(&SEC_ARD) {
+        return format!(
+            "服务器 {server_version} 未提供 Apple ARD 认证(提供 {offered:?})，为防止认证降级已拒绝连接；如需使用普通 VNC 密码认证，请清空「VNC 用户名」后重试"
+        );
+    }
+    if has_password
+        && !has_username
+        && offered.contains(&SEC_NONE)
+        && !offered.contains(&SEC_VNC)
+        && !offered.contains(&SEC_ARD)
+    {
+        return format!(
+            "服务器 {server_version} 仅提供无认证模式(提供 {offered:?})，已配置密码时拒绝静默降级为无认证连接"
+        );
+    }
     let ard_only =
         offered.contains(&SEC_ARD) && !offered.contains(&SEC_VNC) && !offered.contains(&SEC_NONE);
     if ard_only && !has_username {
@@ -127,10 +144,19 @@ pub struct RfbInfo {
 /// socket costs a system call each, so they go through a buffer.
 const READ_BUFFER: usize = 128 * 1024;
 
+/// 单次 ZRLE 复用缓冲保留容量上限（4 MiB），超过该峰值后收缩以防长期常驻内存。
+const MAX_RETAINED_ZRLE_BUFFER: usize = 4 * 1024 * 1024;
+
 pub struct RfbReader<R> {
     stream: BufReader<R>,
     pub fb: Framebuffer,
     zrle: Decompress,
+    /// 跨矩形复用的 ZRLE 压缩输入缓冲
+    zrle_comp: Vec<u8>,
+    /// 跨矩形复用的 ZRLE 解压输出缓冲
+    zrle_out: Vec<u8>,
+    /// 跨矩形复用的 64x64 tile 像素暂存区
+    zrle_tile: Vec<[u8; 4]>,
     /// 是否连接至 Apple Screen Sharing (`RFB 003.889`) 服务端，以解析 Apple 私有服务端消息。
     apple: bool,
     /// Called as soon as a FramebufferUpdate starts arriving, before its rectangles are read and decoded.
@@ -330,7 +356,8 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         if t == 0 {
             bail!("server refused: {}", read_reason(&mut s).await?);
         }
-        (t as u8, vec![t as u8])
+        let sec = u8::try_from(t).map_err(|_| anyhow!("unsupported RFB 3.3 security type {t}"))?;
+        (sec, vec![sec])
     } else {
         let n = read_u8(&mut s).await.with_context(|| {
             format!("握手第 2 步: 读取安全类型时连接被对端关闭(服务器 {server_version})")
@@ -353,12 +380,12 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         s.write_all(&[chosen]).await?;
         (chosen, types)
     };
-    // An RFB 3.3 server picks the type itself; ARD with an empty account name can only fail, so stop before sending it.
-    if sec == SEC_ARD && username.is_empty() {
+    // RFB 3.3 服务端单方面指定安全类型时，同样必须满足本地凭据策略，严禁静默降级到 None/更弱模式。
+    if choose_security(&[sec], !username.is_empty(), has_pw) != Some(sec) {
         bail!(no_usable_security(
             &server_version,
-            &[SEC_ARD],
-            false,
+            &[sec],
+            !username.is_empty(),
             has_pw
         ));
     }
@@ -383,7 +410,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         SEC_ARD => {
             let generator = s.read_u16().await.with_context(auth_stage)?;
             let key_len = s.read_u16().await.with_context(auth_stage)? as usize;
-            if key_len == 0 || key_len > 1024 {
+            if !(MIN_DH_KEY_BYTES..=MAX_DH_KEY_BYTES).contains(&key_len) {
                 bail!("bad ARD key length {key_len}");
             }
             let mut prime = vec![0; key_len];
@@ -439,9 +466,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         )
     };
     let init_byte = if apple { 0xc1 } else { opts.shared as u8 };
-    s.write_all(&[init_byte])
-        .await
-        .with_context(init_stage)?;
+    s.write_all(&[init_byte]).await.with_context(init_stage)?;
     let width = s.read_u16().await.with_context(init_stage)?;
     let height = s.read_u16().await.with_context(init_stage)?;
     let mut _pf = [0u8; 16];
@@ -455,19 +480,22 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         s.read_exact(&mut b).await.with_context(init_stage)?;
         b
     };
-    let (name, ard_flags, apple_pasteboard) = if apple && name_bytes.len() >= 22 && name_bytes[0] == 0 {
-        let flags = u32::from_be_bytes([name_bytes[2], name_bytes[3], name_bytes[4], name_bytes[5]]);
-        let commands = &name_bytes[6..22];
-        let has_pasteboard =
-            (commands[(APPLE_MSG_PACKED_SCRAP as usize) >> 3] & (0x80 >> (APPLE_MSG_PACKED_SCRAP & 7))) != 0;
-        let tail = match name_bytes.iter().rposition(|&b| b == 0) {
-            Some(pos) => &name_bytes[pos + 1..],
-            None => &name_bytes[..],
+    let (name, ard_flags, apple_pasteboard) =
+        if apple && name_bytes.len() >= 22 && name_bytes[0] == 0 {
+            let flags =
+                u32::from_be_bytes([name_bytes[2], name_bytes[3], name_bytes[4], name_bytes[5]]);
+            let commands = &name_bytes[6..22];
+            let has_pasteboard = (commands[(APPLE_MSG_PACKED_SCRAP as usize) >> 3]
+                & (0x80 >> (APPLE_MSG_PACKED_SCRAP & 7)))
+                != 0;
+            let tail = match name_bytes.iter().rposition(|&b| b == 0) {
+                Some(pos) => &name_bytes[pos + 1..],
+                None => &name_bytes[..],
+            };
+            (decode_text_bytes(tail), flags, has_pasteboard)
+        } else {
+            (decode_text_bytes(&name_bytes), 0, apple)
         };
-        (decode_text_bytes(tail), flags, has_pasteboard)
-    } else {
-        (decode_text_bytes(&name_bytes), 0, apple)
-    };
 
     if apple && (ard_flags & 0x04) != 0 {
         ard_session_select(&mut s)
@@ -507,6 +535,9 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
             stream: BufReader::with_capacity(READ_BUFFER, r),
             fb: Framebuffer::new(width, height),
             zrle: Decompress::new(true),
+            zrle_comp: Vec::new(),
+            zrle_out: Vec::new(),
+            zrle_tile: vec![[0u8; 4]; 64 * 64],
             apple,
             update_started: None,
         },
@@ -778,11 +809,8 @@ pub fn decode_apple_packed_text(
         scrap.reserve(uncompressed_size - scrap.len());
         let prev_in = decomp.total_in();
         let prev_out = scrap.len();
-        let status = decomp.decompress_vec(
-            &compressed[consumed..],
-            &mut scrap,
-            FlushDecompress::Sync,
-        )?;
+        let status =
+            decomp.decompress_vec(&compressed[consumed..], &mut scrap, FlushDecompress::Sync)?;
         consumed += (decomp.total_in() - prev_in) as usize;
         if scrap.len() >= uncompressed_size {
             break;
@@ -821,14 +849,12 @@ fn read_counted_utf8<'a>(buf: &'a [u8], pos: &mut usize) -> Result<&'a str> {
 fn decode_apple_flavor(data: &[u8], typ: &str) -> Option<String> {
     match typ {
         "public.utf16-plain-text" => {
-            let (slice, big) = if data.len() >= 2
-                && (data[0] == 0xfe || data[0] == 0xff)
-                && data[0] != data[1]
-            {
-                (&data[2..], data[0] == 0xfe)
-            } else {
-                (data, true)
-            };
+            let (slice, big) =
+                if data.len() >= 2 && (data[0] == 0xfe || data[0] == 0xff) && data[0] != data[1] {
+                    (&data[2..], data[0] == 0xfe)
+                } else {
+                    (data, true)
+                };
             let decode_units = |bytes: &[u8], is_be: bool| -> Option<String> {
                 let units: Vec<u16> = bytes
                     .as_chunks::<2>()
@@ -930,8 +956,7 @@ impl<R: AsyncRead + Unpin> RfbReader<R> {
                         let mut compressed = vec![0; compressed_len];
                         self.stream.read_exact(&mut compressed).await?;
                         // 忽略损坏或非文本富剪贴板负载，保证远程桌面显示会话不中断。
-                        if let Ok(Some(text)) =
-                            decode_apple_packed_text(&compressed, uncompressed)
+                        if let Ok(Some(text)) = decode_apple_packed_text(&compressed, uncompressed)
                         {
                             return Ok(ServerEvent::CutText(text));
                         }
@@ -1180,31 +1205,71 @@ impl<R: AsyncRead + Unpin> RfbReader<R> {
         if len > 64 << 20 {
             bail!("ZRLE payload too large");
         }
-        let mut comp = vec![0; len];
-        self.stream.read_exact(&mut comp).await?;
-        // One persistent zlib stream for the whole connection. Output bound: 64x64 tiles, <= 4 bytes/px worst case + headers.
-        let tiles = (r.w as usize).div_ceil(64) * (r.h as usize).div_ceil(64);
-        let cap = r.w as usize * r.h as usize * 4 + tiles * 8 + 64;
-        let mut out = Vec::with_capacity(cap);
+        self.zrle_comp.resize(len, 0);
+        self.stream.read_exact(&mut self.zrle_comp).await?;
+        // 整条连接复用同一个 zlib 解压流，并对单矩形解压输出严格设限，阻断 zlib 炸弹引发 OOM。
+        let tiles = (r.w as usize)
+            .div_ceil(64)
+            .checked_mul((r.h as usize).div_ceil(64))
+            .ok_or_else(|| anyhow!("ZRLE tile count overflow"))?;
+        let px_bytes = (r.w as usize)
+            .checked_mul(r.h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| anyhow!("ZRLE rect dimensions overflow"))?;
+        let max_out = px_bytes
+            .saturating_add(tiles.saturating_mul(8))
+            .saturating_add(64)
+            .min(64 << 20);
+        self.zrle_out.clear();
         let before_in = self.zrle.total_in();
-        while (self.zrle.total_in() - before_in) < comp.len() as u64 {
+        while (self.zrle.total_in() - before_in) < self.zrle_comp.len() as u64 {
             let consumed = (self.zrle.total_in() - before_in) as usize;
-            if out.capacity() - out.len() < 4096 {
-                out.reserve(cap);
+            let out_before = self.zrle_out.len();
+            if out_before > max_out {
+                self.zrle_out.clear();
+                bail!("ZRLE decompressed payload exceeds limit");
             }
-            let out_before = out.len();
-            self.zrle
-                .decompress_vec(&comp[consumed..], &mut out, FlushDecompress::Sync)
-                .map_err(|e| anyhow!("zlib: {e}"))?;
-            if (self.zrle.total_in() - before_in) as usize == consumed && out.len() == out_before {
+            let step = (max_out + 1 - out_before).min(64 * 1024);
+            self.zrle_out.resize(out_before + step, 0);
+            let before_total_out = self.zrle.total_out();
+            let decomp_res = self.zrle.decompress(
+                &self.zrle_comp[consumed..],
+                &mut self.zrle_out[out_before..],
+                FlushDecompress::Sync,
+            );
+            let written = (self.zrle.total_out() - before_total_out) as usize;
+            self.zrle_out.truncate(out_before + written);
+            if let Err(e) = decomp_res {
+                self.zrle_out.clear();
+                bail!("zlib: {e}");
+            }
+            if self.zrle_out.len() > max_out {
+                self.zrle_out.clear();
+                bail!("ZRLE decompressed payload exceeds limit");
+            }
+            if (self.zrle.total_in() - before_in) as usize == consumed && written == 0 {
                 bail!("ZRLE stream made no progress");
             }
         }
-        decode_zrle_tiles(&out, r, &mut self.fb)
+        let result = decode_zrle_tiles(&self.zrle_out, r, &mut self.fb, &mut self.zrle_tile);
+        if self.zrle_comp.capacity() > MAX_RETAINED_ZRLE_BUFFER {
+            self.zrle_comp.clear();
+            self.zrle_comp.shrink_to(MAX_RETAINED_ZRLE_BUFFER);
+        }
+        if self.zrle_out.capacity() > MAX_RETAINED_ZRLE_BUFFER {
+            self.zrle_out.clear();
+            self.zrle_out.shrink_to(MAX_RETAINED_ZRLE_BUFFER);
+        }
+        result
     }
 }
 
-fn decode_zrle_tiles(data: &[u8], r: Rect, fb: &mut Framebuffer) -> Result<()> {
+fn decode_zrle_tiles(
+    data: &[u8],
+    r: Rect,
+    fb: &mut Framebuffer,
+    scratch: &mut [[u8; 4]],
+) -> Result<()> {
     let mut p = 0usize;
     let need = |p: usize, n: usize| -> Result<()> {
         if p + n > data.len() {
@@ -1215,7 +1280,8 @@ fn decode_zrle_tiles(data: &[u8], r: Rect, fb: &mut Framebuffer) -> Result<()> {
     };
     let cpix = |d: &[u8]| -> [u8; 4] { [d[0], d[1], d[2], 255] }; // CPIXEL = B,G,R (3 bytes) for our format
     let stride = fb.width as usize * 4;
-    let mut scratch = vec![[0u8; 4]; 64 * 64];
+    // 栈上固定调色板（ZRLE 调色板上限 127），避免每个 tile 堆分配 Vec。
+    let mut pal = [[0u8; 4]; 128];
     let mut ty = 0u16;
     while ty < r.h {
         let th = (r.h - ty).min(64) as usize;
@@ -1244,9 +1310,10 @@ fn decode_zrle_tiles(data: &[u8], r: Rect, fb: &mut Framebuffer) -> Result<()> {
                 }
                 (false, 2..=16) => {
                     need(p, pal_size * 3)?;
-                    let pal: Vec<[u8; 4]> =
-                        (0..pal_size).map(|i| cpix(&data[p + i * 3..])).collect();
-                    p += pal_size * 3;
+                    for entry in pal.iter_mut().take(pal_size) {
+                        *entry = cpix(&data[p..]);
+                        p += 3;
+                    }
                     let bits = match pal_size {
                         2 => 1,
                         3..=4 => 2,
@@ -1260,8 +1327,10 @@ fn decode_zrle_tiles(data: &[u8], r: Rect, fb: &mut Framebuffer) -> Result<()> {
                             let byte = data[p + y * row_bytes + bit / 8];
                             let idx =
                                 ((byte >> (8 - bits - (bit % 8))) & ((1 << bits) - 1)) as usize;
-                            pixels[y * tw + x] =
-                                *pal.get(idx).ok_or_else(|| anyhow!("bad palette index"))?;
+                            if idx >= pal_size {
+                                bail!("bad palette index");
+                            }
+                            pixels[y * tw + x] = pal[idx];
                         }
                     }
                     p += row_bytes * th;
@@ -1282,16 +1351,20 @@ fn decode_zrle_tiles(data: &[u8], r: Rect, fb: &mut Framebuffer) -> Result<()> {
                 }
                 (true, 2..=127) => {
                     need(p, pal_size * 3)?;
-                    let pal: Vec<[u8; 4]> =
-                        (0..pal_size).map(|i| cpix(&data[p + i * 3..])).collect();
-                    p += pal_size * 3;
+                    for entry in pal.iter_mut().take(pal_size) {
+                        *entry = cpix(&data[p..]);
+                        p += 3;
+                    }
                     let mut i = 0;
                     while i < pixels.len() {
                         need(p, 1)?;
                         let b = data[p];
                         p += 1;
                         let idx = (b & 0x7f) as usize;
-                        let c = *pal.get(idx).ok_or_else(|| anyhow!("bad palette index"))?;
+                        if idx >= pal_size {
+                            bail!("bad palette index");
+                        }
+                        let c = pal[idx];
                         let run = if b & 0x80 != 0 {
                             read_run(data, &mut p)?
                         } else {

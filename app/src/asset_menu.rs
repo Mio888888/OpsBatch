@@ -4,10 +4,12 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::menu::{PopupMenu, PopupMenuItem};
 use gpui_kit::component::{Icon, WindowExt as _};
 use gpui_kit::*;
+use ops_cloud::{HostCloudLinkInfo, InstanceAction};
 use ops_i18n::t;
 use ops_ssh::hosts::Host;
 
 use crate::asset_tree::{group_choices, HostKind, DEFAULT_GROUP_ID};
+use crate::cloud::actions::{open_snapshot_dialog_for_host_async, request_host_link_action_async};
 use crate::group_dialog::{GroupDialog, GroupDialogMode};
 use crate::host_dialog::HostDialog;
 use crate::stores::assets::AssetsStore;
@@ -124,6 +126,75 @@ pub fn move_host(
     }
 }
 
+/// 解析主机关联的云实例信息：侧边栏面板存活时只读缓存绝不阻塞 UI 线程，仅在无面板上下文时回退查库。
+pub fn resolve_host_cloud_link(
+    env: &MenuEnv,
+    host_id: &str,
+    cx: &App,
+) -> Option<HostCloudLinkInfo> {
+    if let Some(panel) = env.panel.upgrade() {
+        return panel.read(cx).cloud_link(host_id).cloned();
+    }
+    cx.try_global::<crate::services::Services>().and_then(|s| {
+        ops_cloud::service::get_host_cloud_link(&s.core.db, host_id)
+            .ok()
+            .flatten()
+    })
+}
+
+fn build_cloud_actions_submenu(link: HostCloudLinkInfo, menu: PopupMenu) -> PopupMenu {
+    let disabled = link.read_only || link.gone;
+    let mut sub = menu;
+    if link.read_only {
+        sub = sub
+            .item(PopupMenuItem::label(t!("cloud.action.readOnlyDisabledTip")))
+            .separator();
+    } else if link.gone {
+        sub = sub
+            .item(PopupMenuItem::label(t!("cloud.action.goneDisabledTip")))
+            .separator();
+    }
+
+    for (action, label, icon) in [
+        (
+            InstanceAction::Start,
+            t!("cloud.action.start"),
+            IconName::Play,
+        ),
+        (
+            InstanceAction::Stop,
+            t!("cloud.action.stop"),
+            IconName::Square,
+        ),
+        (
+            InstanceAction::Reboot,
+            t!("cloud.action.reboot"),
+            IconName::RotateCw,
+        ),
+    ] {
+        let host_id = link.host_id.clone();
+        sub = sub.item(
+            PopupMenuItem::new(label)
+                .icon(Icon::new(icon))
+                .disabled(disabled)
+                .on_click(move |_, window, cx| {
+                    request_host_link_action_async(host_id.clone(), action, window, cx);
+                }),
+        );
+    }
+
+    let snap_disabled = disabled || !link.provider.capabilities().snapshots;
+    let snap_host_id = link.host_id;
+    sub.separator().item(
+        PopupMenuItem::new(t!("cloud.storage.takeSnapshot"))
+            .icon(Icon::new(IconName::Camera))
+            .disabled(snap_disabled)
+            .on_click(move |_, window, cx| {
+                open_snapshot_dialog_for_host_async(snap_host_id.clone(), window, cx);
+            }),
+    )
+}
+
 pub fn host_menu(
     env: MenuEnv,
     host: Host,
@@ -208,7 +279,15 @@ pub fn host_menu(
                 }),
         );
     }
-    let _ = window;
+    if let Some(link) = resolve_host_cloud_link(&env, &host.id, cx) {
+        menu = menu.separator().submenu_with_icon(
+            Some(Icon::new(IconName::Cloud)),
+            t!("assets.cloudActions"),
+            window,
+            cx,
+            move |sub, _, _| build_cloud_actions_submenu(link.clone(), sub),
+        );
+    }
     menu.separator().item(
         PopupMenuItem::new(t!("common.delete"))
             .icon(Icon::new(IconName::Trash))

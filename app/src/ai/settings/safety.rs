@@ -465,9 +465,13 @@ impl SafetyTab {
         let rx = cx.prompt_for_new_path(&dir, Some("opsbatch-permission-grants.json"));
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
-                if let Err(e) = std::fs::write(&path, json) {
+                let res = crate::services::blocking(move || {
+                    std::fs::write(&path, json).map_err(|e| e.to_string())
+                })
+                .await;
+                if let Err(e) = res {
                     let _ = this.update(cx, |this, cx| {
-                        this.import_error = Some(e.to_string());
+                        this.import_error = Some(e);
                         cx.notify();
                     });
                 }
@@ -490,7 +494,10 @@ impl SafetyTab {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let text = std::fs::read_to_string(&path).map_err(|e| e.to_string());
+            let text = crate::services::blocking(move || {
+                std::fs::read_to_string(&path).map_err(|e| e.to_string())
+            })
+            .await;
             let _ = this.update_in(cx, |this, window, cx| match text {
                 Ok(text) => this.import_json(&text, window, cx),
                 Err(e) => {
@@ -661,12 +668,12 @@ impl Render for SafetyTab {
                 .text_color(ui_colors.text_muted)
                 .child(label)
         };
+        let rules = self.store.read(cx).prefs().permission_grants.clone();
         let grant_rows: Vec<AnyElement> = self
             .grants
             .iter()
             .enumerate()
             .map(|(ix, g)| {
-                let rules = self.store.read(cx).prefs().permission_grants.clone();
                 let rule = rules
                     .iter()
                     .find(|r| r.id == g.id)

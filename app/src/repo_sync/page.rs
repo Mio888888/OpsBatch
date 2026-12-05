@@ -50,9 +50,9 @@ impl RepoSyncPage {
     }
 
     pub fn reload(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         self._tasks.push(cx.spawn(async move |this, cx| {
-            let repos = ops_core::rt::run(async move { github::list_repos(&ctx.db).await })
+            let repos = ops_core::rt::run(async move { github::list_repos(&core.db).await })
                 .await
                 .and_then(|r| r)
                 .unwrap_or_default();
@@ -69,14 +69,14 @@ impl RepoSyncPage {
         window: &mut Window,
         cx: &mut Context<Self>,
         op: impl FnOnce(
-            std::sync::Arc<ops_ssh::Ctx>,
+            ops_core::Core,
         ) -> std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<T, String>> + Send>,
         >,
         ok: Option<String>,
     ) {
-        let ctx = crate::services::ctx(cx);
-        let fut = op(ctx);
+        let core = crate::services::core(cx);
+        let fut = op(core);
         cx.spawn_in(window, async move |this, cx| {
             let r = ops_core::rt::run(fut).await.and_then(|r| r);
             let _ = this.update_in(cx, |this, window, cx| {
@@ -103,13 +103,16 @@ impl RepoSyncPage {
         self.pulling = Some(repo_id.to_string());
         self.result = None;
         cx.notify();
-        let (ctx, id) = (crate::services::ctx(cx), repo_id.to_string());
-        let language = ops_i18n::current_language().code().to_string();
+        let (core, id) = (crate::services::core(cx), repo_id.to_string());
+        let lang = crate::language::current_mode(cx)
+            .resolve()
+            .code()
+            .to_string();
         cx.spawn_in(window, async move |this, cx| {
-            let data_dir = ctx.data_dir().to_path_buf();
-            let c = ctx.clone();
+            let data_dir = core.data_dir().to_path_buf();
+            let c = core.clone();
             let r = ops_core::rt::run(async move {
-                github::pull_repo(data_dir, &c.db, id, Some(language)).await
+                github::pull_repo(data_dir, &c.db, id, Some(lang)).await
             })
             .await
             .and_then(|r| r);
@@ -138,7 +141,11 @@ impl RepoSyncPage {
         self.mutate(
             window,
             cx,
-            move |ctx| Box::pin(async move { github::delete_repo(&ctx.db, id).await }),
+            move |ctx| {
+                Box::pin(async move {
+                    github::delete_repo_with_cache(ctx.data_dir().to_path_buf(), &ctx.db, id).await
+                })
+            },
             Some(t!("repoSync.deleted")),
         );
     }
@@ -238,7 +245,7 @@ impl Render for RepoSyncPage {
                         .overflow_hidden()
                         .whitespace_nowrap()
                         .truncate()
-                        .font_family("Menlo")
+                        .font_family(crate::theme::mono_font())
                         .text_size(px(11.))
                         .text_color(if accent { ui.primary } else { ui.text_muted })
                         .child(
@@ -299,7 +306,7 @@ impl Render for RepoSyncPage {
                                                 h_flex()
                                                     .gap(px(4.))
                                                     .items_center()
-                                                    .font_family("Menlo")
+                                                    .font_family(crate::theme::mono_font())
                                                     .text_size(px(11.))
                                                     .text_color(ui.text_muted)
                                                     .child(Icon::new(IconName::Clock).size_3())
@@ -483,77 +490,76 @@ impl Render for RepoSyncPage {
                 )
         });
 
-        let result_panel = self.result.as_ref().map(|r| {
-            let (added, updated, deleted, errors, total) = result_stats(r);
-            let sections = [
-                (t!("repoSync.added"), added, theme.success),
-                (t!("repoSync.updated"), updated, theme.primary),
-                (t!("repoSync.deletedFiles"), deleted, theme.warning),
-                (t!("repoSync.errors"), errors, theme.danger),
-            ];
-            v_flex()
-                .id("repo-result")
-                .test_support()
-                .w_full()
-                .p(px(15.))
-                .gap_3()
-                .child(
-                    h_flex()
-                        .justify_between()
-                        .child(
-                            v_flex()
-                                .child(
-                                    div()
-                                        .text_size(px(11.))
-                                        .text_color(theme.muted_foreground)
-                                        .child(t!("repoSync.latestResult")),
-                                )
-                                .child(
-                                    div()
-                                        .font_weight(FontWeight::BOLD)
-                                        .child(t!("repoSync.syncResult")),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.))
-                                        .text_color(theme.muted_foreground)
-                                        .child(if total > 0 {
-                                            t!("repoSync.totalRecords", count = total)
+        let result_panel =
+            self.result.as_ref().map(|r| {
+                let (added, updated, deleted, errors, total) = result_stats(r);
+                let sections = [
+                    (t!("repoSync.added"), added, theme.success),
+                    (t!("repoSync.updated"), updated, theme.primary),
+                    (t!("repoSync.deletedFiles"), deleted, theme.warning),
+                    (t!("repoSync.errors"), errors, theme.danger),
+                ];
+                v_flex()
+                    .id("repo-result")
+                    .test_support()
+                    .w_full()
+                    .p(px(15.))
+                    .gap_3()
+                    .child(
+                        h_flex()
+                            .justify_between()
+                            .child(
+                                v_flex()
+                                    .child(
+                                        div()
+                                            .text_size(px(11.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(t!("repoSync.latestResult")),
+                                    )
+                                    .child(
+                                        div()
+                                            .font_weight(FontWeight::BOLD)
+                                            .child(t!("repoSync.syncResult")),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(theme.muted_foreground)
+                                            .child(if total > 0 {
+                                                t!("repoSync.totalRecords", count = total)
+                                            } else {
+                                                t!("repoSync.noChanges")
+                                            }),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .px_2()
+                                    .h(px(20.))
+                                    .rounded_full()
+                                    .bg(Hsla {
+                                        a: 0.12,
+                                        ..if errors > 0 {
+                                            theme.danger
                                         } else {
-                                            t!("repoSync.noChanges")
-                                        }),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px_2()
-                                .h(px(20.))
-                                .rounded_full()
-                                .bg(Hsla {
-                                    a: 0.12,
-                                    ..if errors > 0 {
+                                            theme.success
+                                        }
+                                    })
+                                    .text_color(if errors > 0 {
                                         theme.danger
                                     } else {
                                         theme.success
-                                    }
-                                })
-                                .text_color(if errors > 0 {
-                                    theme.danger
-                                } else {
-                                    theme.success
-                                })
-                                .text_size(px(11.))
-                                .child(if errors > 0 {
-                                    t!("repoSync.hasErrors")
-                                } else {
-                                    t!("repoSync.syncDone")
-                                }),
-                        ),
-                )
-                .child(
-                    h_flex()
-                        .gap_2()
-                        .children(sections.into_iter().map(|(label, n, color)| {
+                                    })
+                                    .text_size(px(11.))
+                                    .child(if errors > 0 {
+                                        t!("repoSync.hasErrors")
+                                    } else {
+                                        t!("repoSync.syncDone")
+                                    }),
+                            ),
+                    )
+                    .child(h_flex().gap_2().children(sections.into_iter().map(
+                        |(label, n, color)| {
                             v_flex()
                                 .flex_1()
                                 .p_2()
@@ -572,54 +578,58 @@ impl Render for RepoSyncPage {
                                         .font_weight(FontWeight::BOLD)
                                         .child(n.to_string()),
                                 )
-                        })),
-                )
-                .child(
-                    v_flex()
-                        .id("repo-result-list")
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_y_scroll()
-                        .gap_1()
-                        .children(result_lines(r).into_iter().enumerate().map(
-                            |(i, (sigil, text))| {
-                                let color = match sigil {
-                                    '+' => theme.success,
-                                    '~' => theme.primary,
-                                    '-' => theme.warning,
-                                    _ => theme.danger,
-                                };
-                                h_flex()
-                                    .id(("repo-result-line", i))
-                                    .gap_2()
-                                    .text_size(px(11.))
-                                    .child(div().text_color(color).child(sigil.to_string()))
-                                    .child(
-                                        div().min_w_0().truncate().font_family("Menlo").child(text),
-                                    )
-                            },
-                        ))
-                        .when(total == 0, |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(t!("repoSync.noFileChanges")),
-                            )
-                        }),
-                )
-                .child(
-                    h_flex().justify_end().child(
-                        Button::new("repo-result-close")
-                            .icon(Icon::new(IconName::X))
-                            .label(t!("common.close"))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.result = None;
-                                cx.notify();
-                            })),
-                    ),
-                )
-        });
+                        },
+                    )))
+                    .child(
+                        v_flex()
+                            .id("repo-result-list")
+                            .flex_1()
+                            .min_h_0()
+                            .overflow_y_scroll()
+                            .gap_1()
+                            .children(result_lines(r).into_iter().enumerate().map(
+                                |(i, (sigil, text))| {
+                                    let color = match sigil {
+                                        '+' => theme.success,
+                                        '~' => theme.primary,
+                                        '-' => theme.warning,
+                                        _ => theme.danger,
+                                    };
+                                    h_flex()
+                                        .id(("repo-result-line", i))
+                                        .gap_2()
+                                        .text_size(px(11.))
+                                        .child(div().text_color(color).child(sigil.to_string()))
+                                        .child(
+                                            div()
+                                                .min_w_0()
+                                                .truncate()
+                                                .font_family(crate::theme::mono_font())
+                                                .child(text),
+                                        )
+                                },
+                            ))
+                            .when(total == 0, |d| {
+                                d.child(
+                                    div()
+                                        .text_size(px(12.))
+                                        .text_color(theme.muted_foreground)
+                                        .child(t!("repoSync.noFileChanges")),
+                                )
+                            }),
+                    )
+                    .child(
+                        h_flex().justify_end().child(
+                            Button::new("repo-result-close")
+                                .icon(Icon::new(IconName::X))
+                                .label(t!("common.close"))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.result = None;
+                                    cx.notify();
+                                })),
+                        ),
+                    )
+            });
 
         let hero = h_flex()
             .flex_none()
@@ -819,12 +829,12 @@ impl AddRepoDialog {
         };
         let token = Some(self.token.read(cx).value().to_string()).filter(|t| !t.is_empty());
         let on = self.update_on_startup;
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         self.saving = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
             let r = ops_core::rt::run(async move {
-                github::add_repo(&ctx.db, url, branch, token, on).await
+                github::add_repo(&core.db, url, branch, token, on).await
             })
             .await
             .and_then(|r| r);

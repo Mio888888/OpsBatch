@@ -5,7 +5,7 @@ use chrono::Local;
 use gpui_kit::assets::IconName;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
 use gpui_kit::component::select::Select;
 use gpui_kit::component::{
     h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
@@ -44,6 +44,7 @@ pub struct QuickActionsPage {
     assets: Entity<AssetsStore>,
     search: Entity<InputState>,
     category: Option<String>,
+    scroll: UniformListScrollHandle,
     _subs: Vec<Subscription>,
 }
 
@@ -57,7 +58,11 @@ impl QuickActionsPage {
         let subs = vec![
             cx.observe(&store, |_, _, cx| cx.notify()),
             cx.observe(&assets, |_, _, cx| cx.notify()),
-            cx.observe(&search, |_, _, cx| cx.notify()),
+            cx.subscribe_in(&search, window, |_, _, ev: &InputEvent, _, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            }),
         ];
         store.update(cx, |s, cx| s.load_actions(cx));
         Self {
@@ -65,6 +70,7 @@ impl QuickActionsPage {
             assets,
             search,
             category: None,
+            scroll: UniformListScrollHandle::new(),
             _subs: subs,
         }
     }
@@ -179,7 +185,11 @@ impl QuickActionsPage {
         let rx = cx.prompt_for_new_path(&dir, Some("quick-actions.json"));
         cx.spawn_in(window, async move |_, cx| {
             if let Ok(Ok(Some(path))) = rx.await {
-                let ok = std::fs::write(&path, json).is_ok();
+                let ok = crate::services::blocking(move || {
+                    std::fs::write(&path, json).map_err(|e| e.to_string())
+                })
+                .await
+                .is_ok();
                 let _ = cx.update(|window, cx| {
                     if ok {
                         toast::success(window, cx, t!("quickActions.exportSuccess"))
@@ -207,9 +217,17 @@ impl QuickActionsPage {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let parsed = std::fs::read_to_string(&path)
-                .ok()
-                .and_then(|raw| import_json(&raw));
+            const MAX_IMPORT_JSON_BYTES: u64 = 10 * 1024 * 1024;
+            let parsed = crate::services::blocking(move || {
+                let meta = std::fs::metadata(&path).map_err(|e| e.to_string())?;
+                if meta.len() > MAX_IMPORT_JSON_BYTES {
+                    return Err("导入文件超过 10 MiB 大小限制".to_string());
+                }
+                let raw = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+                import_json(&raw).ok_or_else(|| "无效的快捷指令 JSON 格式".to_string())
+            })
+            .await
+            .ok();
             match parsed {
                 Some(items) => {
                     let count = items.len();
@@ -294,7 +312,6 @@ pub fn import_json(raw: &str) -> Option<Vec<QuickActionEntry>> {
 
 impl Render for QuickActionsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
         let ui = crate::theme::ui(cx);
         let query = self.search.read(cx).value().to_string();
         let hosts_selected = self.selected_hosts(cx).len();
@@ -316,169 +333,222 @@ impl Render for QuickActionsPage {
         let list = if rows.is_empty() {
             empty_state(t!("quickActions.noMatch"), cx).into_any_element()
         } else {
+            let rows = std::sync::Arc::new(rows);
             v_flex()
                 .id("qa-list")
                 .test_support()
                 .flex_1()
                 .min_w_0()
                 .h_full()
-                .overflow_y_scroll()
                 .p(px(4.))
-                .gap(px(2.))
-                .children(rows.into_iter().enumerate().map(|(ix, a)| {
-                    let has_params = !parse_quick_action_params(&a.command).is_empty();
-                    let status = match a.last_status.as_str() {
-                        "success" => Some((t!("quickActions.status.success"), theme.success)),
-                        "failed" => Some((t!("quickActions.status.failed"), theme.danger)),
-                        "partial" => Some((t!("quickActions.status.partial"), theme.warning)),
-                        _ => None,
-                    };
-                    let (w_run, w_edit, w_del) = (weak.clone(), weak.clone(), weak.clone());
-                    let (a_run, a_edit, id) = (a.clone(), a.clone(), a.id.clone());
-                    h_flex()
-                        .id(("qa-row", ix))
-                        .test_support()
-                        .group("qa-row")
-                        .h(px(53.))
-                        .gap(px(12.))
-                        .px(px(10.))
-                        .py(px(7.))
-                        .items_center()
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(gpui_kit::transparent_black())
-                        .hover(move |d| {
-                            d.bg(ui.text_muted.opacity(0.04))
-                                .border_color(ui.border.opacity(0.7))
-                        })
-                        .child(
-                            v_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap_1()
-                                .child(
-                                    h_flex()
-                                        .gap_2()
-                                        .items_center()
-                                        .child(
-                                            div()
-                                                .px_1p5()
-                                                .rounded(px(3.))
-                                                .bg(Hsla {
-                                                    a: 0.15,
-                                                    ..theme.primary
-                                                })
-                                                .text_color(theme.primary)
-                                                .text_size(px(10.))
-                                                .child(lang_label(&a.language)),
-                                        )
-                                        .child(
-                                            div()
-                                                .max_w(px(240.))
-                                                .truncate()
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_size(px(13.))
-                                                .text_color(ui.text)
-                                                .child(a.name.clone()),
-                                        )
-                                        .when(has_params, |d| {
-                                            d.child(tag_chip(t!("library.parameters"), cx))
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .min_w_0()
-                                        .truncate()
-                                        .font_family("Menlo")
-                                        .text_size(px(11.))
-                                        .text_color(theme.muted_foreground)
-                                        .child(a.command.clone()),
-                                ),
-                        )
-                        .child(
-                            h_flex()
-                                .gap_2()
-                                .items_center()
-                                .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
-                                .when_some(status, |d, (text, color)| {
-                                    d.child(
+                .child(
+                    uniform_list(
+                        "qa-scroll-list",
+                        filtered,
+                        cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                            let theme = cx.theme().clone();
+                            let ui = crate::theme::ui(cx);
+                            let hosts_selected = this.selected_hosts(cx).len();
+                            let weak = cx.entity().downgrade();
+                            range
+                                .map(|ix| {
+                                    let a = &rows[ix];
+                                    let has_params =
+                                        !parse_quick_action_params(&a.command).is_empty();
+                                    let status = match a.last_status.as_str() {
+                                        "success" => Some((
+                                            t!("quickActions.status.success"),
+                                            theme.success,
+                                        )),
+                                        "failed" => {
+                                            Some((t!("quickActions.status.failed"), theme.danger))
+                                        }
+                                        "partial" => Some((
+                                            t!("quickActions.status.partial"),
+                                            theme.warning,
+                                        )),
+                                        _ => None,
+                                    };
+                                    let (w_run, w_edit, w_del) =
+                                        (weak.clone(), weak.clone(), weak.clone());
+                                    let (a_run, a_edit, id) = (a.clone(), a.clone(), a.id.clone());
+                                    div().pb(px(2.)).child(
                                         h_flex()
-                                            .gap_1()
+                                            .id(("qa-row", ix))
+                                            .test_support()
+                                            .group("qa-row")
+                                            .h(px(53.))
+                                            .gap(px(12.))
+                                            .px(px(10.))
+                                            .py(px(7.))
                                             .items_center()
-                                            .text_color(color)
-                                            .child(div().size(px(6.)).rounded_full().bg(color))
-                                            .child(text),
+                                            .rounded(px(8.))
+                                            .border_1()
+                                            .border_color(gpui_kit::transparent_black())
+                                            .hover(move |d| {
+                                                d.bg(ui.text_muted.opacity(0.04))
+                                                    .border_color(ui.border.opacity(0.7))
+                                            })
+                                            .child(
+                                                v_flex()
+                                                    .flex_1()
+                                                    .min_w_0()
+                                                    .gap_1()
+                                                    .child(
+                                                        h_flex()
+                                                            .gap_2()
+                                                            .items_center()
+                                                            .child(
+                                                                div()
+                                                                    .px_1p5()
+                                                                    .rounded(px(3.))
+                                                                    .bg(Hsla {
+                                                                        a: 0.15,
+                                                                        ..theme.primary
+                                                                    })
+                                                                    .text_color(theme.primary)
+                                                                    .text_size(px(10.))
+                                                                    .child(lang_label(&a.language)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .max_w(px(240.))
+                                                                    .truncate()
+                                                                    .font_weight(
+                                                                        FontWeight::SEMIBOLD,
+                                                                    )
+                                                                    .text_size(px(13.))
+                                                                    .text_color(ui.text)
+                                                                    .child(a.name.clone()),
+                                                            )
+                                                            .when(has_params, |d| {
+                                                                d.child(tag_chip(
+                                                                    t!("library.parameters"),
+                                                                    cx,
+                                                                ))
+                                                            }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .min_w_0()
+                                                            .truncate()
+                                                            .font_family(crate::theme::mono_font())
+                                                            .text_size(px(11.))
+                                                            .text_color(theme.muted_foreground)
+                                                            .child(a.command.clone()),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap_2()
+                                                    .items_center()
+                                                    .text_size(px(11.))
+                                                    .text_color(theme.muted_foreground)
+                                                    .when_some(status, |d, (text, color)| {
+                                                        d.child(
+                                                            h_flex()
+                                                                .gap_1()
+                                                                .items_center()
+                                                                .text_color(color)
+                                                                .child(
+                                                                    div()
+                                                                        .size(px(6.))
+                                                                        .rounded_full()
+                                                                        .bg(color),
+                                                                )
+                                                                .child(text),
+                                                        )
+                                                    })
+                                                    .when(!a.last_run_at.is_empty(), |d| {
+                                                        d.child(last_run_text(&a.last_run_at))
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(70.))
+                                                            .truncate()
+                                                            .child(crate::library::model::category_label(&a.category)),
+                                                    ),
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .gap(px(2.))
+                                                    .text_color(ui.text_muted)
+                                                    .opacity(0.4)
+                                                    .group_hover("qa-row", |d| d.opacity(1.))
+                                                    .child(
+                                                        Button::new(("qa-run", ix))
+                                                            .ghost()
+                                                            .xsmall()
+                                                            .icon(Icon::new(IconName::CirclePlay))
+                                                            .tooltip(t!("quickActions.execute"))
+                                                            .disabled(hosts_selected == 0)
+                                                            .on_click(move |_, window, cx| {
+                                                                let a = a_run.clone();
+                                                                let _ = w_run.update(
+                                                                    cx,
+                                                                    |this, cx| {
+                                                                        drop(this.execute(
+                                                                            &a, window, cx,
+                                                                        ))
+                                                                    },
+                                                                );
+                                                            }),
+                                                    )
+                                                    .child(act_button(
+                                                        ("qa-edit", ix),
+                                                        IconName::SquarePen,
+                                                        t!("common.edit"),
+                                                        move |_, window, cx| {
+                                                            let a = a_edit.clone();
+                                                            let _ = w_edit.update(cx, |this, cx| {
+                                                                drop(this.open_edit(
+                                                                    Some(a), window, cx,
+                                                                ))
+                                                            });
+                                                        },
+                                                    ))
+                                                    .child(act_button(
+                                                        ("qa-delete", ix),
+                                                        IconName::Trash,
+                                                        t!("common.delete"),
+                                                        move |_, window, cx| {
+                                                            let id = id.clone();
+                                                            let _ = w_del.update(cx, |this, cx| {
+                                                                let task = this.store.update(
+                                                                    cx,
+                                                                    |s, cx| s.delete_action(id, cx),
+                                                                );
+                                                                window
+                                                                    .spawn(cx, async move |cx| {
+                                                                        let r = task.await;
+                                                                        let _ = cx.update(
+                                                                            |window, cx| match r {
+                                                                                Ok(()) => toast::success(
+                                                                                    window,
+                                                                                    cx,
+                                                                                    t!("library.deleted"),
+                                                                                ),
+                                                                                Err(e) => toast::error(
+                                                                                    window,
+                                                                                    cx,
+                                                                                    t!("common.deleteFailed", error = e),
+                                                                                ),
+                                                                            },
+                                                                        );
+                                                                    })
+                                                                    .detach();
+                                                            });
+                                                        },
+                                                    )),
+                                            ),
                                     )
                                 })
-                                .when(!a.last_run_at.is_empty(), |d| {
-                                    d.child(last_run_text(&a.last_run_at))
-                                })
-                                .child(div().w(px(70.)).truncate().child(a.category.clone())),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(2.))
-                                .text_color(ui.text_muted)
-                                .opacity(0.4)
-                                .group_hover("qa-row", |d| d.opacity(1.))
-                                .child(
-                                    Button::new(("qa-run", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .icon(Icon::new(IconName::CirclePlay))
-                                        .tooltip(t!("quickActions.execute"))
-                                        .disabled(hosts_selected == 0)
-                                        .on_click(move |_, window, cx| {
-                                            let a = a_run.clone();
-                                            let _ = w_run.update(cx, |this, cx| {
-                                                drop(this.execute(&a, window, cx))
-                                            });
-                                        }),
-                                )
-                                .child(act_button(
-                                    ("qa-edit", ix),
-                                    IconName::SquarePen,
-                                    t!("common.edit"),
-                                    move |_, window, cx| {
-                                        let a = a_edit.clone();
-                                        let _ = w_edit.update(cx, |this, cx| {
-                                            drop(this.open_edit(Some(a), window, cx))
-                                        });
-                                    },
-                                ))
-                                .child(act_button(
-                                    ("qa-delete", ix),
-                                    IconName::Trash,
-                                    t!("common.delete"),
-                                    move |_, window, cx| {
-                                        let id = id.clone();
-                                        let _ = w_del.update(cx, |this, cx| {
-                                            let task = this
-                                                .store
-                                                .update(cx, |s, cx| s.delete_action(id, cx));
-                                            window
-                                                .spawn(cx, async move |cx| {
-                                                    let r = task.await;
-                                                    let _ = cx.update(|window, cx| match r {
-                                                        Ok(()) => toast::success(
-                                                            window,
-                                                            cx,
-                                                            t!("library.deleted"),
-                                                        ),
-                                                        Err(e) => toast::error(
-                                                            window,
-                                                            cx,
-                                                            t!("common.deleteFailed", error = e),
-                                                        ),
-                                                    });
-                                                })
-                                                .detach();
-                                        });
-                                    },
-                                )),
-                        )
-                }))
+                                .collect::<Vec<_>>()
+                        }),
+                    )
+                    .track_scroll(&self.scroll)
+                    .size_full(),
+                )
                 .into_any_element()
         };
 
@@ -636,7 +706,7 @@ impl Render for ParamDialog {
                     .child(t!("quickActions.commandLabel"))
                     .child(
                         div()
-                            .font_family("Menlo")
+                            .font_family(crate::theme::mono_font())
                             .child(self.action.command.clone()),
                     ),
             )
@@ -696,30 +766,31 @@ impl ActionFormDialog {
         cx: &mut Context<Self>,
     ) -> Self {
         let presets = [
-            t!("quickActions.category.system"),
-            t!("quickActions.category.disk"),
-            t!("quickActions.category.memory"),
-            t!("quickActions.category.network"),
-            t!("quickActions.category.process"),
-            t!("quickActions.category.security"),
-            t!("quickActions.category.other"),
+            "system",
+            "disk",
+            "memory",
+            "network",
+            "process",
+            "security",
+            "inspection",
+            "troubleshooting",
+            "other",
         ];
-        let refs: Vec<&str> = presets.iter().map(String::as_str).collect();
-        let mut categories = category_options(&refs, existing);
-        if let Some(e) = &editing {
-            if !e.category.is_empty() && !categories.contains(&e.category) {
-                categories.push(e.category.clone());
-            }
-        }
+        let mut categories = category_options(&presets, existing);
         let current_cat = editing
             .as_ref()
-            .map(|e| e.category.clone())
+            .map(|e| crate::library::model::canonical_category(&e.category))
             .filter(|c| !c.is_empty());
+        if let Some(ref cur) = current_cat {
+            if !categories.contains(cur) {
+                categories.push(cur.clone());
+            }
+        }
         let category = cx.new(|cx| {
             new_select(
                 categories
                     .iter()
-                    .map(|c| Choice::new(c.clone(), c.clone()))
+                    .map(|c| Choice::new(c.clone(), crate::library::model::category_label(c)))
                     .collect(),
                 current_cat.as_deref().unwrap_or(""),
                 window,
@@ -744,7 +815,10 @@ impl ActionFormDialog {
         });
         let subs = vec![
             cx.subscribe_in(&category, window, |this, _, ev, _, cx| {
-                this.category_value = confirmed_value(ev);
+                this.category_value = confirmed_value(ev)
+                    .map(|v| crate::library::model::canonical_category(&v))
+                    .map(|v| v.trim().to_string())
+                    .filter(|v| !v.is_empty());
                 cx.notify();
             }),
             cx.subscribe_in(&language, window, |this, _, ev, _, _| {
@@ -804,10 +878,19 @@ impl ActionFormDialog {
     }
 
     pub fn set_category(&mut self, value: &str, window: &mut Window, cx: &mut Context<Self>) {
-        self.category_value = Some(value.to_string());
-        let v = value.to_string();
-        self.category
-            .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        let v = crate::library::model::canonical_category(value)
+            .trim()
+            .to_string();
+        if v.is_empty() {
+            let empty = String::new();
+            self.category_value = None;
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&empty, window, cx));
+        } else {
+            self.category_value = Some(v.clone());
+            self.category
+                .update(cx, |s, cx| s.set_selected_value(&v, window, cx));
+        }
     }
 
     pub fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -820,7 +903,11 @@ impl ActionFormDialog {
         if name.is_empty() {
             self.errors.push("name");
         }
-        if self.category_value.is_none() {
+        if self
+            .category_value
+            .as_deref()
+            .is_none_or(|c| c.trim().is_empty())
+        {
             self.errors.push("category");
         }
         if command.is_empty() {

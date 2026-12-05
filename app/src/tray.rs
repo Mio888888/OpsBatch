@@ -1,15 +1,16 @@
 //! System tray icon: "show main window" / "quit"; left click restores the main window (port of lib.rs tray setup).
 
-use std::time::Duration;
-
 use gpui_kit::{App, Global};
 use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
+enum TraySignal {
+    Show,
+    Quit,
+}
+
 struct TrayHolder {
     _tray: TrayIcon,
-    show_id: MenuId,
-    quit_id: MenuId,
 }
 
 impl Global for TrayHolder {}
@@ -55,51 +56,60 @@ pub fn init(cx: &mut App, show_main: fn(&mut App)) {
             return;
         }
     };
-    cx.set_global(TrayHolder {
-        _tray: tray,
-        show_id: show.id().clone(),
-        quit_id: quit.id().clone(),
-    });
+    let show_id: MenuId = show.id().clone();
+    let quit_id: MenuId = quit.id().clone();
+    cx.set_global(TrayHolder { _tray: tray });
 
-    cx.spawn(async move |cx| loop {
-        cx.background_executor()
-            .timer(Duration::from_millis(120))
-            .await;
-        cx.update(|cx| {
-            while let Ok(ev) = MenuEvent::receiver().try_recv() {
-                let (show_id, quit_id) = {
-                    let t = cx.global::<TrayHolder>();
-                    (t.show_id.clone(), t.quit_id.clone())
-                };
-                if ev.id == show_id {
-                    show_main(cx);
-                } else if ev.id == quit_id {
-                    cx.quit();
-                }
+    // 使用事件回调驱动通道通知，彻底消除空闲态定时轮询唤醒主线程
+    let (tx, rx) = flume::unbounded::<TraySignal>();
+    let menu_tx = tx.clone();
+    MenuEvent::set_event_handler(Some(move |ev: MenuEvent| {
+        if ev.id == show_id {
+            let _ = menu_tx.send(TraySignal::Show);
+        } else if ev.id == quit_id {
+            let _ = menu_tx.send(TraySignal::Quit);
+        }
+    }));
+    TrayIconEvent::set_event_handler(Some(move |ev: TrayIconEvent| {
+        let left_up = matches!(
+            ev,
+            TrayIconEvent::Click {
+                button: MouseButton::Left,
+                button_state: MouseButtonState::Up,
+                ..
             }
-            while let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                let left_up = matches!(
-                    ev,
-                    TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    }
-                );
-                let double = matches!(
-                    ev,
-                    TrayIconEvent::DoubleClick {
-                        button: MouseButton::Left,
-                        ..
-                    }
-                );
-                if left_up || double {
-                    show_main(cx);
-                }
+        );
+        let double = matches!(
+            ev,
+            TrayIconEvent::DoubleClick {
+                button: MouseButton::Left,
+                ..
             }
-        });
+        );
+        if left_up || double {
+            let _ = tx.send(TraySignal::Show);
+        }
+    }));
+
+    cx.spawn(async move |cx| {
+        while let Ok(sig) = rx.recv_async().await {
+            cx.update(|cx| match sig {
+                TraySignal::Show => show_main(cx),
+                TraySignal::Quit => crate::app::graceful_quit(cx),
+            });
+        }
     })
     .detach();
+}
+
+/// 动态更新系统托盘悬停提示文案；无托盘环境（如无头测试或受限桌面）下安全忽略。
+pub fn set_tooltip(text: &str, cx: &mut App) {
+    let Some(holder) = cx.try_global::<TrayHolder>() else {
+        return;
+    };
+    if let Err(err) = holder._tray.set_tooltip(Some(text)) {
+        log::debug!("更新系统托盘 tooltip 失败: {err}");
+    }
 }
 
 #[cfg(test)]

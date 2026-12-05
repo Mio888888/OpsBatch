@@ -19,9 +19,10 @@ pub fn set(cx: &mut App, limits: RuntimeLimits) {
 
 pub fn init(cx: &mut App) {
     set(cx, RuntimeLimits::default());
-    let ctx = crate::services::ctx(cx);
+    let core = crate::services::core(cx);
     cx.spawn(async move |cx| {
-        let loaded = ops_core::rt::run(async move { ops_ai::prefs::runtime_limits(&ctx.db) }).await;
+        let loaded =
+            ops_core::rt::run(async move { ops_ai::prefs::runtime_limits(&core.db) }).await;
         if let Ok(limits) = loaded {
             cx.update(|cx| set(cx, limits));
         }

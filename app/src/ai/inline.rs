@@ -104,7 +104,7 @@ impl AiInlinePanel {
             .target
             .pane
             .upgrade()
-            .map(|p| p.read(cx).buffer_text())
+            .map(|p| p.read(cx).tail_text(super::prompt::MAX_BUFFER_LINES))
             .unwrap_or_default();
         let request = StreamChatRequest {
             messages: vec![
@@ -127,11 +127,11 @@ impl AiInlinePanel {
             scope_id: Some(self.target.scope.scope_id.clone()),
             client_request_id: Some(request_id.clone()),
         };
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.notify();
         cx.spawn(async move |this, cx| {
             let result =
-                ops_core::rt::run(async move { ai_chat_stream(&ctx.core, &ctx.db, request).await })
+                ops_core::rt::run(async move { ai_chat_stream(&core, &core.db, request).await })
                     .await
                     .and_then(|r| r);
             if result.is_err() {
@@ -243,7 +243,7 @@ impl Render for AiInlinePanel {
                                 .p_2()
                                 .rounded(px(6.))
                                 .bg(theme.muted)
-                                .font_family("Menlo")
+                                .font_family(crate::theme::mono_font())
                                 .text_size(px(12.))
                                 .max_h(px(160.))
                                 .overflow_y_scroll()

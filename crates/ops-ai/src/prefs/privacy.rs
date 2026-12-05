@@ -4,6 +4,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use dashmap::DashMap;
@@ -113,24 +114,33 @@ impl Redactor {
         if !settings.enabled {
             return None;
         }
-        Some(Self {
-            private_ips: settings.redact_private_ips,
-            cidrs: settings
-                .cidrs
-                .iter()
-                .filter_map(|c| Cidr::parse(c).ok())
-                .collect(),
-            patterns: settings
-                .patterns
-                .iter()
-                .filter(|p| !p.trim().is_empty())
-                .filter_map(|p| regex::Regex::new(p).ok())
-                .collect(),
+        let mut r = Self {
+            private_ips: false,
+            cidrs: Vec::new(),
+            patterns: Vec::new(),
             forward: HashMap::new(),
             reverse: HashMap::new(),
             ip_count: 0,
             text_count: 0,
-        })
+        };
+        r.update_rules(settings);
+        Some(r)
+    }
+
+    /// 原地更新隐私规则（保留已生成的占位符映射表，确保跨轮对话占位符不漂移）。
+    pub fn update_rules(&mut self, settings: &PrivacySettings) {
+        self.private_ips = settings.redact_private_ips;
+        self.cidrs = settings
+            .cidrs
+            .iter()
+            .filter_map(|c| Cidr::parse(c).ok())
+            .collect();
+        self.patterns = settings
+            .patterns
+            .iter()
+            .filter(|p| !p.trim().is_empty())
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .collect();
     }
 
     fn token_for(&mut self, original: &str, ip: bool) -> String {
@@ -226,7 +236,32 @@ impl Redactor {
     }
 }
 
-static SESSIONS: LazyLock<DashMap<String, Arc<Mutex<Redactor>>>> = LazyLock::new(DashMap::new);
+/// 全局隐私脱敏会话缓存上限，防止长期运行后按 conversation_id 无限增长。
+pub const MAX_PRIVACY_SESSIONS: usize = 256;
+
+struct SessionEntry {
+    redactor: Arc<Mutex<Redactor>>,
+    settings: Mutex<PrivacySettings>,
+    last_used: AtomicU64,
+}
+
+static ACCESS_SEQ: AtomicU64 = AtomicU64::new(1);
+static SESSIONS: LazyLock<DashMap<String, SessionEntry>> = LazyLock::new(DashMap::new);
+
+fn evict_lru_sessions_if_needed() {
+    while SESSIONS.len() >= MAX_PRIVACY_SESSIONS {
+        let victim = SESSIONS
+            .iter()
+            .min_by_key(|entry| entry.value().last_used.load(Ordering::Relaxed))
+            .map(|entry| entry.key().clone());
+        match victim {
+            Some(key) => {
+                SESSIONS.remove(&key);
+            }
+            None => break,
+        }
+    }
+}
 
 /// The redactor of a conversation (placeholders stay stable across its turns); `None` while protection is off.
 pub fn session(conversation_id: &str, settings: &PrivacySettings) -> Option<Arc<Mutex<Redactor>>> {
@@ -234,12 +269,56 @@ pub fn session(conversation_id: &str, settings: &PrivacySettings) -> Option<Arc<
         SESSIONS.remove(conversation_id);
         return None;
     }
-    Some(
-        SESSIONS
-            .entry(conversation_id.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(Redactor::new(settings).expect("enabled"))))
-            .clone(),
-    )
+    let tick = ACCESS_SEQ.fetch_add(1, Ordering::Relaxed);
+    if let Some(existing) = SESSIONS.get(conversation_id) {
+        existing.last_used.store(tick, Ordering::Relaxed);
+        let mut cached_settings = existing.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached_settings != *settings {
+            existing
+                .redactor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_rules(settings);
+            *cached_settings = settings.clone();
+        }
+        return Some(existing.redactor.clone());
+    }
+    evict_lru_sessions_if_needed();
+    let entry = SESSIONS
+        .entry(conversation_id.to_string())
+        .or_insert_with(|| SessionEntry {
+            redactor: Arc::new(Mutex::new(Redactor::new(settings).expect("enabled"))),
+            settings: Mutex::new(settings.clone()),
+            last_used: AtomicU64::new(tick),
+        });
+    entry.last_used.store(tick, Ordering::Relaxed);
+    {
+        let mut cached_settings = entry.settings.lock().unwrap_or_else(|e| e.into_inner());
+        if *cached_settings != *settings {
+            entry
+                .redactor
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .update_rules(settings);
+            *cached_settings = settings.clone();
+        }
+    }
+    Some(entry.redactor.clone())
+}
+
+/// 删除指定对话对应的脱敏映射表，释放内存。
+pub fn remove_session(conversation_id: &str) {
+    SESSIONS.remove(conversation_id);
+}
+
+/// 清空全部脱敏会话缓存。
+pub fn clear_sessions() {
+    SESSIONS.clear();
+}
+
+/// 当前缓存中的脱敏会话数量。
+pub fn session_count() -> usize {
+    SESSIONS.len()
 }
 
 #[cfg(test)]
@@ -362,5 +441,47 @@ mod tests {
             "[OB_IP_2] [OB_IP_1]"
         );
         assert!(session("conv-stable", &PrivacySettings::default()).is_none());
+    }
+
+    #[test]
+    fn remove_session_and_lru_cap_bound_cache_size() {
+        let s = settings(true, &[], &[]);
+        let prefix = format!("conv-lru-{}-", uuid::Uuid::new_v4().simple());
+        let first = format!("{prefix}0");
+        let r0 = session(&first, &s).unwrap();
+        assert_eq!(r0.lock().unwrap().redact("10.0.0.1"), "[OB_IP_1]");
+        remove_session(&first);
+        let r0_new = session(&first, &s).unwrap();
+        assert_eq!(r0_new.lock().unwrap().restore("[OB_IP_1]"), "[OB_IP_1]");
+
+        for i in 1..=(MAX_PRIVACY_SESSIONS + 16) {
+            let id = format!("{prefix}{i}");
+            let _ = session(&id, &s).unwrap();
+        }
+        assert!(session_count() <= MAX_PRIVACY_SESSIONS);
+        // 最早的会话应已被 LRU 淘汰
+        assert!(!SESSIONS.contains_key(&first));
+
+        for i in 0..=(MAX_PRIVACY_SESSIONS + 16) {
+            remove_session(&format!("{prefix}{i}"));
+        }
+    }
+
+    #[test]
+    fn session_refreshes_rules_when_privacy_settings_change() {
+        let s1 = settings(true, &[], &[]);
+        let r = session("conv-refresh", &s1).unwrap();
+        assert_eq!(
+            r.lock().unwrap().redact("10.1.1.1 SECRET_TOKEN"),
+            "[OB_IP_1] SECRET_TOKEN"
+        );
+
+        let s2 = settings(true, &[], &["SECRET_[A-Z]+"]);
+        let r2 = session("conv-refresh", &s2).unwrap();
+        assert_eq!(
+            r2.lock().unwrap().redact("10.1.1.1 SECRET_TOKEN"),
+            "[OB_IP_1] [OB_TEXT_1]"
+        );
+        remove_session("conv-refresh");
     }
 }

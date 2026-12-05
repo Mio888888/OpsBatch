@@ -46,14 +46,25 @@ const PREFERRED_TRANSPORT: RdpTransportMode = RdpTransportMode::H264Direct;
 static NO_AVC_HOSTS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 
 pub fn remember_no_avc(host_id: &str) {
-    let mut hosts = NO_AVC_HOSTS.lock().unwrap();
+    let host_id = host_id.trim();
+    if host_id.is_empty() {
+        return;
+    }
+    let mut hosts = NO_AVC_HOSTS.lock().unwrap_or_else(|e| e.into_inner());
     if !hosts.iter().any(|h| h == host_id) {
         hosts.push(host_id.to_string());
     }
 }
 
 pub fn forget_no_avc(host_id: &str) {
-    NO_AVC_HOSTS.lock().unwrap().retain(|h| h != host_id);
+    let host_id = host_id.trim();
+    if host_id.is_empty() {
+        return;
+    }
+    NO_AVC_HOSTS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|h| h != host_id);
 }
 
 fn preferred_transport(host: Option<&HostRequest>) -> RdpTransportMode {
@@ -61,9 +72,9 @@ fn preferred_transport(host: Option<&HostRequest>) -> RdpTransportMode {
         Some(h)
             if NO_AVC_HOSTS
                 .lock()
-                .unwrap()
+                .unwrap_or_else(|e| e.into_inner())
                 .iter()
-                .any(|id| id == &h.host_id) =>
+                .any(|id| id == h.host_id.trim()) =>
         {
             RdpTransportMode::LegacyBitmap
         }
@@ -91,7 +102,7 @@ pub fn is_h264_failure(message: &str) -> bool {
 
 /// Status line shown while switching to bitmap delivery (`resolveH264UnavailableFallback`).
 pub fn fallback_message(reason: &str) -> String {
-    format!("{reason} 正在切换到 legacy bitmap。")
+    t!("rdp.h264Fallback", reason = reason)
 }
 
 #[derive(Debug, Clone)]
@@ -186,6 +197,8 @@ pub struct RdpWindow {
     marked: Option<String>,
     /// Where the pointer last was, in window coordinates: the input method puts its candidate list there.
     pointer: Option<Point<Pixels>>,
+    /// 最近一次已发送给远端的桌面整数坐标，用于亚像素鼠标移动去重。
+    last_remote_pointer: Option<(u16, u16)>,
     generation: u64,
     transport: RdpTransportMode,
     fell_back: bool,
@@ -223,6 +236,15 @@ impl RdpWindow {
         cx: &mut Context<Self>,
     ) -> Self {
         let weak = cx.entity().downgrade();
+        let weak_quit = weak.clone();
+        let hook_id = crate::app::register_quit_hook(
+            move |cx| {
+                let _ = weak_quit.update(cx, |this, _| this.disconnect_active());
+            },
+            cx,
+        );
+        cx.on_release(move |_, cx| crate::app::unregister_quit_hook(hook_id, cx))
+            .detach();
         let ai = cx.new(|cx| {
             RdpAiPanel::new(
                 weak,
@@ -257,6 +279,7 @@ impl RdpWindow {
             wheel: WheelAccumulator::default(),
             marked: None,
             pointer: None,
+            last_remote_pointer: None,
             generation: 0,
             transport,
             fell_back: false,
@@ -336,6 +359,16 @@ impl RdpWindow {
         self.surface.screenshot_data_url(1280, 720, 72)
     }
 
+    /// Capture the current frame buffer quickly and encode the AI screenshot off the UI thread.
+    pub fn screenshot_async(&self, cx: &App) -> Task<Option<String>> {
+        let Some((w, h, bgra)) = self.surface.screenshot_snapshot() else {
+            return Task::ready(None);
+        };
+        cx.background_spawn(async move {
+            RemoteSurface::encode_screenshot_data_url(w, h, &bgra, 1280, 720, 72)
+        })
+    }
+
     // ---- connection ----
 
     fn stage_size(&self, window: &Window) -> (f32, f32) {
@@ -348,6 +381,7 @@ impl RdpWindow {
     }
 
     pub fn disconnect_active(&mut self) {
+        self.last_remote_pointer = None;
         if let Some(sid) = self.session_id.take() {
             let _ = rdp_manager_for_drop().disconnect(&sid);
         }
@@ -375,9 +409,9 @@ impl RdpWindow {
             {
                 m
             } else if self.transport == RdpTransportMode::H264Direct {
-                "正在进行 RDP TCP、TLS、NLA 与 EGFX 握手".to_string()
+                t!("rdp.handshakeEgfx")
             } else {
-                "正在进行 RDP TCP、TLS 与 NLA 握手".to_string()
+                t!("rdp.handshakeStandard")
             },
         );
         self.surface.clear();
@@ -390,11 +424,11 @@ impl RdpWindow {
         };
         cx.notify();
 
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let (frame_tx, frame_rx) = flume::unbounded::<Vec<u8>>();
-        let status_rx = ctx.events.subscribe(format!("rdp-status-{sid}"));
-        let metrics_rx = ctx.events.subscribe(format!("rdp-metrics-{sid}"));
-        let transfer_rx = ctx.events.subscribe(format!("rdp-file-transfer-{sid}"));
+        let status_rx = core.events.subscribe(format!("rdp-status-{sid}"));
+        let metrics_rx = core.events.subscribe(format!("rdp-metrics-{sid}"));
+        let transfer_rx = core.events.subscribe(format!("rdp-file-transfer-{sid}"));
 
         // Frames: drain in batches so a backlog is painted in few UI frames.
         self.tasks.push(cx.spawn_in(window, async move |this, cx| {
@@ -454,15 +488,15 @@ impl RdpWindow {
                 let dir = ev.payload["downloadDir"].as_str().unwrap_or("").to_string();
                 let mut parts = Vec::new();
                 if completed > 0 {
-                    parts.push(format!("已下载 {completed} 个文件到 {dir}"));
+                    parts.push(t!("rdp.filesDownloaded", count = completed, dir = dir));
                 }
                 if failed > 0 {
-                    parts.push(format!("{failed} 个文件下载失败"));
+                    parts.push(t!("rdp.filesDownloadFailed", count = failed));
                 }
                 if !parts.is_empty()
                     && this
                         .update(cx, |this, cx| {
-                            this.show_toast(parts.join("，"), Duration::from_secs(5), cx)
+                            this.show_toast(parts.join(", "), Duration::from_secs(5), cx)
                         })
                         .is_err()
                 {
@@ -480,7 +514,7 @@ impl RdpWindow {
             transport_mode: Some(self.transport),
         };
         let manager = rdp_manager(cx);
-        let core = ctx.core.clone();
+        let core = crate::services::core(cx);
         self.tasks.push(cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move {
                 match tokio::time::timeout(
@@ -490,7 +524,7 @@ impl RdpWindow {
                 .await
                 {
                     Ok(r) => r,
-                    Err(_) => Err("RDP 连接超时".to_string()),
+                    Err(_) => Err(t!("rdp.connectTimeout")),
                 }
             })
             .await
@@ -545,7 +579,7 @@ impl RdpWindow {
             let reason = payload
                 .message
                 .clone()
-                .unwrap_or_else(|| "服务器不支持 H.264 直显。".to_string());
+                .unwrap_or_else(|| t!("rdp.h264Unsupported"));
             self.fall_back_to_bitmap(&reason, window, cx);
             return;
         }
@@ -563,9 +597,11 @@ impl RdpWindow {
             if self.connected_at.is_some() && self.auto_retries < MAX_AUTO_RECONNECTS {
                 self.auto_retries += 1;
                 let (attempt, delay) = (self.auto_retries, reconnect_delay(self.auto_retries));
-                let message = format!(
-                    "连接中断，{} 秒后自动重连（{attempt}/{MAX_AUTO_RECONNECTS}）",
-                    delay.as_secs()
+                let message = t!(
+                    "rdp.reconnecting",
+                    seconds = delay.as_secs(),
+                    attempt = attempt,
+                    max = MAX_AUTO_RECONNECTS
                 );
                 self.state = RdpState::Connecting;
                 self.status_message = Some(message.clone());
@@ -685,8 +721,8 @@ impl RdpWindow {
         let Some(sid) = self.connected_session() else {
             return;
         };
-        let ctx = crate::services::ctx(cx);
-        if let Err(e) = rdp_manager(cx).send_input(&ctx.core, sid, event) {
+        let core = crate::services::core(cx);
+        if let Err(e) = rdp_manager(cx).send_input(&core, sid, event) {
             log::warn!("rdp input failed: {e}");
         }
     }
@@ -736,6 +772,10 @@ impl RdpWindow {
         let Some((x, y)) = self.remote_point(pos) else {
             return;
         };
+        if self.last_remote_pointer == Some((x, y)) {
+            return;
+        }
+        self.last_remote_pointer = Some((x, y));
         self.send_input(RdpInputEvent::MouseMove { x, y }, cx);
     }
 
@@ -817,19 +857,23 @@ impl RdpWindow {
             return;
         }
         let position = self.remote_point(window.mouse_position());
+        let count = list.len();
         self.show_toast(
-            format!("正在上传 {} 个文件...", list.len()),
+            t!("rdp.uploadingFiles", count = count),
             Duration::from_secs(4),
             cx,
         );
-        let count = list.len();
         match rdp_manager(cx).upload_files(&sid, list, position) {
             Ok(()) => self.show_toast(
-                format!("正在粘贴 {count} 个文件到远程桌面..."),
+                t!("rdp.pastingFiles", count = count),
                 Duration::from_secs(4),
                 cx,
             ),
-            Err(e) => self.show_toast(format!("上传失败: {e}"), Duration::from_secs(5), cx),
+            Err(e) => self.show_toast(
+                t!("rdp.uploadFailed", error = e),
+                Duration::from_secs(5),
+                cx,
+            ),
         }
     }
 
@@ -846,10 +890,10 @@ impl RdpWindow {
             .clone()
             .filter(|_| self.state == RdpState::Connected)
         else {
-            return Task::ready(Err("RDP 会话未连接，无法执行 AI 操作".to_string()));
+            return Task::ready(Err(t!("rdp.aiNotConnected")));
         };
         let manager = rdp_manager(cx);
-        let core = crate::services::ctx(cx).core.clone();
+        let core = crate::services::core(cx);
         let executor = cx.background_executor().clone();
         let (activity, base) = (self.activity.clone(), self.clock_base);
         cx.background_spawn(async move {
@@ -1084,10 +1128,6 @@ impl Render for RdpWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme().clone();
         self.tiles.refresh(&mut self.surface, window);
-        // Keep pulling frames while a session is live (inactive RDP windows run at full rate, see WindowKind).
-        if self.state == RdpState::Connected {
-            window.request_animation_frame();
-        }
 
         let Some(host) = self.host.clone() else {
             return v_flex()
@@ -1193,6 +1233,10 @@ impl Render for RdpWindow {
                 f32::from(self.desktop.1) * scale,
             )
         });
+        let picture_covers_stage = self.tiles.count() > 0
+            && picture.is_some_and(|(x, y, w, h)| {
+                x <= 0.5 && y <= 0.5 && w >= stage_rect.2 - 1.0 && h >= stage_rect.3 - 1.0
+            });
         let bounds_cell = self.stage_bounds.clone();
         let (ime_focus, ime_view) = (self.focus.clone(), cx.entity());
 
@@ -1345,7 +1389,7 @@ impl Render for RdpWindow {
                 .absolute()
                 .size_full(),
             )
-            .child(stage_grid(grid_color))
+            .when(!picture_covers_stage, |d| d.child(stage_grid(grid_color)))
             .when_some(self.marked.clone().filter(|m| !m.is_empty()), |d, text| {
                 d.child(
                     div()
@@ -1434,7 +1478,7 @@ impl Render for RdpWindow {
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(ui.text)
                                         .child(if self.state == RdpState::Connected {
-                                            "正在等待远程画面".to_string()
+                                            t!("rdp.waitingFrameTitle")
                                         } else {
                                             t!("rdp.connectingTitle")
                                         }),
@@ -1526,13 +1570,13 @@ impl Render for RdpWindow {
                     .child(
                         div()
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("松开以上传文件到远程桌面"),
+                            .child(t!("rdp.dropZoneTitle")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(theme.muted_foreground)
-                            .child("文件将通过剪贴板粘贴到远程"),
+                            .child(t!("rdp.dropZoneSubtitle")),
                     ),
             )
             .when_some(self.toast.clone(), |d, text| {
@@ -1706,6 +1750,7 @@ mod tests {
 
     #[test]
     fn h264_failures_are_recognised_and_explained() {
+        let _lang_guard = crate::language::test_language_guard(ops_i18n::Language::ZhCn);
         assert!(is_h264_failure("H.264 解码失败: x"));
         assert!(is_h264_failure("初始化 H.264 解码器失败: y"));
         assert!(

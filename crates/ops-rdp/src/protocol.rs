@@ -24,13 +24,15 @@ use super::clipboard::{
 use super::config::build_ironrdp_config;
 use super::drive::{DriveBackend, DRIVE_DEVICE_ID};
 use super::dynamic_channels::{display_control_client, geometry_sink, input_sink};
-use super::egfx::RdpEgfxBridge;
+use super::egfx::{LatestResizeReceiver, RdpEgfxBridge};
 use super::file_transfer::{
-    build_file_descriptors, collect_upload_files, read_upload_file_chunk, DownloadProgress,
-    FileTransferState,
+    build_file_descriptors, collect_upload_files, create_session_download_dir,
+    read_upload_file_chunk, DownloadProgress, FileTransferState,
 };
-use super::frame::{build_frame_message, build_region_frame_message, FramePacer, QueuedFrame};
-use super::h264::H264Pipeline;
+use super::frame::{
+    build_frame_message, build_region_frame_message_owned, FramePacer, QueuedFrame,
+};
+use super::h264::{H264Pipeline, MAX_UI_FRAME_BACKLOG};
 use super::input::input_operations;
 use super::rdpevor::{video_control_channel, video_data_channel};
 use super::types::{
@@ -53,9 +55,10 @@ struct ConnectedRdpSession {
     input: InputDatabase,
     clipboard: Option<ClipboardBridge>,
     command_tx: mpsc::UnboundedSender<RdpSessionCommand>,
-    encoded_video_rx: Vec<mpsc::UnboundedReceiver<RdpEncodedVideoFrame>>,
-    bitmap_rx: Vec<mpsc::UnboundedReceiver<RdpBitmapFrame>>,
-    status_rx: Vec<mpsc::UnboundedReceiver<RdpStatusDetail>>,
+    encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    bitmap_rx: Vec<mpsc::Receiver<RdpBitmapFrame>>,
+    status_rx: Vec<mpsc::Receiver<RdpStatusDetail>>,
+    resize_rx: Vec<LatestResizeReceiver>,
     h264: Option<H264Pipeline>,
     /// per-phase connect timings for the diagnostics log
     connect_timings: String,
@@ -66,9 +69,10 @@ struct ConnectedRdpSession {
 
 struct ConnectorBundle {
     connector: ClientConnector,
-    encoded_video_rx: Vec<mpsc::UnboundedReceiver<RdpEncodedVideoFrame>>,
-    bitmap_rx: Vec<mpsc::UnboundedReceiver<RdpBitmapFrame>>,
-    status_rx: Vec<mpsc::UnboundedReceiver<RdpStatusDetail>>,
+    encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    bitmap_rx: Vec<mpsc::Receiver<RdpBitmapFrame>>,
+    status_rx: Vec<mpsc::Receiver<RdpStatusDetail>>,
+    resize_rx: Vec<LatestResizeReceiver>,
 }
 
 /// Low-volume diagnostics (one log line every 5 s): network receive rate, how long processing a PDU takes and the
@@ -347,17 +351,19 @@ async fn connect_rdp_session(
         .map_err(|e| format!("获取本地 RDP 地址失败: {e}"))?;
     let config = build_ironrdp_config(options, credentials)?;
     let clipboard = options.enable_clipboard.then(ClipboardBridge::new);
-    let download_dir = std::env::temp_dir().join("opsbatch-rdp-downloads");
-    let _ = std::fs::create_dir_all(&download_dir);
-    let file_transfer = options
-        .enable_clipboard
-        .then(|| FileTransferState::new(download_dir));
+    let file_transfer = if options.enable_clipboard {
+        let download_dir = create_session_download_dir(&options.session_id)?;
+        Some(FileTransferState::new(download_dir))
+    } else {
+        None
+    };
     let mut framed = TokioFramed::new(tcp);
     let ConnectorBundle {
         mut connector,
         encoded_video_rx,
         bitmap_rx,
         status_rx,
+        resize_rx,
     } = build_client_connector_with_clipboard(config, client_addr, options, clipboard.clone())?;
     let should_upgrade = tokio::time::timeout(
         RDP_CONNECT_TIMEOUT,
@@ -401,8 +407,16 @@ async fn connect_rdp_session(
     .map_err(|e| format!("RDP NLA/CredSSP 握手失败: {}", e.report()))?;
     let total_ms = phase_started.elapsed().as_millis();
     let connect_timings = format!("tcp {tcp_ms}ms, x224 negotiation done at {negotiate_ms}ms, tls at {tls_ms}ms, NLA + capability exchange done at {total_ms}ms");
-    let width = connection_result.desktop_size.width;
-    let height = connection_result.desktop_size.height;
+    let (width, height) = super::validate_desktop_dimensions(
+        u32::from(connection_result.desktop_size.width),
+        u32::from(connection_result.desktop_size.height),
+    )
+    .ok_or_else(|| {
+        format!(
+            "RDP 服务端返回的桌面分辨率非法或超限: {}x{}",
+            connection_result.desktop_size.width, connection_result.desktop_size.height
+        )
+    })?;
     let active_stage = ActiveStage::new(connection_result);
     let image = DecodedImage::new(PixelFormat::RgbA32, width, height);
 
@@ -415,6 +429,7 @@ async fn connect_rdp_session(
         encoded_video_rx,
         bitmap_rx,
         status_rx,
+        resize_rx,
         h264: None,
         connect_timings,
         width,
@@ -454,6 +469,7 @@ fn build_client_connector_with_clipboard(
     let mut encoded_video_rx = Vec::new();
     let mut bitmap_rx = Vec::new();
     let mut status_rx = Vec::new();
+    let mut resize_rx = Vec::new();
     if options.enable_clipboard {
         let bridge = clipboard.unwrap_or_else(ClipboardBridge::new);
         connector.attach_static_channel(CliprdrClient::new(Box::new(TextClipboardBackend::new(
@@ -473,7 +489,7 @@ fn build_client_connector_with_clipboard(
         );
     }
     if options.transport_mode == RdpTransportMode::H264Direct {
-        let (egfx_client, egfx_receiver, egfx_bitmap_rx, egfx_status_rx) =
+        let (egfx_client, egfx_receiver, egfx_bitmap_rx, egfx_status_rx, egfx_resize_rx) =
             RdpEgfxBridge::new(options.session_id.clone());
         let (rdpevor_data, rdpevor_receiver) = video_data_channel(options.session_id.clone());
         connector.attach_static_channel(
@@ -490,18 +506,20 @@ fn build_client_connector_with_clipboard(
         encoded_video_rx.push(rdpevor_receiver);
         bitmap_rx.push(egfx_bitmap_rx);
         status_rx.push(egfx_status_rx);
+        resize_rx.push(egfx_resize_rx);
     }
     Ok(ConnectorBundle {
         connector,
         encoded_video_rx,
         bitmap_rx,
         status_rx,
+        resize_rx,
     })
 }
 
 #[cfg(test)]
 pub(super) fn build_h264_direct_drdynvc_for_tests(session_id: &str) -> DrdynvcClient {
-    let (egfx_client, _, _, _) = RdpEgfxBridge::new(session_id.to_string());
+    let (egfx_client, _, _, _, _) = RdpEgfxBridge::new(session_id.to_string());
     DrdynvcClient::new()
         .with_diagnostics_label(session_id.to_string())
         .with_dynamic_channel(egfx_client)
@@ -603,9 +621,33 @@ async fn run_active_session(
         }
         diagnostics.emit_if_due(app, session_id, &metrics, tokio::time::Instant::now());
         metrics.emit_if_due(app, session_id, tokio::time::Instant::now());
+        apply_egfx_resizes(session, &mut frame_pacer);
         forward_status_details(app, session_id, session).await?;
         forward_bitmap_frames(&frame_channel, session, &mut metrics)?;
         forward_encoded_video_frames(&frame_channel, session, &mut metrics)?;
+    }
+}
+
+/// 同步协调 EGFX ResetGraphics 引发的桌面分辨率变化，重置帧缓冲、脏区节流器与 H.264 解码状态以防花屏。
+fn apply_egfx_resizes(session: &mut ConnectedRdpSession, frame_pacer: &mut FramePacer) {
+    let mut latest: Option<(u16, u16)> = None;
+    for resize_rx in &mut session.resize_rx {
+        if let Ok(dims) = resize_rx.try_recv() {
+            latest = Some(dims);
+        }
+    }
+    if let Some((w, h)) = latest {
+        if let Some((w, h)) = super::validate_desktop_dimensions(u32::from(w), u32::from(h)) {
+            if session.width != w || session.height != h {
+                session.width = w;
+                session.height = h;
+                session.image = DecodedImage::new(PixelFormat::RgbA32, w, h);
+                frame_pacer.reset();
+                if let Some(h264) = session.h264.as_ref() {
+                    h264.reset();
+                }
+            }
+        }
     }
 }
 
@@ -626,7 +668,15 @@ fn forward_bitmap_frames(
     }
 
     for frame in frames {
-        let message = build_region_frame_message(&frame)?;
+        if frame.width != session.width || frame.height != session.height {
+            // 忽略与当前协商分辨率不一致的过期 bitmap 帧，防止 resize 瞬间花屏
+            continue;
+        }
+        if frame_channel.len() >= MAX_UI_FRAME_BACKLOG {
+            // 慢 UI 保护：队列积压达上限时丢弃旧更新防 OOM
+            continue;
+        }
+        let message = build_region_frame_message_owned(frame)?;
         metrics.record_server_update();
         metrics.record_sent_frame(message.len(), 1);
         frame_channel
@@ -738,7 +788,8 @@ async fn poll_local_clipboard(
     session: &mut ConnectedRdpSession,
 ) -> Result<(), String> {
     if let Some(clipboard) = session.clipboard.clone() {
-        clipboard.poll_local_clipboard();
+        // 将同步系统剪贴板读取卸载到 blocking 线程，防止阻塞 RDP 收帧与输入主循环。
+        let _ = tokio::task::spawn_blocking(move || clipboard.poll_local_clipboard()).await;
     }
     flush_clipboard_actions(app, session_id, session).await
 }
@@ -772,21 +823,6 @@ async fn flush_clipboard_actions(
                 ClipboardAction::InitiateFileCopy(descriptors) => cliprdr
                     .initiate_file_copy(descriptors)
                     .map_err(|e| format!("生成 RDP 文件剪贴板格式列表失败: {e}"))?,
-                ClipboardAction::AdvertiseLocalFiles(paths) => {
-                    let path_bufs: Vec<std::path::PathBuf> =
-                        paths.into_iter().map(std::path::PathBuf::from).collect();
-                    let upload_files = collect_upload_files(&path_bufs);
-                    if upload_files.is_empty() {
-                        continue;
-                    }
-                    let descriptors = build_file_descriptors(&upload_files);
-                    if let Some(ft) = session.file_transfer.as_mut() {
-                        ft.upload_files = upload_files;
-                    }
-                    cliprdr
-                        .initiate_file_copy(descriptors)
-                        .map_err(|e| format!("生成 RDP 本地文件剪贴板广告失败: {e}"))?
-                }
                 ClipboardAction::ServeFileContentsRequest(request) => {
                     let upload_files = session
                         .file_transfer
@@ -901,6 +937,9 @@ async fn flush_clipboard_timeouts(session: &mut ConnectedRdpSession) -> Result<(
         .active_stage
         .process_svc_processor_messages(messages)
         .map_err(|e| format!("编码 RDP 剪贴板超时帧失败: {e}"))?;
+    if frame.is_empty() {
+        return Ok(());
+    }
     session
         .framed
         .write_all(&frame)
@@ -1165,6 +1204,14 @@ async fn handle_stage_outputs(
                     .map_err(|e| format!("发送 RDP 响应帧失败: {e}"))?;
             }
             ActiveStageOutput::GraphicsUpdate(rect) => {
+                let img_w = session.image.width();
+                let img_h = session.image.height();
+                if img_w != session.width || img_h != session.height {
+                    session.width = img_w;
+                    session.height = img_h;
+                    frame_pacer.reset();
+                    pending_region = None;
+                }
                 metrics.record_server_update();
                 let region = RectRegion::from_inclusive(rect);
                 pending_region = Some(match pending_region {
@@ -1253,6 +1300,9 @@ fn send_graphics_update(
     metrics: &mut RdpMetrics,
     frame: QueuedFrame,
 ) -> Result<(), String> {
+    if frame_channel.len() >= MAX_UI_FRAME_BACKLOG {
+        return Ok(());
+    }
     let mut coalesced_updates = frame.coalesced_updates;
 
     for region in frame.regions {

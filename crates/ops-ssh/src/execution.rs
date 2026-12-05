@@ -1,27 +1,30 @@
 use crate::ctx::Ctx;
+use dashmap::DashMap;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
+use std::time::Instant;
+use tokio::sync::{watch, Semaphore};
+use tokio::task::JoinSet;
 
-use crate::ssh;
 use ops_core::db::Database;
 use ops_core::security::{clamp_execution_concurrency, truncate_output_lossy};
 
-/// hosts 表查询返回的连接字段：(ip, port, auth_type, name, username, password, private_key, proxy_settings)
-type HostConnectionRow = (
-    String,
-    i32,
-    String,
-    String,
-    String,
-    Option<String>,
-    Option<String>,
-    Option<String>,
-);
+/// Single-host execution outcome stored into `execution_details`.
+struct HostExecOutcome {
+    host_id: String,
+    host_name: String,
+    status: &'static str,
+    output: String,
+    exit_code: i32,
+    duration_ms: u64,
+    record_asciinema: bool,
+}
 
-/// 单台主机执行结果：(host_id, host_name, result_flag, output, exit_code, duration_ms)
-type HostExecOutcome = (String, String, u32, String, i32, u64);
+fn active_cancellations() -> &'static DashMap<String, watch::Sender<bool>> {
+    static MAP: OnceLock<DashMap<String, watch::Sender<bool>>> = OnceLock::new();
+    MAP.get_or_init(DashMap::new)
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecutionHistory {
@@ -46,8 +49,7 @@ pub struct HistoryDetail {
     pub duration: i64,
 }
 
-fn is_cancelled(app: &Arc<Ctx>, task_id: &str) -> bool {
-    let db = app.core.db.clone();
+fn is_cancelled_in_db(db: &Database, task_id: &str) -> bool {
     let Ok(conn) = db.pool.get() else {
         return false;
     };
@@ -58,55 +60,84 @@ fn is_cancelled(app: &Arc<Ctx>, task_id: &str) -> bool {
     )
     .is_ok()
 }
+
 pub async fn list_execution_history(db: &Database) -> Result<Vec<ExecutionHistory>, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare(
-        "SELECT id, command, host_ids, host_count, success_count, fail_count, started_at, completed_at, duration FROM execution_history ORDER BY started_at DESC LIMIT 100"
-    ).map_err(|e| e.to_string())?;
-    let history = stmt
-        .query_map([], |row| {
-            Ok(ExecutionHistory {
-                id: row.get(0)?,
-                command: row.get(1)?,
-                host_ids: row.get(2)?,
-                host_count: row.get(3)?,
-                success_count: row.get(4)?,
-                fail_count: row.get(5)?,
-                started_at: row.get(6)?,
-                // still NULL while the task runs
-                completed_at: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
-                duration: row.get(8)?,
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, command, host_ids, host_count, success_count, fail_count, started_at, completed_at, duration FROM execution_history ORDER BY started_at DESC LIMIT 100",
+            )
+            .map_err(|e| e.to_string())?;
+        let history = stmt
+            .query_map([], |row| {
+                Ok(ExecutionHistory {
+                    id: row.get(0)?,
+                    command: row.get(1)?,
+                    host_ids: row.get(2)?,
+                    host_count: row.get(3)?,
+                    success_count: row.get(4)?,
+                    fail_count: row.get(5)?,
+                    started_at: row.get(6)?,
+                    // still NULL while the task runs
+                    completed_at: row.get::<_, Option<String>>(7)?.unwrap_or_default(),
+                    duration: row.get(8)?,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(history)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(history)
+    })
+    .await?
 }
+
 pub async fn get_execution_detail(
     db: &Database,
     history_id: String,
 ) -> Result<Vec<HistoryDetail>, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare(
-        "SELECT host_id, host_name, status, output, exit_code, duration FROM execution_details WHERE history_id=?1 ORDER BY host_name"
-    ).map_err(|e| e.to_string())?;
-    let details = stmt
-        .query_map(params![history_id], |row| {
-            Ok(HistoryDetail {
-                host_id: row.get(0)?,
-                host_name: row.get(1)?,
-                status: row.get(2)?,
-                output: row.get(3)?,
-                exit_code: row.get(4)?,
-                duration: row.get(5)?,
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT host_id, host_name, status, output, exit_code, duration FROM execution_details WHERE history_id=?1 ORDER BY host_name",
+            )
+            .map_err(|e| e.to_string())?;
+        let details = stmt
+            .query_map(params![history_id], |row| {
+                Ok(HistoryDetail {
+                    host_id: row.get(0)?,
+                    host_name: row.get(1)?,
+                    status: row.get(2)?,
+                    output: row.get(3)?,
+                    exit_code: row.get(4)?,
+                    duration: row.get(5)?,
+                })
             })
-        })
-        .map_err(|e| e.to_string())?
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| e.to_string())?;
-    Ok(details)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(details)
+    })
+    .await?
 }
+
+fn emit_host_output(app: &Arc<Ctx>, task_id: &str, outcome: &HostExecOutcome) {
+    app.emit(
+        &format!("exec:{}:output", task_id),
+        serde_json::json!({
+            "hostId": outcome.host_id,
+            "hostName": outcome.host_name,
+            "status": outcome.status,
+            "output": outcome.output,
+            "exitCode": outcome.exit_code,
+            "duration": outcome.duration_ms,
+        }),
+    );
+}
+
 #[allow(clippy::too_many_arguments)] // Tauri command 参数与前端调用一一对应，无法合并
 pub fn execute_command(
     app: Arc<Ctx>,
@@ -118,55 +149,36 @@ pub fn execute_command(
     timeout: u64,
     quick_action_id: Option<String>,
 ) -> Result<String, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
+    // Batch-load all hosts and jump chains in at most 2 SQL queries.
+    let hosts = crate::hosts::load_hosts_batch(db, &app.registry, &host_ids)?;
 
-    let mut configs: Vec<(String, String, ssh::SshConfig)> = Vec::new();
-    for hid in &host_ids {
-        let (ip, port, auth_type, host_name, username, password, private_key, proxy_settings): HostConnectionRow = conn
-            .query_row(
-                "SELECT ip, port, auth_type, name, username, password, private_key, COALESCE(proxy_settings, '{}') FROM hosts WHERE id=?1",
-                params![hid],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?, row.get(7)?)),
-            )
-            .map_err(|e| format!("host {} not found: {}", hid, e))?;
-
-        let password = crate::hosts::resolve_host_password(hid, password)?;
-        let private_key = crate::hosts::resolve_host_private_key(hid, private_key)?;
-
-        configs.push((
-            hid.clone(),
-            host_name,
-            ssh::SshConfig {
-                host: ip,
-                port: port as u16,
-                username,
-                auth_type,
-                password,
-                private_key,
-                proxy: crate::hosts::resolve_host_proxy_settings(hid, proxy_settings)?,
-            },
-        ));
-    }
-
-    drop(conn);
-
-    let task_id_arc: Arc<str> = Arc::from(task_id.as_str());
-    let cmd_arc: Arc<str> = Arc::from(command.as_str());
     let host_count = host_ids.len() as i32;
     let host_ids_str = serde_json::to_string(&host_ids).unwrap_or_default();
-    let qa_id_for_thread = quick_action_id.clone();
+    let qa_id_for_insert = quick_action_id.clone();
 
     // Save execution history (with optional quick_action_id)
     {
         let conn = db.pool.get().map_err(|e| e.to_string())?;
         conn.execute(
             "INSERT INTO execution_history (id, command, host_ids, host_count, success_count, fail_count, started_at, duration, quick_action_id) VALUES (?1, ?2, ?3, ?4, 0, 0, datetime('now','localtime'), 0, ?5)",
-            params![task_id, command, host_ids_str, host_count, qa_id_for_thread],
-        ).map_err(|e| e.to_string())?;
+            params![task_id, command, host_ids_str, host_count, qa_id_for_insert],
+        )
+        .map_err(|e| e.to_string())?;
     }
 
-    std::thread::spawn(move || {
-        let start = std::time::Instant::now();
+    let (cancel_tx, cancel_rx) = watch::channel(false);
+    active_cancellations().insert(task_id.clone(), cancel_tx.clone());
+    if is_cancelled_in_db(db, &task_id) {
+        let _ = cancel_tx.send(true);
+    }
+    drop(cancel_tx);
+
+    let task_id_arc: Arc<str> = Arc::from(task_id.as_str());
+    let cmd_arc: Arc<str> = Arc::from(command.as_str());
+    let max_concurrent = clamp_execution_concurrency(concurrency) as usize;
+
+    ops_core::rt::spawn(async move {
+        let start = Instant::now();
         let mut success_count = 0u32;
         let mut fail_count = 0u32;
 
@@ -178,175 +190,209 @@ pub fn execute_command(
             "backend",
         );
 
-        let max_concurrent = clamp_execution_concurrency(concurrency) as usize;
-        let mut handles: VecDeque<std::thread::JoinHandle<HostExecOutcome>> = VecDeque::new();
-        let mut pending_db_writes: Vec<HostExecOutcome> = Vec::new();
+        let semaphore = Arc::new(Semaphore::new(max_concurrent));
+        let mut join_set: JoinSet<HostExecOutcome> = JoinSet::new();
+        let mut outcomes: Vec<HostExecOutcome> = Vec::with_capacity(hosts.len());
 
-        for (hid, host_name, config) in configs.into_iter() {
-            if is_cancelled(&app, &task_id_arc) {
-                fail_count += 1;
-                app.emit(
-                    &format!("exec:{}:output", task_id_arc),
-                    serde_json::json!({
-                        "hostId": hid,
-                        "hostName": host_name,
-                        "status": "failed",
-                        "output": "[已取消]",
-                        "exitCode": -1,
-                        "duration": 0,
-                    }),
-                );
+        let cancelled_outcome = |host_id: String, host_name: String| HostExecOutcome {
+            host_id,
+            host_name,
+            status: "failed",
+            output: "[已取消]".to_string(),
+            exit_code: -1,
+            duration_ms: 0,
+            record_asciinema: false,
+        };
+
+        for (hid, host_name, config, jump_configs) in hosts {
+            let mut host_cancel_rx = cancel_rx.clone();
+            if *host_cancel_rx.borrow() {
+                let outcome = cancelled_outcome(hid, host_name);
+                emit_host_output(&app, &task_id_arc, &outcome);
+                outcomes.push(outcome);
+                continue;
+            }
+
+            let permit = tokio::select! {
+                biased;
+                changed = host_cancel_rx.changed() => {
+                    if changed.is_ok() && *host_cancel_rx.borrow() {
+                        let outcome = cancelled_outcome(hid, host_name);
+                        emit_host_output(&app, &task_id_arc, &outcome);
+                        outcomes.push(outcome);
+                        continue;
+                    }
+                    match semaphore.clone().acquire_owned().await {
+                        Ok(p) => p,
+                        Err(_) => break,
+                    }
+                }
+                permit = semaphore.clone().acquire_owned() => match permit {
+                    Ok(p) => p,
+                    Err(_) => break,
+                },
+            };
+
+            if *host_cancel_rx.borrow() {
+                drop(permit);
+                let outcome = cancelled_outcome(hid, host_name);
+                emit_host_output(&app, &task_id_arc, &outcome);
+                outcomes.push(outcome);
                 continue;
             }
 
             let app_spawn = app.clone();
-            let task_id = Arc::clone(&task_id_arc);
-            let command = Arc::clone(&cmd_arc);
+            let task_id_spawn = Arc::clone(&task_id_arc);
+            let cmd_spawn = Arc::clone(&cmd_arc);
 
-            if handles.len() >= max_concurrent {
-                let old_handle = handles.pop_front().unwrap();
-                if let Ok((host_id, hn, result_flag, output, exit_code, dur)) = old_handle.join() {
-                    if result_flag == 1 {
-                        success_count += 1;
-                    } else {
-                        fail_count += 1;
+            join_set.spawn(async move {
+                let _permit = permit;
+                if *host_cancel_rx.borrow() {
+                    let outcome = HostExecOutcome {
+                        host_id: hid,
+                        host_name,
+                        status: "failed",
+                        output: "[已取消]".to_string(),
+                        exit_code: -1,
+                        duration_ms: 0,
+                        record_asciinema: false,
+                    };
+                    emit_host_output(&app_spawn, &task_id_spawn, &outcome);
+                    return outcome;
+                }
+
+                app_spawn.emit(&format!("exec:{}:start", task_id_spawn), &hid);
+                let host_start = Instant::now();
+                let pool = app_spawn.registry.clone();
+
+                // Hosts that have already started finish on their own; cancellation only skips
+                // queued/unstarted hosts (matching `vault_stop_script_run` and UI semantics).
+                match pool
+                    .execute_with_result_async(&hid, &config, &jump_configs, &cmd_spawn, timeout)
+                    .await
+                {
+                    Ok(exec_res) => {
+                        let outcome = HostExecOutcome {
+                            host_id: hid,
+                            host_name,
+                            status: if exec_res.success {
+                                "success"
+                            } else {
+                                "failed"
+                            },
+                            output: truncate_output_lossy(exec_res.output),
+                            exit_code: exec_res.exit_code,
+                            duration_ms: exec_res.duration_ms,
+                            record_asciinema: true,
+                        };
+                        emit_host_output(&app_spawn, &task_id_spawn, &outcome);
+                        outcome
                     }
-                    pending_db_writes.push((
-                        host_id.clone(),
-                        hn.clone(),
-                        result_flag,
-                        output.clone(),
-                        exit_code,
-                        dur,
-                    ));
+                    Err(err) => {
+                        let outcome = HostExecOutcome {
+                            host_id: hid,
+                            host_name,
+                            status: if err.contains("超时") {
+                                "timeout"
+                            } else {
+                                "failed"
+                            },
+                            output: truncate_output_lossy(err),
+                            exit_code: -1,
+                            duration_ms: host_start.elapsed().as_millis() as u64,
+                            record_asciinema: true,
+                        };
+                        emit_host_output(&app_spawn, &task_id_spawn, &outcome);
+                        outcome
+                    }
+                }
+            });
+        }
+
+        while let Some(res) = join_set.join_next().await {
+            match res {
+                Ok(outcome) => outcomes.push(outcome),
+                Err(err) => {
+                    eprintln!("[Exec] Host task join error: {}", err);
+                    fail_count += 1;
+                }
+            }
+        }
+
+        active_cancellations().remove(&*task_id_arc);
+
+        for outcome in &outcomes {
+            if outcome.status == "success" {
+                success_count += 1;
+            } else {
+                fail_count += 1;
+            }
+        }
+
+        let duration_ms = start.elapsed().as_millis() as i32;
+        let app_db = app.clone();
+        let task_id_db = task_id_arc.to_string();
+        let cmd_db = cmd_arc.to_string();
+        let qa_db = quick_action_id.clone();
+
+        // Single blocking offload for detail transaction, history update, and asciinema logs.
+        let _ = ops_core::rt::run_blocking(move || {
+            for outcome in &outcomes {
+                if outcome.record_asciinema {
                     let _ = ops_core::asciinema::write_asciinema_recording(
-                        &app,
-                        task_id_arc.to_string(),
-                        host_id,
-                        hn,
-                        cmd_arc.to_string(),
-                        output,
+                        &app_db,
+                        task_id_db.clone(),
+                        outcome.host_id.clone(),
+                        outcome.host_name.clone(),
+                        cmd_db.clone(),
+                        outcome.output.clone(),
                     );
                 }
             }
 
-            let handle = std::thread::spawn(move || {
-                app_spawn.emit(&format!("exec:{}:start", task_id), &hid);
-                let pool = app_spawn.registry.clone();
-
-                match pool.execute(&hid, &config, &command, timeout) {
-                    Ok(output) => {
-                        let output = truncate_output_lossy(output);
-                        app_spawn.emit(
-                            &format!("exec:{}:output", task_id),
-                            serde_json::json!({
-                                "hostId": hid,
-                                "hostName": host_name,
-                                "status": "success",
-                                "output": output,
-                                "exitCode": 0,
-                                "duration": 0,
-                            }),
-                        );
-                        (hid, host_name, 1u32, output, 0, 0u64)
-                    }
-                    Err(e) => {
-                        let e = truncate_output_lossy(e);
-                        app_spawn.emit(
-                            &format!("exec:{}:output", task_id),
-                            serde_json::json!({
-                                "hostId": hid,
-                                "hostName": host_name,
-                                "status": "failed",
-                                "output": e,
-                                "exitCode": -1,
-                                "duration": 0,
-                            }),
-                        );
-                        (hid, host_name, 0u32, e, -1, 0u64)
-                    }
-                }
-            });
-            handles.push_back(handle);
-        }
-
-        for h in handles {
-            if let Ok((host_id, hn, result_flag, output, exit_code, dur)) = h.join() {
-                if result_flag == 1 {
-                    success_count += 1;
-                } else {
-                    fail_count += 1;
-                }
-                pending_db_writes.push((
-                    host_id.clone(),
-                    hn.clone(),
-                    result_flag,
-                    output.clone(),
-                    exit_code,
-                    dur,
-                ));
-                let _ = ops_core::asciinema::write_asciinema_recording(
-                    &app,
-                    task_id_arc.to_string(),
-                    host_id,
-                    hn,
-                    cmd_arc.to_string(),
-                    output,
-                );
-            }
-        }
-
-        // Single DB lock acquisition for all detail inserts
-        {
-            let db = app.core.db.clone();
-            // 单次事务批量写入,避免逐条 INSERT 触发独立 fsync
+            let db = app_db.core.db.clone();
             if let Ok(mut conn) = db.pool.get() {
                 if let Ok(tx) = conn.transaction() {
-                    for (host_id, hn, result_flag, output, exit_code, dur) in pending_db_writes {
+                    for outcome in &outcomes {
                         if let Err(e) = tx.execute(
-                           "INSERT INTO execution_details (history_id, host_id, host_name, status, output, exit_code, duration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                           rusqlite::params![&*task_id_arc, host_id, hn, if result_flag == 1 { "success" } else { "failed" }, output, exit_code, dur as i64],
-                       ) {
-                           eprintln!("[Exec] DB insert failed host={}: {}", host_id, e);
-                       }
+                            "INSERT INTO execution_details (history_id, host_id, host_name, status, output, exit_code, duration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                            params![
+                                &task_id_db,
+                                &outcome.host_id,
+                                &outcome.host_name,
+                                outcome.status,
+                                &outcome.output,
+                                outcome.exit_code,
+                                outcome.duration_ms as i64,
+                            ],
+                        ) {
+                            eprintln!("[Exec] DB insert failed host={}: {}", outcome.host_id, e);
+                        }
+                    }
+                    let _ = tx.execute(
+                        "UPDATE execution_history SET success_count=?1, fail_count=?2, completed_at=datetime('now','localtime'), duration=?3 WHERE id=?4",
+                        params![success_count, fail_count, duration_ms, &task_id_db],
+                    );
+                    if let Some(ref qa_id) = qa_db {
+                        let qa_status = if fail_count == 0 {
+                            "success"
+                        } else if success_count == 0 {
+                            "failed"
+                        } else {
+                            "partial"
+                        };
+                        let _ = tx.execute(
+                            "UPDATE quick_actions SET last_run_at=datetime('now','localtime'), last_status=?1 WHERE id=?2",
+                            params![qa_status, qa_id],
+                        );
                     }
                     if let Err(e) = tx.commit() {
                         eprintln!("[Exec] DB transaction commit failed: {}", e);
                     }
                 }
-            };
-        }
-
-        let duration_ms = start.elapsed().as_millis() as i32;
-
-        // Update history record
-        {
-            let db = app.core.db.clone();
-            if let Ok(conn) = db.pool.get() {
-                conn.execute(
-                    "UPDATE execution_history SET success_count=?1, fail_count=?2, completed_at=datetime('now','localtime'), duration=?3 WHERE id=?4",
-                    rusqlite::params![success_count, fail_count, duration_ms, &*task_id_arc],
-                ).ok();
-            };
-        }
-
-        // Update quick_action last_run_at / last_status if triggered from a quick action
-        if let Some(ref qa_id) = quick_action_id {
-            let qa_status = if fail_count == 0 {
-                "success"
-            } else if success_count == 0 {
-                "failed"
-            } else {
-                "partial"
-            };
-            let db = app.core.db.clone();
-            if let Ok(conn) = db.pool.get() {
-                conn.execute(
-                    "UPDATE quick_actions SET last_run_at=datetime('now','localtime'), last_status=?1 WHERE id=?2",
-                    rusqlite::params![qa_status, qa_id],
-                ).ok();
-            };
-        }
+            }
+        })
+        .await;
 
         app.emit(
             &format!("exec:{}:done", task_id_arc),
@@ -387,14 +433,29 @@ pub fn execute_command(
 
     Ok(task_id)
 }
+
 pub fn get_task_output(_task_id: String) -> Result<Vec<serde_json::Value>, String> {
     Ok(vec![])
 }
+
 pub async fn cancel_execution(db: &Database, task_id: String) -> Result<(), String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    conn.execute(
-        "INSERT INTO execution_cancellations (task_id) VALUES (?1) ON CONFLICT(task_id) DO UPDATE SET cancelled_at=datetime('now','localtime')",
-        params![task_id],
-    ).map_err(|e| e.to_string())?;
+    if let Some(tx) = active_cancellations().get(&task_id) {
+        let _ = tx.send(true);
+    }
+    let pool = db.pool.clone();
+    let tid = task_id.clone();
+    ops_core::rt::run_blocking(move || -> Result<(), String> {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        conn.execute(
+            "INSERT INTO execution_cancellations (task_id) VALUES (?1) ON CONFLICT(task_id) DO UPDATE SET cancelled_at=datetime('now','localtime')",
+            params![tid],
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .await??;
+    if let Some(tx) = active_cancellations().get(&task_id) {
+        let _ = tx.send(true);
+    }
     Ok(())
 }

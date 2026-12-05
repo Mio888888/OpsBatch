@@ -15,6 +15,9 @@ pub struct LibraryStore {
     pub commands: Vec<CommandEntry>,
     pub scripts: Vec<ScriptEntry>,
     pub actions: Vec<QuickActionEntry>,
+    commands_seq: u64,
+    scripts_seq: u64,
+    actions_seq: u64,
 }
 
 impl EventEmitter<LibraryEvent> for LibraryStore {}
@@ -31,17 +34,22 @@ pub fn init(cx: &mut App) {
     cx.set_global(LibraryHandle(store));
 }
 
-type Db = std::sync::Arc<ops_ssh::Ctx>;
+type Db = ops_core::Core;
 
 impl LibraryStore {
     pub fn load_commands(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        self.commands_seq = self.commands_seq.wrapping_add(1);
+        let seq = self.commands_seq;
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let rows = ops_core::rt::run(async move { lib::list_commands(&ctx.db).await })
+            let rows = ops_core::rt::run(async move { lib::list_commands(&core.db).await })
                 .await
                 .and_then(|r| r)
                 .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
+                if this.commands_seq != seq {
+                    return;
+                }
                 this.commands = rows.iter().map(CommandEntry::from_row).collect();
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
@@ -51,13 +59,18 @@ impl LibraryStore {
     }
 
     pub fn load_scripts(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        self.scripts_seq = self.scripts_seq.wrapping_add(1);
+        let seq = self.scripts_seq;
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let rows = ops_core::rt::run(async move { lib::list_scripts(&ctx.db).await })
+            let rows = ops_core::rt::run(async move { lib::list_scripts(&core.db).await })
                 .await
                 .and_then(|r| r)
                 .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
+                if this.scripts_seq != seq {
+                    return;
+                }
                 this.scripts = rows.iter().map(ScriptEntry::from_row).collect();
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
@@ -67,13 +80,18 @@ impl LibraryStore {
     }
 
     pub fn load_actions(&mut self, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        self.actions_seq = self.actions_seq.wrapping_add(1);
+        let seq = self.actions_seq;
+        let core = crate::services::core(cx);
         cx.spawn(async move |this, cx| {
-            let rows = ops_core::rt::run(async move { qa::list_quick_actions(&ctx.db).await })
+            let rows = ops_core::rt::run(async move { qa::list_quick_actions(&core.db).await })
                 .await
                 .and_then(|r| r)
                 .unwrap_or_default();
             let _ = this.update(cx, |this, cx| {
+                if this.actions_seq != seq {
+                    return;
+                }
                 this.actions = rows.iter().map(QuickActionEntry::from_row).collect();
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
@@ -99,8 +117,8 @@ impl LibraryStore {
             Box<dyn std::future::Future<Output = Result<T, String>> + Send>,
         >,
     ) -> Task<Result<T, String>> {
-        let ctx = crate::services::ctx(cx);
-        let fut = op(ctx);
+        let core = crate::services::core(cx);
+        let fut = op(core);
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(fut).await.and_then(|r| r);
             if result.is_ok() {
@@ -194,10 +212,10 @@ impl LibraryStore {
         label: String,
         cx: &mut Context<Self>,
     ) -> Task<Result<String, String>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |_, _| {
             ops_core::rt::run(async move {
-                lib::save_script_version(&ctx.db, script_id, content, label).await
+                lib::save_script_version(&core.db, script_id, content, label).await
             })
             .await
             .and_then(|r| r)
@@ -209,9 +227,9 @@ impl LibraryStore {
         script_id: String,
         cx: &mut Context<Self>,
     ) -> Task<Vec<lib::ScriptVersion>> {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         cx.spawn(async move |_, _| {
-            ops_core::rt::run(async move { lib::list_script_versions(&ctx.db, script_id).await })
+            ops_core::rt::run(async move { lib::list_script_versions(&core.db, script_id).await })
                 .await
                 .and_then(|r| r)
                 .unwrap_or_default()

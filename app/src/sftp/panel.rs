@@ -65,6 +65,16 @@ impl Render for DragPreview {
     }
 }
 
+enum CachedPreviewBody {
+    Image(Arc<Image>),
+    Text(SharedString),
+}
+
+struct CachedPreview {
+    key: (u64, Side, String, usize),
+    body: CachedPreviewBody,
+}
+
 pub struct SftpPanel {
     store: Entity<SftpStore>,
     host_id: String,
@@ -76,9 +86,13 @@ pub struct SftpPanel {
     local_focus: FocusHandle,
     remote_focus: FocusHandle,
     show_transfers: bool,
-    /// Playback of the previewed audio file: (file path, player or the reason it could not start).
-    audio: Option<(String, Result<AudioPlayback, String>)>,
+    /// 当前预览音频会话：(seq, side, path) 与播放器实例或初始化失败原因。
+    audio: Option<((u64, Side, String), Result<AudioPlayback, String>)>,
+    audio_loading_key: Option<(u64, Side, String)>,
+    audio_seq: u64,
+    _audio_load: Option<Task<()>>,
     _audio_tick: Option<Task<()>>,
+    preview_cache: Option<CachedPreview>,
     _subs: Vec<Subscription>,
 }
 
@@ -134,7 +148,11 @@ impl SftpPanel {
             remote_focus: cx.focus_handle(),
             show_transfers: true,
             audio: None,
+            audio_loading_key: None,
+            audio_seq: 0,
+            _audio_load: None,
             _audio_tick: None,
+            preview_cache: None,
             _subs: subs,
         };
         this.connect(cx);
@@ -142,39 +160,139 @@ impl SftpPanel {
         this
     }
 
+    fn sync_audio_tick(&mut self, cx: &mut Context<Self>) {
+        let should_tick = self
+            .audio
+            .as_ref()
+            .and_then(|(_, res)| res.as_ref().ok())
+            .is_some_and(|a| !a.is_paused() && !a.finished());
+        if !should_tick {
+            self._audio_tick = None;
+            return;
+        }
+        if self._audio_tick.is_some() {
+            return;
+        }
+        // 仅在音频处于实际播放态时开启 250ms 进度刷新；暂停/播完/关闭后自动停止
+        self._audio_tick = Some(cx.spawn(async move |this, cx| loop {
+            cx.background_executor()
+                .timer(Duration::from_millis(250))
+                .await;
+            let keep = this
+                .update(cx, |this, cx| {
+                    let playing = this
+                        .audio
+                        .as_ref()
+                        .and_then(|(_, res)| res.as_ref().ok())
+                        .is_some_and(|a| !a.is_paused() && !a.finished());
+                    if !playing {
+                        this._audio_tick = None;
+                    }
+                    cx.notify();
+                    playing
+                })
+                .unwrap_or(false);
+            if !keep {
+                break;
+            }
+        }));
+    }
+
     /// Start (or drop) audio playback to follow the preview overlay.
     fn sync_audio(&mut self, cx: &mut Context<Self>) {
-        let wanted = self
-            .store
-            .read(cx)
-            .preview
-            .as_ref()
-            .filter(|p| kinds::preview_kind(&p.entry.name) == PreviewKind::Audio)
-            .and_then(|p| p.data.clone().map(|d| (p.entry.path.clone(), d)));
-        match wanted {
-            Some((path, data)) => {
-                if self.audio.as_ref().is_some_and(|(p, _)| *p == path) {
-                    return;
-                }
-                self.audio = Some((path, AudioPlayback::start(data)));
-                // a light ticker keeps the clock and progress bar moving while something plays
-                self._audio_tick = Some(cx.spawn(async move |this, cx| loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(250))
-                        .await;
-                    if this
-                        .update(cx, |this, cx| {
-                            if this.audio.is_some() {
-                                cx.notify()
-                            }
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                }));
+        struct ReadyAudio {
+            key: (u64, Side, String),
+            preloaded: Option<Result<AudioPlayback, String>>,
+            bytes: Vec<u8>,
+        }
+
+        enum WantedAudio {
+            AlreadyActive,
+            Ready(Box<ReadyAudio>),
+            None,
+        }
+
+        let wanted = {
+            let store = self.store.read(cx);
+            let active_cache_key = store.preview.as_ref().and_then(|p| {
+                p.data
+                    .as_ref()
+                    .map(|d| (p.seq, p.side, p.entry.path.clone(), d.len()))
+            });
+            if self.preview_cache.as_ref().map(|c| &c.key) != active_cache_key.as_ref() {
+                self.preview_cache = None;
             }
-            None => {
+            match store
+                .preview
+                .as_ref()
+                .filter(|p| kinds::preview_kind(&p.entry.name) == PreviewKind::Audio)
+            {
+                Some(p) => {
+                    let key = (p.seq, p.side, p.entry.path.clone());
+                    if self.audio.as_ref().is_some_and(|(k, _)| k == &key)
+                        || self.audio_loading_key.as_ref() == Some(&key)
+                    {
+                        WantedAudio::AlreadyActive
+                    } else if let Some(data_ref) = p.data.as_ref() {
+                        let preloaded = p
+                            .preloaded_audio
+                            .as_ref()
+                            .and_then(|slot| slot.lock().unwrap_or_else(|e| e.into_inner()).take());
+                        let bytes = if preloaded.is_some() {
+                            Vec::new()
+                        } else {
+                            data_ref.clone()
+                        };
+                        WantedAudio::Ready(Box::new(ReadyAudio {
+                            key,
+                            preloaded,
+                            bytes,
+                        }))
+                    } else {
+                        WantedAudio::None
+                    }
+                }
+                None => WantedAudio::None,
+            }
+        };
+        match wanted {
+            WantedAudio::AlreadyActive => {}
+            WantedAudio::Ready(ready) => {
+                let ReadyAudio {
+                    key,
+                    preloaded,
+                    bytes,
+                } = *ready;
+                if let Some(res) = preloaded {
+                    self.audio_seq += 1;
+                    self.audio_loading_key = None;
+                    self._audio_load = None;
+                    self.audio = Some((key, res));
+                    self.sync_audio_tick(cx);
+                } else {
+                    self.audio_seq += 1;
+                    let seq = self.audio_seq;
+                    self.audio_loading_key = Some(key.clone());
+                    self._audio_tick = None;
+                    self._audio_load = Some(cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_spawn(async move { AudioPlayback::start_paused(bytes) })
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if this.audio_seq == seq {
+                                this.audio_loading_key = None;
+                                this.audio = Some((key, res));
+                                this.sync_audio_tick(cx);
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+            WantedAudio::None => {
+                self.audio_seq += 1;
+                self.audio_loading_key = None;
+                self._audio_load = None;
                 self.audio = None;
                 self._audio_tick = None;
             }
@@ -633,7 +751,7 @@ impl SftpPanel {
         let (entries, loading, error, path, selected, ready, session) = {
             let s = self.store.read(cx);
             (
-                s.entries(side).to_vec(),
+                s.entries_arc(side),
                 if side == Side::Local {
                     s.local_loading
                 } else {
@@ -809,7 +927,6 @@ impl SftpPanel {
             }
         } else {
             let count = entries.len();
-            let entries = Arc::new(entries);
             let sel = selected.clone();
             uniform_list(
                 if side == Side::Local {
@@ -1127,6 +1244,7 @@ impl SftpPanel {
                                             a.pause()
                                         }
                                     }
+                                    this.sync_audio_tick(cx);
                                     cx.notify();
                                 })),
                         )
@@ -1139,6 +1257,7 @@ impl SftpPanel {
                                         let _ = a.seek(Duration::ZERO);
                                         a.play();
                                     }
+                                    this.sync_audio_tick(cx);
                                     cx.notify();
                                 })),
                         ),
@@ -1158,25 +1277,39 @@ impl SftpPanel {
         }
     }
 
-    fn preview_overlay(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn preview_overlay(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
         let theme = cx.theme().clone();
-        let p = self.store.read(cx).preview.clone()?;
-        let kind = kinds::preview_kind(&p.entry.name);
-        let body: AnyElement = if p.loading {
+        let (side, entry_name, entry_path, entry_size, loading, error, external, seq, data_len) = {
+            let s = self.store.read(cx);
+            let p = s.preview.as_ref()?;
+            (
+                p.side,
+                p.entry.name.clone(),
+                p.entry.path.clone(),
+                p.entry.size,
+                p.loading,
+                p.error.clone(),
+                p.external,
+                p.seq,
+                p.data.as_ref().map(|d| d.len()),
+            )
+        };
+        let kind = kinds::preview_kind(&entry_name);
+        let body: AnyElement = if loading {
             div()
                 .p_3()
                 .text_size(px(12.))
                 .text_color(theme.muted_foreground)
                 .child(t!("sftp.loadingFiles"))
                 .into_any_element()
-        } else if let Some(e) = &p.error {
+        } else if let Some(e) = error {
             div()
                 .p_3()
                 .text_size(px(12.))
                 .text_color(theme.danger)
-                .child(e.clone())
+                .child(e)
                 .into_any_element()
-        } else if p.external {
+        } else if external {
             v_flex()
                 .id("sftp-preview-external")
                 .test_support()
@@ -1188,7 +1321,7 @@ impl SftpPanel {
                     div()
                         .text_size(px(13.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child(p.entry.name.clone()),
+                        .child(entry_name.clone()),
                 )
                 .child(
                     div()
@@ -1196,7 +1329,7 @@ impl SftpPanel {
                         .text_color(theme.muted_foreground)
                         .child(format!(
                             "{} · {}",
-                            kinds::format_size(p.entry.size),
+                            kinds::format_size(entry_size),
                             t!("sftp.externalHint")
                         )),
                 )
@@ -1210,63 +1343,84 @@ impl SftpPanel {
                         })),
                 )
                 .into_any_element()
-        } else if let Some(bytes) = &p.data {
-            let mono = |text: String| {
+        } else if let Some(len) = data_len {
+            let mono = |text: SharedString| {
                 div()
                     .id("sftp-preview-text")
                     .p_3()
                     .size_full()
                     .overflow_y_scroll()
-                    .font_family("Menlo")
+                    .font_family(crate::theme::mono_font())
                     .text_size(px(11.))
                     .child(text)
                     .into_any_element()
             };
-            match kind {
-                PreviewKind::Image => {
-                    let format = match kinds::mime_for_image(&p.entry.name) {
-                        "image/jpeg" => Some(ImageFormat::Jpeg),
-                        "image/gif" => Some(ImageFormat::Gif),
-                        "image/svg+xml" => Some(ImageFormat::Svg),
-                        "image/webp" => Some(ImageFormat::Webp),
-                        "image/bmp" => Some(ImageFormat::Bmp),
-                        "image/png" => Some(ImageFormat::Png),
-                        _ => None,
-                    };
-                    match format {
-                        Some(f) => div()
-                            .size_full()
-                            .p_3()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                img(ImageSource::Image(Arc::new(Image::from_bytes(
-                                    f,
-                                    bytes.clone(),
-                                ))))
+            if kind == PreviewKind::Audio {
+                self.audio_controls(&entry_name, cx)
+            } else {
+                let key = (seq, side, entry_path, len);
+                let cache_hit = self.preview_cache.as_ref().is_some_and(|c| c.key == key);
+                if !cache_hit {
+                    let built = self
+                        .store
+                        .read(cx)
+                        .preview
+                        .as_ref()
+                        .and_then(|p| p.data.as_deref())
+                        .map(|bytes| match kind {
+                            PreviewKind::Image => {
+                                let format = match kinds::mime_for_image(&entry_name) {
+                                    "image/jpeg" => Some(ImageFormat::Jpeg),
+                                    "image/gif" => Some(ImageFormat::Gif),
+                                    "image/svg+xml" => Some(ImageFormat::Svg),
+                                    "image/webp" => Some(ImageFormat::Webp),
+                                    "image/bmp" => Some(ImageFormat::Bmp),
+                                    "image/png" => Some(ImageFormat::Png),
+                                    _ => None,
+                                };
+                                match format {
+                                    Some(f) => CachedPreviewBody::Image(Arc::new(
+                                        Image::from_bytes(f, bytes.to_vec()),
+                                    )),
+                                    None => {
+                                        CachedPreviewBody::Text(kinds::hex_dump(bytes, 16).into())
+                                    }
+                                }
+                            }
+                            PreviewKind::Text => {
+                                let text = String::from_utf8_lossy(bytes);
+                                let shown: SharedString = if text.chars().count() > 100_000 {
+                                    format!(
+                                        "{}{}",
+                                        text.chars().take(100_000).collect::<String>(),
+                                        t!("sftp.truncated")
+                                    )
+                                    .into()
+                                } else {
+                                    text.into_owned().into()
+                                };
+                                CachedPreviewBody::Text(shown)
+                            }
+                            _ => CachedPreviewBody::Text(kinds::hex_dump(bytes, 16).into()),
+                        });
+                    self.preview_cache = built.map(|body| CachedPreview { key, body });
+                }
+                match self.preview_cache.as_ref().map(|c| &c.body) {
+                    Some(CachedPreviewBody::Image(image)) => div()
+                        .size_full()
+                        .p_3()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(
+                            img(ImageSource::Image(image.clone()))
                                 .max_w_full()
                                 .max_h_full(),
-                            )
-                            .into_any_element(),
-                        None => mono(kinds::hex_dump(bytes, 16)),
-                    }
-                }
-                PreviewKind::Audio => self.audio_controls(&p.entry.name, cx),
-                PreviewKind::Text => {
-                    let text = String::from_utf8_lossy(bytes);
-                    let shown: String = if text.chars().count() > 100_000 {
-                        format!(
-                            "{}{}",
-                            text.chars().take(100_000).collect::<String>(),
-                            t!("sftp.truncated")
                         )
-                    } else {
-                        text.into_owned()
-                    };
-                    mono(shown)
+                        .into_any_element(),
+                    Some(CachedPreviewBody::Text(text)) => mono(text.clone()),
+                    None => div().into_any_element(),
                 }
-                _ => mono(kinds::hex_dump(bytes, 16)),
             }
         } else {
             div().into_any_element()
@@ -1294,7 +1448,7 @@ impl SftpPanel {
                                 .truncate()
                                 .text_size(px(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(p.entry.name.clone()),
+                                .child(entry_name),
                         )
                         .child(
                             Button::new("sftp-preview-close")

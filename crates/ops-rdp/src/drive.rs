@@ -44,6 +44,15 @@ const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 const STATUS_DISK_FULL: u32 = 0xC000_007F;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
+const STATUS_TOO_MANY_OPENED_FILES: u32 = 0xC000_011F;
+
+/// MS-RDPEFS 2.2.1.5.1 `Information` values missing from ironrdp-rdpdr constants.
+const INFO_FILE_CREATED: u8 = 0x02;
+const INFO_FILE_EXISTS: u8 = 0x04;
+const INFO_FILE_DOES_NOT_EXIST: u8 = 0x05;
+
+/// 单会话允许同时打开的最大文件/目录句柄数量，防句柄泄漏与 fd 耗尽。
+const MAX_OPEN_HANDLES: usize = 1024;
 
 /// One read never returns more than this (the remote machine asks for what its application wants, up to 4 GiB).
 const MAX_READ: u32 = 1 << 20;
@@ -201,8 +210,11 @@ impl DriveBackend {
     }
 
     fn insert(&mut self, path: PathBuf, node: Node, delete_on_close: bool) -> u32 {
-        let id = self.next_file_id;
-        self.next_file_id = self.next_file_id.wrapping_add(1).max(1);
+        let mut id = self.next_file_id.max(1);
+        while self.open.contains_key(&id) {
+            id = id.wrapping_add(1).max(1);
+        }
+        self.next_file_id = id.wrapping_add(1).max(1);
         self.open.insert(
             id,
             Open {
@@ -225,6 +237,13 @@ impl DriveBackend {
                 information,
             })
         };
+        if self.open.len() >= MAX_OPEN_HANDLES {
+            return reply(
+                NtStatus::from(STATUS_TOO_MANY_OPENED_FILES),
+                0,
+                Information::empty(),
+            );
+        }
         let path = match self.resolve(&r.path) {
             Ok(p) => p,
             Err(status) => return reply(status, 0, Information::empty()),
@@ -256,7 +275,11 @@ impl DriveBackend {
                     );
                 }
                 if disposition == CreateDisposition::FILE_CREATE {
-                    return reply(NtStatus::OBJECT_NAME_COLLISION, 0, Information::empty());
+                    return reply(
+                        NtStatus::OBJECT_NAME_COLLISION,
+                        0,
+                        Information::from_bits_retain(INFO_FILE_EXISTS),
+                    );
                 }
                 if matches!(
                     disposition,
@@ -274,7 +297,11 @@ impl DriveBackend {
                     return reply(NtStatus::NOT_A_DIRECTORY, 0, Information::empty());
                 }
                 if disposition == CreateDisposition::FILE_CREATE {
-                    return reply(NtStatus::OBJECT_NAME_COLLISION, 0, Information::empty());
+                    return reply(
+                        NtStatus::OBJECT_NAME_COLLISION,
+                        0,
+                        Information::from_bits_retain(INFO_FILE_EXISTS),
+                    );
                 }
                 let overwrite = matches!(
                     disposition,
@@ -305,14 +332,22 @@ impl DriveBackend {
                     disposition,
                     CreateDisposition::FILE_OPEN | CreateDisposition::FILE_OVERWRITE
                 ) {
-                    return reply(NtStatus::NO_SUCH_FILE, 0, Information::empty());
+                    return reply(
+                        NtStatus::NO_SUCH_FILE,
+                        0,
+                        Information::from_bits_retain(INFO_FILE_DOES_NOT_EXIST),
+                    );
                 }
                 if wants_directory {
                     return match fs::create_dir(&path) {
                         Ok(()) => {
                             let id =
                                 self.insert(path, Node::Dir { pending: None }, delete_on_close);
-                            reply(NtStatus::SUCCESS, id, Information::FILE_SUPERSEDED)
+                            reply(
+                                NtStatus::SUCCESS,
+                                id,
+                                Information::from_bits_retain(INFO_FILE_CREATED),
+                            )
                         }
                         Err(e) => reply(create_status_of(&e), 0, Information::empty()),
                     };
@@ -325,7 +360,11 @@ impl DriveBackend {
                 {
                     Ok(file) => {
                         let id = self.insert(path, Node::File(file), delete_on_close);
-                        reply(NtStatus::SUCCESS, id, Information::FILE_SUPERSEDED)
+                        reply(
+                            NtStatus::SUCCESS,
+                            id,
+                            Information::from_bits_retain(INFO_FILE_CREATED),
+                        )
                     }
                     Err(e) => reply(create_status_of(&e), 0, Information::empty()),
                 }

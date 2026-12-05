@@ -317,7 +317,7 @@ impl AppearanceSection {
 
     fn load_fonts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         cx.spawn_in(window, async move |this, cx| {
-            let fonts = crate::sftp::store::blocking(|| {
+            let fonts = crate::services::blocking(|| {
                 ops_core::rt::block_on(ops_core::settings::list_system_font_families())
             })
             .await

@@ -31,19 +31,31 @@ pub struct AudioPlayback {
 }
 
 impl AudioPlayback {
-    /// Open the default output device and start playing `bytes` from the beginning.
-    pub fn start(bytes: Vec<u8>) -> Result<Self, String> {
-        let info = probe(&bytes)?;
+    /// 打开默认音频输出设备并按暂停态加载音频，等待用户主动播放。
+    pub fn start_paused(bytes: Vec<u8>) -> Result<Self, String> {
         let decoder = Decoder::new(Cursor::new(bytes)).map_err(|e| e.to_string())?;
+        let info = AudioInfo {
+            duration: decoder.total_duration(),
+            sample_rate: decoder.sample_rate().get(),
+            channels: decoder.channels().get(),
+        };
         let mut sink = DeviceSinkBuilder::open_default_sink().map_err(|e| e.to_string())?;
         sink.log_on_drop(false);
         let player = Player::connect_new(sink.mixer());
+        player.pause();
         player.append(decoder);
         Ok(Self {
             _sink: sink,
             player,
             info,
         })
+    }
+
+    /// Open the default output device and start playing `bytes` from the beginning.
+    pub fn start(bytes: Vec<u8>) -> Result<Self, String> {
+        let playback = Self::start_paused(bytes)?;
+        playback.play();
+        Ok(playback)
     }
 
     pub fn info(&self) -> &AudioInfo {

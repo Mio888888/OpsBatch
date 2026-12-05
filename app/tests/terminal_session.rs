@@ -63,8 +63,7 @@ fn tracked_execute_command_returns_exit_code_and_clean_output(cx: &mut TestAppCo
         cx.update(|cx| w.read(cx).tab(&key).unwrap().state == ConnState::Connected)
     });
     let pane = active_pane(cx).unwrap();
-    // Let the shell print its prompt first so the tracked command is not typed into startup noise.
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
 
     let mut rx = cx.update(|cx| {
@@ -108,7 +107,7 @@ fn dangerous_command_is_blocked_until_confirmed(cx: &mut TestAppContext) {
         cx.update(|cx| w.read(cx).tab(&key).unwrap().state == ConnState::Connected)
     });
     let pane = active_pane(cx).unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
 
     // "rm -rf /<dir>" matches the built-in rule; the first Enter must not reach the shell.
@@ -118,7 +117,7 @@ fn dangerous_command_is_blocked_until_confirmed(cx: &mut TestAppContext) {
     cx.update(|cx| pane.update(cx, |p, cx| p.send_user_text(&cmd, cx)));
     cx.update(|cx| pane.update(cx, |p, cx| p.send_user_text("\r", cx)));
     wait_until(cx, "warning shown", |cx| pane_has(cx, "OpsBatch"));
-    std::thread::sleep(std::time::Duration::from_millis(500));
+    cx.run_until_parked();
     assert!(victim.exists(), "blocked: nothing deleted yet");
 
     // Second Enter confirms.
@@ -329,7 +328,8 @@ fn opsbatch_bg_runs_detached_and_reports_pid_and_log(cx: &mut TestAppContext) {
     wait_until(cx, "connected", |cx| {
         cx.update(|cx| w.read(cx).tab(&key).unwrap().state == ConnState::Connected)
     });
-    std::thread::sleep(std::time::Duration::from_millis(800));
+    let pane = active_pane(cx).unwrap();
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
     type_line(cx, "opsbatch bg echo BGJOB$((20+22))");
     wait_until(cx, "pid reported", |cx| pane_has(cx, "PID="));

@@ -29,6 +29,13 @@ impl PerfMonitor {
                 .and_then(|r| r);
             let alive = this
                 .update(cx, |this, cx| {
+                    let prev_state = (
+                        this.cpu_label(),
+                        this.memory_label(),
+                        this.error,
+                        this.cpu_percent.unwrap_or(0.0).round() as i64,
+                        process_memory_bar_percent(this.memory_mb).round() as i64,
+                    );
                     match snapshot {
                         Ok(current) => {
                             this.cpu_percent =
@@ -39,7 +46,17 @@ impl PerfMonitor {
                         }
                         Err(_) => this.error = true,
                     }
-                    cx.notify();
+                    let next_state = (
+                        this.cpu_label(),
+                        this.memory_label(),
+                        this.error,
+                        this.cpu_percent.unwrap_or(0.0).round() as i64,
+                        process_memory_bar_percent(this.memory_mb).round() as i64,
+                    );
+                    // 仅当展示文案或进度条百分比实际变化时才通知重绘
+                    if next_state != prev_state {
+                        cx.notify();
+                    }
                 })
                 .is_ok();
             if !alive {
@@ -84,9 +101,8 @@ fn chip(
     percent: f64,
     value: String,
     min_value_w: f32,
-    cx: &App,
+    ui: crate::theme::UiColors,
 ) -> impl IntoElement {
-    let ui = crate::theme::ui(cx);
     div()
         .h_flex()
         .items_center()
@@ -148,7 +164,7 @@ impl Render for PerfMonitor {
             .border_color(ui.border)
             .bg(ui.card.opacity(0.68))
             .when(self.error, |d| d.opacity(0.62))
-            .child(chip("CPU", cpu, self.cpu_label(), 26., cx))
-            .child(chip("MEM", mem, self.memory_label(), 48., cx))
+            .child(chip("CPU", cpu, self.cpu_label(), 26., ui))
+            .child(chip("MEM", mem, self.memory_label(), 48., ui))
     }
 }

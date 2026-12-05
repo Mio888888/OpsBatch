@@ -15,10 +15,89 @@ use ops_i18n::t;
 use ops_ssh::sftp::TreeNode;
 
 use super::{base_name, decode_text, guess_language, window_label};
-use crate::sftp::store::blocking;
+use crate::services::blocking;
 use crate::window::{self, WindowKind};
 
 const MAX_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+fn text_hash(text: &str) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn save_and_load(weak: WeakEntity<EditorWindow>, path: String, window: &mut Window, cx: &mut App) {
+    let Some(this) = weak.upgrade() else { return };
+    let task = this.update(cx, |this, cx| this.save(window, cx));
+    window
+        .spawn(cx, async move |cx| {
+            if task.await.is_ok() {
+                let _ = cx.update(|w, cx| {
+                    if let Some(t) = weak.upgrade() {
+                        let ready = {
+                            let state = t.read(cx);
+                            !state.saving && !state.dirty
+                        };
+                        if ready {
+                            t.update(cx, |t, cx| t.load_file(path, w, cx));
+                        }
+                    }
+                });
+            }
+        })
+        .detach();
+}
+
+fn open_unsaved_dialog(
+    window: &mut Window,
+    cx: &mut App,
+    title: String,
+    on_dont_save: impl Fn(&mut Window, &mut App) + 'static,
+    on_save: impl Fn(&mut Window, &mut App) + 'static,
+) {
+    let on_dont_save = std::rc::Rc::new(on_dont_save);
+    let on_save = std::rc::Rc::new(on_save);
+    window.open_dialog(cx, move |dialog, _, _| {
+        let on_dont_save = on_dont_save.clone();
+        let on_save = on_save.clone();
+        dialog
+            .title(title.clone())
+            .overlay_closable(true)
+            .keyboard(true)
+            .close_button(true)
+            .child(div().text_size(px(13.)).child(t!("editor.unsavedPrompt")))
+            .footer(
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Button::new("editor-unsaved-cancel")
+                            .label(t!("common.cancel"))
+                            .on_click(|_, window, cx| window.close_dialog(cx)),
+                    )
+                    .child(
+                        Button::new("editor-unsaved-dont-save")
+                            .label(t!("editor.dontSave"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_dont_save(window, cx);
+                            }),
+                    )
+                    .child(
+                        Button::new("editor-unsaved-save")
+                            .primary()
+                            .label(t!("editor.save"))
+                            .on_click(move |_, window, cx| {
+                                window.close_dialog(cx);
+                                on_save(window, cx);
+                            }),
+                    )
+                    .into_any_element(),
+            )
+    });
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EditorMode {
@@ -36,6 +115,9 @@ pub struct EditorWindow {
     current_name: Option<String>,
     editor: Option<Entity<EditorState>>,
     original: String,
+    original_len: usize,
+    original_hash: u64,
+    last_title: Option<String>,
     loading: bool,
     saving: bool,
     dirty: bool,
@@ -45,6 +127,7 @@ pub struct EditorWindow {
     expanded: HashMap<String, bool>,
     error: Option<String>,
     load_seq: u64,
+    save_seq: u64,
     _sub: Option<Subscription>,
 }
 
@@ -83,6 +166,9 @@ impl EditorWindow {
             current_name: None,
             editor: None,
             original: String::new(),
+            original_len: 0,
+            original_hash: 0,
+            last_title: None,
             loading: false,
             saving: false,
             dirty: false,
@@ -91,6 +177,7 @@ impl EditorWindow {
             expanded: HashMap::new(),
             error: None,
             load_seq: 0,
+            save_seq: 0,
             _sub: None,
         };
         match this.mode {
@@ -165,7 +252,9 @@ impl EditorWindow {
 
     /// Load `path` into a fresh editor (a new state per file because the grammar is fixed at construction).
     pub fn load_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_seq += 1;
+        self.load_seq = self.load_seq.wrapping_add(1);
+        self.save_seq = self.save_seq.wrapping_add(1);
+        self.saving = false;
         let seq = self.load_seq;
         self.loading = true;
         self.error = None;
@@ -196,11 +285,19 @@ impl EditorWindow {
                         this._sub =
                             Some(cx.subscribe(&state, |this, state, ev: &InputEvent, cx| {
                                 if matches!(ev, InputEvent::Change) {
-                                    this.dirty = state.read(cx).value().as_ref() != this.original;
-                                    cx.notify();
+                                    let v = state.read(cx).value();
+                                    let dirty = v.len() != this.original_len
+                                        || text_hash(v.as_ref()) != this.original_hash
+                                        || v.as_ref() != this.original;
+                                    if dirty != this.dirty {
+                                        this.dirty = dirty;
+                                        cx.notify();
+                                    }
                                 }
                             }));
                         this.editor = Some(state);
+                        this.original_len = text.len();
+                        this.original_hash = text_hash(&text);
                         this.original = text;
                         this.dirty = false;
                         this.current_path = Some(path.clone());
@@ -215,17 +312,47 @@ impl EditorWindow {
         .detach();
     }
 
-    fn update_title(&self, window: &mut Window) {
+    fn update_title(&mut self, window: &mut Window) {
         let name = self
             .current_name
             .clone()
             .unwrap_or_else(|| base_name(&self.path));
-        window.set_window_title(&format!(
+        let title = format!(
             "{}{} - {}",
             if self.dirty { "● " } else { "" },
             name,
             t!("editor.remoteEdit")
-        ));
+        );
+        if self.last_title.as_deref() != Some(title.as_str()) {
+            window.set_window_title(&title);
+            self.last_title = Some(title);
+        }
+    }
+
+    fn pick_file(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.current_path.as_deref() == Some(path.as_str()) {
+            return;
+        }
+        if !self.dirty && !self.saving {
+            self.load_file(path, window, cx);
+            return;
+        }
+        let weak = cx.entity().downgrade();
+        let (w1, w2, p1, p2) = (weak.clone(), weak, path.clone(), path);
+        open_unsaved_dialog(
+            window,
+            cx,
+            t!("editor.confirmSwitch"),
+            move |w, cx| {
+                if let Some(t) = w2.upgrade() {
+                    let p = p2.clone();
+                    t.update(cx, |t, cx| t.load_file(p, w, cx));
+                }
+            },
+            move |w, cx| {
+                save_and_load(w1.clone(), p1.clone(), w, cx);
+            },
+        );
     }
 
     // ---- saving ----
@@ -236,12 +363,16 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
+        if self.saving {
+            return cx.spawn(async move |_, _| Err("正在保存，请稍候".to_string()));
+        }
         let (Some(path), Some(editor)) = (self.current_path.clone(), self.editor.clone()) else {
             return cx.spawn(async move |_, _| Ok(()));
         };
-        if self.saving {
-            return cx.spawn(async move |_, _| Ok(()));
-        }
+        self.save_seq = self.save_seq.wrapping_add(1);
+        let save_seq = self.save_seq;
+        let load_seq = self.load_seq;
+        let save_path = path.clone();
         let content = editor.read(cx).value().to_string();
         self.saving = true;
         self.error = None;
@@ -262,14 +393,29 @@ impl EditorWindow {
             .await;
             let r = result.clone();
             let _ = this.update_in(cx, |this, window, cx| {
-                this.saving = false;
+                if this.save_seq == save_seq {
+                    this.saving = false;
+                }
+                if this.load_seq != load_seq
+                    || this.current_path.as_deref() != Some(save_path.as_str())
+                {
+                    cx.notify();
+                    return;
+                }
                 match result {
                     Ok(()) => {
+                        this.original_len = saved.len();
+                        this.original_hash = text_hash(&saved);
                         this.original = saved;
                         this.dirty = this
                             .editor
                             .as_ref()
-                            .map(|e| e.read(cx).value().as_ref() != this.original)
+                            .map(|e| {
+                                let v = e.read(cx).value();
+                                v.len() != this.original_len
+                                    || text_hash(v.as_ref()) != this.original_hash
+                                    || v.as_ref() != this.original
+                            })
                             .unwrap_or(false);
                     }
                     Err(e) => this.error = Some(e),
@@ -287,40 +433,49 @@ impl EditorWindow {
             let Some(this) = weak.upgrade() else {
                 return true;
             };
-            if !this.read(cx).dirty {
-                return true;
+            {
+                let state = this.read(cx);
+                if !state.dirty && !state.saving {
+                    return true;
+                }
             }
             let (w1, w2) = (weak.clone(), weak.clone());
-            window.open_alert_dialog(cx, move |alert, _, _| {
-                let (w1, w2) = (w1.clone(), w2.clone());
-                alert
-                    .confirm()
-                    .title(t!("editor.confirmClose"))
-                    .description(t!("editor.unsavedPrompt"))
-                    .show_cancel(true)
-                    .ok_text(t!("editor.save"))
-                    .cancel_text(t!("editor.dontSave"))
-                    .on_ok(move |_, window, cx| {
-                        let Some(this) = w1.upgrade() else {
-                            return true;
-                        };
-                        let task = this.update(cx, |this, cx| this.save(window, cx));
-                        window
-                            .spawn(cx, async move |cx| {
-                                let _ = task.await;
-                                let _ = cx.update(|window, _| window.remove_window());
-                            })
-                            .detach();
-                        true
-                    })
-                    .on_cancel(move |_, window, cx| {
-                        if let Some(this) = w2.upgrade() {
-                            this.update(cx, |this, _| this.dirty = false);
-                        }
-                        window.remove_window();
-                        true
-                    })
-            });
+            open_unsaved_dialog(
+                window,
+                cx,
+                t!("editor.confirmClose"),
+                move |window, cx| {
+                    if let Some(this) = w2.upgrade() {
+                        this.update(cx, |this, _| {
+                            this.dirty = false;
+                            this.saving = false;
+                        });
+                    }
+                    window.remove_window();
+                },
+                move |window, cx| {
+                    let Some(this) = w1.upgrade() else {
+                        return;
+                    };
+                    let w_check = w1.clone();
+                    let task = this.update(cx, |this, cx| this.save(window, cx));
+                    window
+                        .spawn(cx, async move |cx| {
+                            if task.await.is_ok() {
+                                let _ = cx.update(|window, cx| {
+                                    let can_close = w_check.upgrade().is_none_or(|this| {
+                                        let state = this.read(cx);
+                                        !state.saving && !state.dirty
+                                    });
+                                    if can_close {
+                                        window.remove_window();
+                                    }
+                                });
+                            }
+                        })
+                        .detach();
+                },
+            );
             false
         });
     }
@@ -426,7 +581,7 @@ impl EditorWindow {
                                 if is_dir {
                                     this.toggle_dir(depth, &path, cx);
                                 } else {
-                                    this.load_file(path.clone(), window, cx);
+                                    this.pick_file(path.clone(), window, cx);
                                 }
                             }))
                             .child(if node.is_dir {

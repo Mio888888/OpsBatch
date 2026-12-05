@@ -62,8 +62,9 @@ fn open_local_via_ui(cx: &mut TestAppContext, fx: &Fixture) {
                 .is_some_and(|t| t.state == ConnState::Connected)
         })
     });
-    // Let the shell print its prompt and the layout settle.
-    std::thread::sleep(std::time::Duration::from_millis(600));
+    // Wait until the shell prints its prompt and the layout settles.
+    let pane = active_pane(cx);
+    common::wait_shell_ready(cx, &pane);
     cx.run_until_parked();
     win(cx, fx, |w, cx| w.render_frame(cx));
 }
@@ -142,14 +143,11 @@ fn keyboard_ime_and_resize_reach_the_shell(cx: &mut TestAppContext) {
         cx.update(|cx| p.read(cx).buffer_text().matches("UI42OK").count() >= 2)
     });
     win(cx, &fx, |w, cx| {
-        w.input("sleep 30", cx);
+        w.input("echo SLEEP_GO; sleep 30", cx);
         w.press("enter", cx);
     });
-    std::thread::sleep(std::time::Duration::from_millis(700));
-    cx.run_until_parked();
+    wait_until(cx, "sleep command running", |cx| pane_has(cx, "SLEEP_GO"));
     win(cx, &fx, |w, cx| w.press("ctrl-c", cx));
-    std::thread::sleep(std::time::Duration::from_millis(400));
-    cx.run_until_parked();
     win(cx, &fx, |w, cx| {
         w.input("echo AFTER$((1+1))", cx);
         w.press("enter", cx);
@@ -181,19 +179,61 @@ fn paste_uses_bracketed_mode_only_when_requested_and_copy_reads_the_selection(
     let _s = serial();
     let fx = common::setup(cx, |_| {});
     open_local_via_ui(cx, &fx);
+    focus_pane(cx, &fx);
     let pane = active_pane(cx);
+    cx.update(|cx| {
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(String::new()));
+    });
+    // With bracketed paste enabled, pasting puts the text on the line without executing until Enter.
     cx.update(|cx| pane.update(cx, |p, cx| p.paste_text("echo PASTED$((3+4))", cx)));
-    // Bracketed paste puts the text on the line without running it; Enter does.
+    wait_until(cx, "pasted text shown on prompt", |cx| {
+        pane_has(cx, "PASTED$((3+4))")
+    });
+    assert!(
+        !pane_has(cx, "PASTED7"),
+        "bracketed paste must not auto-execute"
+    );
     cx.update(|cx| pane.update(cx, |p, cx| p.send_user_text("\r", cx)));
     wait_until(cx, "pasted text executed", |cx| pane_has(cx, "PASTED7"));
-    // Select all and read it back.
+
+    // Select all and copy through the shortcut: clipboard receives the selected terminal text.
+    let (select_all, copy) = if cfg!(target_os = "macos") {
+        ("cmd-a", "cmd-c")
+    } else {
+        ("ctrl-shift-a", "ctrl-shift-c")
+    };
+    win(cx, &fx, |w, cx| w.press(select_all, cx));
+    let selected = pane.read_with(cx, |p, _| p.selection_text());
+    assert!(
+        selected.as_deref().is_some_and(|s| s.contains("PASTED7")),
+        "select-all did not capture PASTED7: {selected:?}"
+    );
+    win(cx, &fx, |w, cx| w.press(copy, cx));
+    let copied = cx.update(|cx| cx.read_from_clipboard().and_then(|c| c.text()));
+    assert!(
+        copied.as_deref().is_some_and(|s| s.contains("PASTED7")),
+        "copy did not write selection to clipboard: {copied:?}"
+    );
+
+    // When bracketed paste mode is turned off, paste emits plain text (no CSI 200~ wrappers).
     cx.update(|cx| {
         pane.update(cx, |p, cx| {
-            p.send_user_text("", cx);
+            p.send_user_text("printf '\\033[?2004l'; cat\r", cx);
         })
     });
-    let text = cx.update(|cx| pane.update(cx, |p, _| p.buffer_text()));
-    assert!(text.contains("PASTED7"));
+    wait_until(cx, "bracketed paste mode off", |cx| {
+        !pane.read_with(cx, |p, _| {
+            p.engine()
+                .mode()
+                .contains(alacritty_terminal::term::TermMode::BRACKETED_PASTE)
+        })
+    });
+    cx.update(|cx| pane.update(cx, |p, cx| p.paste_text("PLAIN_NO_BRACKET", cx)));
+    cx.update(|cx| pane.update(cx, |p, cx| p.send_user_text("\r\x04", cx)));
+    wait_until(cx, "plain paste echoed", |cx| {
+        pane_has(cx, "PLAIN_NO_BRACKET")
+    });
+    assert!(!pane.read_with(cx, |p, _| p.buffer_text()).contains("200~"));
 }
 
 #[gpui_kit::test]
@@ -512,7 +552,10 @@ fn remote_tab_shows_monitor_and_all_bottom_tabs_and_auth_failure_can_be_repaired
     wait_until(cx, "reconnected with the new key", |cx| {
         cx.update(|cx| wsp.read(cx).tab(&locked_key).unwrap().state == ConnState::Connected)
     });
-    cx.update(|cx| assert!(!dialog.read(cx).is_saving() || true));
+    wait_until(cx, "auth retry dialog finished saving", |cx| {
+        cx.update(|cx| !dialog.read(cx).is_saving())
+    });
+    cx.update(|cx| assert!(!dialog.read(cx).is_saving()));
 }
 
 #[gpui_kit::test]
@@ -570,7 +613,7 @@ fn mouse_selects_text_wheel_scrolls_history_and_tabs_survive_window_recreation(
         "selection text: {selected:?}"
     );
     win(cx, &fx, |w, cx| w.click(pane_element_id(&sid), cx));
-    assert!(pane.read_with(cx, |p, _| p.selection_text()).is_none() || true);
+    assert!(pane.read_with(cx, |p, _| p.selection_text()).is_none());
 
     // Closing the window (tray) keeps sessions: a new window shows the same tab and the same pane.
     let wsp = ws(cx);

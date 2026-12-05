@@ -49,13 +49,38 @@ where
     F::Output: Send + 'static,
 {
     let (tx, rx) = flume::bounded(1);
+    let handle = spawn(fut);
     spawn(async move {
-        let _ = tx.send_async(fut.await).await;
+        let out = handle
+            .await
+            .map_err(|e| format!("background task failed: {e}"));
+        let _ = tx.send_async(out).await;
     });
     async move {
-        rx.recv_async()
+        match rx.recv_async().await {
+            Ok(res) => res,
+            Err(_) => Err("task cancelled".to_string()),
+        }
+    }
+}
+
+/// Run blocking closure `f` on the tokio blocking pool and await its result from ANY executor.
+pub async fn run_blocking<F, R>(f: F) -> Result<R, String>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (tx, rx) = flume::bounded(1);
+    let handle = spawn_blocking(f);
+    spawn(async move {
+        let out = handle
             .await
-            .map_err(|_| "task cancelled".to_string())
+            .map_err(|e| format!("blocking task failed: {e}"));
+        let _ = tx.send_async(out).await;
+    });
+    match rx.recv_async().await {
+        Ok(res) => res,
+        Err(_) => Err("blocking task cancelled".to_string()),
     }
 }
 

@@ -1,24 +1,62 @@
 //! SFTP browser state (port of `stores/sftp.ts`): remote + local listings, transfers, bookmarks, preview.
 
 use std::collections::HashMap;
-use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use ops_core::pathnames::{basename_from_path, dirname_from_path, join_path};
 use ops_ssh::sftp::FileEntry;
 use serde::{Deserialize, Serialize};
 
-/// Run blocking backend code (the sync SFTP/forward services `block_on` internally) off the UI and async threads.
-pub fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, String> + Send + 'static,
-) -> impl Future<Output = Result<T, String>> {
-    let fut = ops_core::rt::run(async move {
-        tokio::task::spawn_blocking(f)
-            .await
-            .map_err(|e| e.to_string())?
-    });
-    async move { fut.await.and_then(|r| r) }
+pub use crate::services::blocking;
+
+const MAX_PREVIEW_TEMP_DIRS: usize = 16;
+const MAX_TRANSFER_HISTORY: usize = 200;
+const PREVIEW_TEMP_TTL: std::time::Duration = std::time::Duration::from_secs(10 * 60);
+const STARTUP_ORPHAN_PREVIEW_TTL: std::time::Duration = std::time::Duration::from_secs(60 * 60);
+
+/// 将远端文件名收敛为安全的单层临时文件名，防止目录穿越或空/保留段注入。
+fn sanitize_preview_filename(raw: &str) -> String {
+    let last = raw.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    let cleaned: String = last
+        .chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(
+                    c,
+                    '/' | '\\' | '\0' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+                )
+        })
+        .collect();
+    let cleaned = cleaned.trim_start_matches('.').trim();
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        "preview.bin".to_string()
+    } else {
+        cleaned.to_string()
+    }
+}
+
+async fn cleanup_orphan_preview_dirs(root: PathBuf, max_age: std::time::Duration) {
+    let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
+        return;
+    };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let Ok(meta) = entry.metadata().await else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let expired = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| mtime.elapsed().ok())
+            .is_some_and(|age| age >= max_age);
+        if expired {
+            let _ = tokio::fs::remove_dir_all(entry.path()).await;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -66,7 +104,7 @@ pub struct Bookmark {
     pub side: Side,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Preview {
     pub side: Side,
     pub entry: FileEntry,
@@ -75,6 +113,9 @@ pub struct Preview {
     pub error: Option<String>,
     /// Video / PDF / font: nothing is loaded, the user opens it with the system app.
     pub external: bool,
+    pub(crate) seq: u64,
+    pub(crate) preloaded_audio:
+        Option<Arc<Mutex<Option<Result<super::audio::AudioPlayback, String>>>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -95,8 +136,8 @@ pub struct SftpStore {
     pub session: SessionState,
     pub remote_path: String,
     pub local_path: String,
-    pub remote_entries: Vec<FileEntry>,
-    pub local_entries: Vec<FileEntry>,
+    pub remote_entries: Arc<Vec<FileEntry>>,
+    pub local_entries: Arc<Vec<FileEntry>>,
     pub remote_loading: bool,
     pub local_loading: bool,
     pub remote_error: Option<String>,
@@ -112,6 +153,8 @@ pub struct SftpStore {
     remote_seq: u64,
     local_seq: u64,
     open_seq: u64,
+    preview_seq: u64,
+    preview_temp_dirs: Vec<(PathBuf, std::time::Instant)>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -127,6 +170,12 @@ pub fn sftp_store(cx: &App) -> Entity<SftpStore> {
 pub fn init(cx: &mut App) {
     let store = cx.new(SftpStore::new);
     cx.set_global(SftpHandle(store));
+}
+
+pub fn close_if_initialized(cx: &mut App) {
+    if let Some(store) = cx.try_global::<SftpHandle>().map(|h| h.0.clone()) {
+        store.update(cx, |s, cx| s.close_session(cx));
+    }
 }
 
 const BOOKMARKS_KEY: &str = "sftpBookmarks";
@@ -182,13 +231,18 @@ impl SftpStore {
             }
         }));
 
+        let orphan_root = ctx.core.data_dir().join("previews");
+        ops_core::rt::spawn(async move {
+            cleanup_orphan_preview_dirs(orphan_root, STARTUP_ORPHAN_PREVIEW_TTL).await;
+        });
+
         Self {
             host_id: None,
             session: SessionState::Idle,
             remote_path: "/".into(),
             local_path: String::new(),
-            remote_entries: Vec::new(),
-            local_entries: Vec::new(),
+            remote_entries: Arc::new(Vec::new()),
+            local_entries: Arc::new(Vec::new()),
             remote_loading: false,
             local_loading: false,
             remote_error: None,
@@ -203,6 +257,8 @@ impl SftpStore {
             remote_seq: 0,
             local_seq: 0,
             open_seq: 0,
+            preview_seq: 0,
+            preview_temp_dirs: Vec::new(),
             _tasks: tasks,
         }
     }
@@ -212,7 +268,7 @@ impl SftpStore {
     /// Open the SFTP channel of `host_id` and list its home directory. Switching hosts resets the remote side.
     pub fn open_session(&mut self, host_id: &str, cx: &mut Context<Self>) {
         if self.host_id.as_deref() != Some(host_id) {
-            self.remote_entries.clear();
+            self.remote_entries = Arc::new(Vec::new());
             self.remote_path = "/".into();
             self.selected_remote = None;
             self.remote_error = None;
@@ -246,11 +302,24 @@ impl SftpStore {
         .detach();
     }
 
+    fn cleanup_temp_previews(&mut self) {
+        let dirs = std::mem::take(&mut self.preview_temp_dirs);
+        if !dirs.is_empty() {
+            std::thread::spawn(move || {
+                for (dir, _) in dirs {
+                    let _ = std::fs::remove_dir_all(dir);
+                }
+            });
+        }
+    }
+
     pub fn close_session(&mut self, cx: &mut Context<Self>) {
         let Some(host) = self.host_id.take() else {
             return;
         };
         self.open_seq += 1;
+        self.preview_seq += 1;
+        self.preview = None;
         self.session = SessionState::Idle;
         let ctx = crate::services::ctx(cx);
         let _ = ops_ssh::sftp::sftp_close(&ctx.sftp, host);
@@ -268,8 +337,15 @@ impl SftpStore {
 
     pub fn entries(&self, side: Side) -> &[FileEntry] {
         match side {
-            Side::Local => &self.local_entries,
-            Side::Remote => &self.remote_entries,
+            Side::Local => self.local_entries.as_slice(),
+            Side::Remote => self.remote_entries.as_slice(),
+        }
+    }
+
+    pub fn entries_arc(&self, side: Side) -> Arc<Vec<FileEntry>> {
+        match side {
+            Side::Local => Arc::clone(&self.local_entries),
+            Side::Remote => Arc::clone(&self.remote_entries),
         }
     }
 
@@ -316,7 +392,7 @@ impl SftpStore {
                         this.remote_loading = false;
                         match result {
                             Ok(entries) => {
-                                this.remote_entries = entries;
+                                this.remote_entries = Arc::new(entries);
                                 this.remote_path = path;
                                 this.selected_remote = None;
                             }
@@ -347,7 +423,7 @@ impl SftpStore {
                         this.local_loading = false;
                         match result {
                             Ok(entries) => {
-                                this.local_entries = entries;
+                                this.local_entries = Arc::new(entries);
                                 this.local_path = path;
                                 this.selected_local = None;
                             }
@@ -419,6 +495,7 @@ impl SftpStore {
             duration_ms: None,
             error: None,
         });
+        self.prune_transfers();
         cx.notify();
         let task_id = id.clone();
         cx.spawn(async move |this, cx| {
@@ -539,8 +616,30 @@ impl SftpStore {
                 cx,
             );
         }
+        self.prune_transfers();
         cx.emit(SftpEvent::TransferFinished { success });
         cx.notify();
+    }
+
+    /// 限制传输历史条数上限，优先清理最早的已终结记录并重建索引，防止长期使用后内存无界增长。
+    fn prune_transfers(&mut self) {
+        if self.transfers.len() <= MAX_TRANSFER_HISTORY {
+            return;
+        }
+        let mut to_remove = self.transfers.len() - MAX_TRANSFER_HISTORY;
+        self.transfers.retain(|t| {
+            if to_remove > 0 && matches!(t.status, TransferStatus::Done | TransferStatus::Error) {
+                to_remove -= 1;
+                false
+            } else {
+                true
+            }
+        });
+        self.transfer_index.clear();
+        self.transfer_index.reserve(self.transfers.len());
+        for (ix, t) in self.transfers.iter().enumerate() {
+            self.transfer_index.insert(t.id.clone(), ix);
+        }
     }
 
     pub fn active_transfers(&self) -> usize {
@@ -684,6 +783,8 @@ impl SftpStore {
         if entry.is_dir {
             return;
         }
+        self.preview_seq += 1;
+        let seq = self.preview_seq;
         let kind = super::kinds::preview_kind(&entry.name);
         if kind.opens_externally() {
             self.preview = Some(Preview {
@@ -693,6 +794,8 @@ impl SftpStore {
                 loading: false,
                 error: None,
                 external: true,
+                seq,
+                preloaded_audio: None,
             });
             cx.notify();
             return;
@@ -704,6 +807,8 @@ impl SftpStore {
             loading: true,
             error: None,
             external: false,
+            seq,
+            preloaded_audio: None,
         });
         cx.notify();
         let ctx = crate::services::ctx(cx);
@@ -712,10 +817,9 @@ impl SftpStore {
         cx.spawn(async move |this, cx| {
             let max = kind.read_limit();
             let result = ops_core::rt::run(async move {
-                use base64::Engine as _;
-                let b64 = match side {
+                let bytes = match side {
                     Side::Remote => {
-                        ops_ssh::sftp::sftp_read_file(
+                        ops_ssh::sftp::sftp_read_file_bytes(
                             ctx,
                             host.ok_or("no SFTP session")?,
                             path,
@@ -724,12 +828,26 @@ impl SftpStore {
                         .await?
                     }
                     Side::Local => {
-                        ops_ssh::local_fs::local_read_file(&ctx.local_fs, path, Some(max)).await?
+                        use base64::Engine as _;
+                        let b64 = ops_ssh::local_fs::local_read_file(&ctx.local_fs, path, Some(max))
+                            .await?;
+                        base64::engine::general_purpose::STANDARD
+                            .decode(b64)
+                            .map_err(|e| e.to_string())?
                     }
                 };
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
+                if kind == super::kinds::PreviewKind::Audio {
+                    // 音频直接将字节所有权交给解码器并以暂停态预加载，避免额外拷贝与后台自动出声
+                    let audio_res = tokio::task::spawn_blocking(move || {
+                        super::audio::AudioPlayback::start_paused(bytes)
+                    })
+                    .await
                     .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                    Ok::<_, String>((Vec::new(), Some(Arc::new(Mutex::new(Some(audio_res))))))
+                } else {
+                    Ok::<_, String>((bytes, None))
+                }
             })
             .await
             .and_then(|r| r);
@@ -737,11 +855,14 @@ impl SftpStore {
                 if let Some(p) = this
                     .preview
                     .as_mut()
-                    .filter(|p| p.entry.path == entry.path && p.side == side)
+                    .filter(|p| p.seq == seq && p.entry.path == entry.path && p.side == side)
                 {
                     p.loading = false;
                     match result {
-                        Ok(bytes) => p.data = Some(bytes),
+                        Ok((bytes, audio)) => {
+                            p.data = Some(bytes);
+                            p.preloaded_audio = audio;
+                        }
                         Err(e) => p.error = Some(e),
                     }
                     cx.notify();
@@ -761,7 +882,7 @@ impl SftpStore {
         let Some(p) = self.preview.as_mut() else {
             return;
         };
-        let (side, entry) = (p.side, p.entry.clone());
+        let (seq, side, entry) = (p.seq, p.side, p.entry.clone());
         if side == Side::Local {
             let opener = self.system_opener.clone();
             opener(std::path::Path::new(&entry.path), cx);
@@ -770,12 +891,24 @@ impl SftpStore {
         let Some(host) = self.host_id.clone() else {
             return;
         };
+        let dir = crate::services::ctx(cx)
+            .core
+            .data_dir()
+            .join("previews")
+            .join(new_id("pv"));
+        let safe_name = sanitize_preview_filename(&entry.name);
+        let target = dir.join(&safe_name);
+        if target.parent() != Some(dir.as_path()) {
+            p.loading = false;
+            p.error = Some("无效的预览文件名".to_string());
+            cx.notify();
+            return;
+        }
         p.loading = true;
         p.error = None;
         cx.notify();
         let ctx = crate::services::ctx(cx);
-        let dir = ctx.core.data_dir().join("previews").join(new_id("pv"));
-        let target = dir.join(&entry.name);
+        let dir_for_cleanup = dir.clone();
         let (remote, local, task_id) = (
             entry.path.clone(),
             target.display().to_string(),
@@ -783,13 +916,48 @@ impl SftpStore {
         );
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-                ops_ssh::sftp::sftp_download(ctx, host, remote, local, task_id).await
+                tokio::fs::create_dir_all(&dir)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let res = ops_ssh::sftp::sftp_download(ctx, host, remote, local, task_id).await;
+                if res.is_err() {
+                    let _ = tokio::fs::remove_dir_all(&dir).await;
+                }
+                res
             })
             .await
             .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
-                if let Some(p) = this.preview.as_mut().filter(|p| p.entry.path == entry.path) {
+                if result.is_ok() {
+                    let now = std::time::Instant::now();
+                    this.preview_temp_dirs.push((dir_for_cleanup, now));
+                    let mut stale = Vec::new();
+                    let mut retained = Vec::with_capacity(this.preview_temp_dirs.len());
+                    for (path, created_at) in this.preview_temp_dirs.drain(..) {
+                        if now.duration_since(created_at) >= PREVIEW_TEMP_TTL {
+                            stale.push(path);
+                        } else {
+                            retained.push((path, created_at));
+                        }
+                    }
+                    if retained.len() > MAX_PREVIEW_TEMP_DIRS {
+                        let excess = retained.len() - MAX_PREVIEW_TEMP_DIRS;
+                        stale.extend(retained.drain(..excess).map(|(p, _)| p));
+                    }
+                    this.preview_temp_dirs = retained;
+                    if !stale.is_empty() {
+                        ops_core::rt::spawn(async move {
+                            for dir in stale {
+                                let _ = tokio::fs::remove_dir_all(dir).await;
+                            }
+                        });
+                    }
+                }
+                if let Some(p) = this
+                    .preview
+                    .as_mut()
+                    .filter(|p| p.seq == seq && p.side == side && p.entry.path == entry.path)
+                {
                     p.loading = false;
                     match result {
                         Ok(()) => {
@@ -806,6 +974,7 @@ impl SftpStore {
     }
 
     pub fn close_preview(&mut self, cx: &mut Context<Self>) {
+        self.preview_seq += 1;
         self.preview = None;
         cx.notify();
     }
@@ -843,5 +1012,11 @@ impl SftpStore {
                 log::warn!("could not save SFTP bookmarks: {e}");
             }
         });
+    }
+}
+
+impl Drop for SftpStore {
+    fn drop(&mut self) {
+        self.cleanup_temp_previews();
     }
 }

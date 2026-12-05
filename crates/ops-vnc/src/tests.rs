@@ -175,7 +175,12 @@ async fn run(
     tokio::spawn(async move {
         let _ = mock_server(ss, version, sec, "alice", "pw12").await;
     });
-    let (info, mut r, mut w) = connect(cs, &opts("alice", cpass)).await?;
+    let client_opts = match sec {
+        SEC_ARD => opts("alice", cpass),
+        SEC_VNC => opts("", cpass),
+        _ => opts("", ""),
+    };
+    let (info, mut r, mut w) = connect(cs, &client_opts).await?;
     w.request_update(false).await?;
     loop {
         if let ServerEvent::Update(rects) = r.next_event().await? {
@@ -342,20 +347,54 @@ async fn a_server_that_hangs_up_says_at_which_handshake_step() {
 
 #[test]
 fn security_choice_follows_the_filled_in_fields() {
-    // username + password: ARD when offered, otherwise the VNC password
+    // username + password: 仅允许 ARD，禁止静默降级到 VNC 密码或 None
     assert_eq!(choose_security(&[1, 2, 30], true, true), Some(SEC_ARD));
-    assert_eq!(choose_security(&[2], true, true), Some(SEC_VNC));
-    // password only: the VNC password, never ARD with an empty account name
+    assert_eq!(choose_security(&[2], true, true), None);
+    assert_eq!(choose_security(&[1], true, true), None);
+    // password only: 仅允许 VNC 密码，禁止静默降级到 None，也不尝试 ARD
     assert_eq!(choose_security(&[1, 2, 30], false, true), Some(SEC_VNC));
+    assert_eq!(choose_security(&[1], false, true), None);
     assert_eq!(choose_security(&[30, 35], false, true), None);
-    // nothing filled in: only servers without authentication
+    // nothing filled in: 仅接受无认证
     assert_eq!(choose_security(&[1, 2], false, false), Some(SEC_NONE));
     assert_eq!(choose_security(&[2], false, false), None);
     assert_eq!(choose_security(&[5, 6], true, true), None);
 
     assert!(no_usable_security("RFB 003.889", &[30, 35], false, true).contains("VNC 用户名"));
     assert!(no_usable_security("RFB 003.008", &[2], false, false).contains("请填写 VNC 密码"));
-    assert!(no_usable_security("RFB 003.008", &[19], true, true).contains("不支持"));
+    assert!(no_usable_security("RFB 003.008", &[1], false, true).contains("拒绝静默降级"));
+    assert!(no_usable_security("RFB 003.008", &[2], true, true).contains("防止认证降级"));
+    assert!(no_usable_security("RFB 003.008", &[19], false, false).contains("不支持"));
+}
+
+#[tokio::test]
+async fn refuses_silent_downgrade_to_none_on_rfb38_and_rfb33() {
+    for (version, offer) in [
+        (&b"RFB 003.008\n"[..], &[1u8, SEC_NONE][..]),
+        (b"RFB 003.003\n", &[0, 0, 0, SEC_NONE]),
+    ] {
+        let (client, mut server) = tokio::io::duplex(1 << 16);
+        tokio::spawn(async move {
+            server.write_all(version).await.unwrap();
+            read_exact_vec(&mut server, 12).await;
+            server.write_all(offer).await.unwrap();
+        });
+        let err = connect(
+            client,
+            &Options {
+                username: None,
+                password: Some("pw12".into()),
+                shared: true,
+            },
+        )
+        .await
+        .err()
+        .expect("配置了密码时必须拒绝降级到 SEC_NONE");
+        assert!(
+            err.to_string().contains("拒绝静默降级") || err.to_string().contains("无认证"),
+            "{err}"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -917,7 +956,10 @@ fn classic_cut_text_handles_utf8_and_latin1_fallback() {
     assert_eq!(decode_legacy_cut_text(&utf8_msg[8..]), "你好，世界 😀");
 
     // 兼容 Windows \r\n 换行与纯 Latin-1 字节回退
-    assert_eq!(decode_legacy_cut_text("line1\r\nline2".as_bytes()), "line1\nline2");
+    assert_eq!(
+        decode_legacy_cut_text("line1\r\nline2".as_bytes()),
+        "line1\nline2"
+    );
     assert_eq!(decode_legacy_cut_text(&[0xe9]), "é");
 }
 
@@ -941,8 +983,14 @@ async fn apple_rfb_omits_extended_clipboard_encoding() {
         // Apple ARD post-init: ViewerInfo(66) + SetMode(4) + SetDisplay(8) + AutoPasteboard(8)
         assert_eq!(read_exact_vec(&mut ss, 66).await[0], 0x21);
         assert_eq!(read_exact_vec(&mut ss, 4).await, [0x0a, 0, 0, 1]);
-        assert_eq!(read_exact_vec(&mut ss, 8).await, [0x0d, 1, 0, 0, 0, 0, 0, 0]);
-        assert_eq!(read_exact_vec(&mut ss, 8).await, [0x15, 0, 0, 1, 0, 0, 0, 0]);
+        assert_eq!(
+            read_exact_vec(&mut ss, 8).await,
+            [0x0d, 1, 0, 0, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            read_exact_vec(&mut ss, 8).await,
+            [0x15, 0, 0, 1, 0, 0, 0, 0]
+        );
         read_exact_vec(&mut ss, 20).await;
         let hdr = read_exact_vec(&mut ss, 4).await;
         let n = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
@@ -970,7 +1018,8 @@ async fn extended_clipboard_negotiates_and_syncs_utf8_both_ways() {
 
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
-    let (srv_got_tx, mut srv_got_rx) = tokio::sync::mpsc::unbounded_channel::<(i32, u32, Vec<u8>)>();
+    let (srv_got_tx, mut srv_got_rx) =
+        tokio::sync::mpsc::unbounded_channel::<(i32, u32, Vec<u8>)>();
     let (srv_key_tx, mut srv_key_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, bool)>();
     let (srv_cmd_tx, mut srv_cmd_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
 
@@ -1130,7 +1179,10 @@ async fn extended_clipboard_negotiates_and_syncs_utf8_both_ways() {
         .unwrap()
         .unwrap();
     assert!(slen < 0 && (flags & CLIP_ACTION_PROVIDE) != 0 && (flags & CLIP_FORMAT_UTF8) != 0);
-    assert_eq!(decode_extended_clipboard_utf8(&payload).unwrap(), "本地粘贴内容");
+    assert_eq!(
+        decode_extended_clipboard_utf8(&payload).unwrap(),
+        "本地粘贴内容"
+    );
     let key = tokio::time::timeout(Duration::from_secs(3), srv_key_rx.recv())
         .await
         .unwrap()
@@ -1147,7 +1199,10 @@ async fn extended_clipboard_negotiates_and_syncs_utf8_both_ways() {
             tokio::time::timeout(Duration::from_millis(200), srv_got_rx.recv()).await
         {
             if slen < 0 && (flags & CLIP_ACTION_CAPS) == 0 && (flags & CLIP_ACTION_PROVIDE) != 0 {
-                assert_eq!(decode_extended_clipboard_utf8(&payload).unwrap(), "本地粘贴内容");
+                assert_eq!(
+                    decode_extended_clipboard_utf8(&payload).unwrap(),
+                    "本地粘贴内容"
+                );
                 saw_provide_repush = true;
                 break;
             }
@@ -1261,13 +1316,17 @@ async fn type_text_command_sends_key_press_and_release_sequence() {
             tokio::time::timeout(Duration::from_millis(200), seen_rx.recv()).await
         {
             got.extend(chunk);
-            if got.windows(expected.len()).any(|w| w == expected.as_slice()) {
+            if got
+                .windows(expected.len())
+                .any(|w| w == expected.as_slice())
+            {
                 break;
             }
         }
     }
     assert!(
-        got.windows(expected.len()).any(|w| w == expected.as_slice()),
+        got.windows(expected.len())
+            .any(|w| w == expected.as_slice()),
         "expected sequential TypeText key frames, got {got:?}"
     );
     session.disconnect();
@@ -1275,9 +1334,7 @@ async fn type_text_command_sends_key_press_and_release_sequence() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn paste_and_copy_commands_send_clipboard_then_paced_chords() {
-    use crate::client::{
-        ard_fetch_pasteboard_message, encode_apple_packed_text, key_message,
-    };
+    use crate::client::{ard_fetch_pasteboard_message, encode_apple_packed_text, key_message};
     use crate::config::VncHostConfig;
     use crate::keys::{XK_CONTROL_L, XK_SUPER_L};
     use crate::session::{start_session, VncCommand, VncEvent};
@@ -1456,9 +1513,12 @@ fn apple_packed_text_roundtrip_utf8_utf16_and_multiflavor() {
     // 3. 大于 64KB 文本的往返编解码
     let huge = "远程剪贴板-0123456789\n".repeat(4000);
     let huge_packed = encode_apple_packed_text(&huge).unwrap();
-    let huge_uncomp =
-        u32::from_be_bytes([huge_packed[8], huge_packed[9], huge_packed[10], huge_packed[11]])
-            as usize;
+    let huge_uncomp = u32::from_be_bytes([
+        huge_packed[8],
+        huge_packed[9],
+        huge_packed[10],
+        huge_packed[11],
+    ]) as usize;
     assert_eq!(
         decode_apple_packed_text(&huge_packed[16..], huge_uncomp).unwrap(),
         Some(huge)
@@ -1495,7 +1555,11 @@ fn apple_packed_text_roundtrip_utf8_utf16_and_multiflavor() {
     }
     let (sz1, z1) = build_archive_with_flavors(&[
         ("public.png", &[("public.uti", "image/png")], b"PNGDATA"),
-        ("custom.flavor", &[("public.uti", "public.utf16-plain-text")], &utf16_le_bom),
+        (
+            "custom.flavor",
+            &[("public.uti", "public.utf16-plain-text")],
+            &utf16_le_bom,
+        ),
     ]);
     assert_eq!(
         decode_apple_packed_text(&z1, sz1).unwrap(),
@@ -1526,8 +1590,7 @@ async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let (srv_clip_tx, mut srv_clip_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-    let (srv_key_tx, mut srv_key_rx) =
-        tokio::sync::mpsc::unbounded_channel::<(u32, bool, u32)>();
+    let (srv_key_tx, mut srv_key_rx) = tokio::sync::mpsc::unbounded_channel::<(u32, bool, u32)>();
     let (srv_ptr_tx, mut srv_ptr_rx) = tokio::sync::mpsc::unbounded_channel::<u8>();
     let (srv_fetch_tx, mut srv_fetch_rx) = tokio::sync::mpsc::unbounded_channel::<()>();
 
@@ -1619,7 +1682,9 @@ async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
         s.write_all(&u).await.unwrap();
 
         // 插入 Apple 无关控制帧（0x04, 0x07, 0x51）+ MiscStatus 剪贴板变更通知 (0x14 cmd=2)
-        s.write_all(&[0x04, 0x07, 0x51, 0, 2, 0xaa, 0xbb]).await.unwrap();
+        s.write_all(&[0x04, 0x07, 0x51, 0, 2, 0xaa, 0xbb])
+            .await
+            .unwrap();
         s.write_all(&[0x14, 0, 0, 4, 0, 1, 0, 2]).await.unwrap();
 
         // 解析客户端后续发来的帧
@@ -1694,7 +1759,9 @@ async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
         loop {
             match events.recv_timeout(Duration::from_secs(5)).unwrap() {
                 VncEvent::Connected {
-                    name: n, apple: true, ..
+                    name: n,
+                    apple: true,
+                    ..
                 } => name = n,
                 VncEvent::Clipboard(t) => break (name, t),
                 VncEvent::Closed { reason, .. } => panic!("closed early: {reason:?}"),
@@ -1706,9 +1773,11 @@ async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
     .unwrap();
     assert_eq!(info_name, "Mac mini");
     assert_eq!(got_clip, "来自 Mac 剪贴板");
-    assert!(tokio::time::timeout(Duration::from_secs(3), srv_fetch_rx.recv())
-        .await
-        .is_ok());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(3), srv_fetch_rx.recv())
+            .await
+            .is_ok()
+    );
 
     session.send(VncCommand::Clipboard("来自外部的中文".into()));
     session.send(VncCommand::Key {
@@ -1743,6 +1812,240 @@ async fn apple_rfb_syncs_pasteboard_both_ways_and_handles_ard_messages() {
     );
 
     session.disconnect();
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn closed_event_send_does_not_block_tokio_when_channel_is_full() {
+    use crate::session::{send_closed_event, VncEvent};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    // 1) Full channel: a concurrent task on the SAME single-threaded Tokio runtime must still
+    //    make progress and drain one slot so Closed is delivered asynchronously.
+    let (tx, rx) = flume::bounded::<VncEvent>(2);
+    tx.try_send(VncEvent::Bell).unwrap();
+    tx.try_send(VncEvent::Bell).unwrap();
+
+    let progressed = Arc::new(AtomicBool::new(false));
+    let progressed_bg = progressed.clone();
+    let rx_bg = rx.clone();
+    let drainer = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        progressed_bg.store(true, Ordering::SeqCst);
+        let _ = rx_bg.recv_async().await.unwrap();
+    });
+
+    let delivered = send_closed_event(
+        &tx,
+        VncEvent::Closed {
+            clean: true,
+            reason: None,
+        },
+        Duration::from_secs(2),
+    )
+    .await;
+    drainer.await.unwrap();
+    assert!(
+        progressed.load(Ordering::SeqCst),
+        "single-threaded runtime must not be blocked"
+    );
+    assert!(
+        delivered,
+        "Closed event should be delivered once space frees up"
+    );
+
+    let remaining: Vec<VncEvent> = rx.try_iter().collect();
+    assert!(matches!(
+        remaining.last(),
+        Some(VncEvent::Closed { clean: true, .. })
+    ));
+
+    // 2) Full channel with no consumer: must time out cleanly without blocking sibling tasks.
+    let (tx2, _rx2) = flume::bounded::<VncEvent>(1);
+    tx2.try_send(VncEvent::Bell).unwrap();
+    let tick_ran = Arc::new(AtomicBool::new(false));
+    let tick_bg = tick_ran.clone();
+    let ticker = tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        tick_bg.store(true, Ordering::SeqCst);
+    });
+    let delivered_timeout = send_closed_event(
+        &tx2,
+        VncEvent::Closed {
+            clean: false,
+            reason: Some("full".into()),
+        },
+        Duration::from_millis(60),
+    )
+    .await;
+    ticker.await.unwrap();
+    assert!(tick_ran.load(Ordering::SeqCst));
+    assert!(!delivered_timeout);
+
+    // 3) Disconnected receiver: returns immediately without waiting for timeout.
+    let (tx3, rx3) = flume::bounded::<VncEvent>(1);
+    drop(rx3);
+    let started = tokio::time::Instant::now();
+    let delivered_disc = send_closed_event(
+        &tx3,
+        VncEvent::Closed {
+            clean: true,
+            reason: None,
+        },
+        Duration::from_secs(5),
+    )
+    .await;
+    assert!(!delivered_disc);
+    assert!(started.elapsed() < Duration::from_secs(1));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_exit_with_full_event_channel_delivers_closed_when_drained() {
+    use crate::config::VncHostConfig;
+    use crate::session::{start_session, VncEvent};
+    use std::time::Duration;
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.008\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        s.write_all(&[1, SEC_NONE]).await.unwrap();
+        let mut one = [0u8; 1];
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u32(0).await.unwrap();
+        s.read_exact(&mut one).await.unwrap();
+        s.write_u16(4).await.unwrap();
+        s.write_u16(2).await.unwrap();
+        s.write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        s.write_u32(4).await.unwrap();
+        s.write_all(b"mock").await.unwrap();
+        let mut setup = [0u8; 20 + 4 + 24 + 10];
+        s.read_exact(&mut setup).await.unwrap();
+        // Flood more than VNC_EVENT_CHANNEL_CAPACITY (64) Bell (0x02) frames, then close.
+        s.write_all(&[2u8; 80]).await.unwrap();
+        let _ = s.shutdown().await;
+    });
+
+    let session = start_session(VncHostConfig {
+        host: "127.0.0.1".into(),
+        port,
+        username: None,
+        password: None,
+        shared: true,
+        view_only: false,
+        proxy: None,
+    });
+
+    // Let the session fill the bounded event channel while we don't consume yet.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+
+    // Now drain asynchronously and verify the Closed event arrives cleanly.
+    let mut saw_closed = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout(Duration::from_secs(1), session.events.recv_async()).await {
+            Ok(Ok(VncEvent::Closed { .. })) => {
+                saw_closed = true;
+                break;
+            }
+            Ok(Ok(_)) => continue,
+            Ok(Err(_)) | Err(_) => break,
+        }
+    }
+    assert!(
+        saw_closed,
+        "expected Closed event after draining full channel"
+    );
+}
+
+#[tokio::test]
+async fn rfb33_rejects_security_types_above_u8_max() {
+    use tokio::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    tokio::spawn(async move {
+        let (mut s, _) = listener.accept().await.unwrap();
+        s.write_all(b"RFB 003.003\n").await.unwrap();
+        let mut buf = [0u8; 12];
+        s.read_exact(&mut buf).await.unwrap();
+        // 0x0000_0102 低 8 位为 2（SEC_VNC），必须因 > 255 直接拒绝
+        s.write_u32(0x0000_0102).await.unwrap();
+    });
+
+    let tcp = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .unwrap();
+    let err = connect(
+        tcp,
+        &Options {
+            username: None,
+            password: Some("secret".into()),
+            shared: true,
+        },
+    )
+    .await
+    .err()
+    .expect("RFB 3.3 高位截断安全类型必须被拒");
+    assert!(err.to_string().contains("security type"), "{err}");
+}
+
+#[tokio::test]
+async fn zrle_bomb_exceeding_rect_output_limit_is_rejected() {
+    let raw_bomb = vec![0u8; 256 * 1024];
+    let mut z = flate2::Compress::new(flate2::Compression::best(), true);
+    let mut comp = Vec::with_capacity(1024);
+    z.compress_vec(&raw_bomb, &mut comp, flate2::FlushCompress::Sync)
+        .unwrap();
+    let mut msg = rect_header(0, 0, 1, 1, 16);
+    msg.extend_from_slice(&(comp.len() as u32).to_be_bytes());
+    msg.extend(comp);
+
+    let (client_stream, mut server_stream) = tokio::io::duplex(64 * 1024);
+    let writer = tokio::spawn(async move {
+        server_stream.write_all(b"RFB 003.008\n").await.unwrap();
+        let _ = read_exact_vec(&mut server_stream, 12).await;
+        server_stream.write_all(&[1, SEC_NONE]).await.unwrap();
+        assert_eq!(read_exact_vec(&mut server_stream, 1).await[0], SEC_NONE);
+        server_stream.write_u32(0).await.unwrap();
+        let _ = read_exact_vec(&mut server_stream, 1).await;
+        server_stream.write_u16(8).await.unwrap();
+        server_stream.write_u16(8).await.unwrap();
+        server_stream
+            .write_all(&[32, 24, 0, 1, 0, 255, 0, 255, 0, 255, 16, 8, 0, 0, 0, 0])
+            .await
+            .unwrap();
+        server_stream.write_u32(4).await.unwrap();
+        server_stream.write_all(b"zrle").await.unwrap();
+        assert_eq!(read_exact_vec(&mut server_stream, 20).await[0], 0);
+        let hdr = read_exact_vec(&mut server_stream, 4).await;
+        assert_eq!(hdr[0], 2);
+        let n = u16::from_be_bytes([hdr[2], hdr[3]]) as usize;
+        let _ = read_exact_vec(&mut server_stream, n * 4).await;
+
+        // 1 个 FramebufferUpdate(type 0, pad 0, 1 rect)
+        let mut payload = vec![0u8, 0, 0, 1];
+        payload.extend(msg);
+        server_stream.write_all(&payload).await.unwrap();
+        let mut sink = [0u8; 64];
+        while server_stream.read(&mut sink).await.unwrap_or(0) > 0 {}
+    });
+    let (_, mut reader, _w) = connect(client_stream, &opts("", "")).await.unwrap();
+    let err = reader
+        .next_event()
+        .await
+        .expect_err("ZRLE 压缩炸弹必须报错");
+    assert!(err.to_string().contains("exceeds limit"), "{err}");
+    drop(reader);
+    drop(_w);
+    writer.await.unwrap();
 }
 
 /// `cargo test -p ops-vnc --release decode_speed -- --ignored --nocapture`

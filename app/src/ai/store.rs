@@ -5,13 +5,14 @@ use std::collections::HashMap;
 
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Task};
 use ops_ai::client::{
-    ai_assess_action, ai_chat_stream, ai_delete_conversation, ai_get_conversation,
+    ai_assess_action_base, ai_chat_stream, ai_delete_conversation, ai_get_conversation,
     ai_list_conversations, ai_record_action_event, AiActionAssessment, AiActionAuditEvent,
     AiActionDecision, AiActionRiskLevel, ChatMessage, ChatMessageImage, Conversation,
     StreamChatRequest,
 };
 use ops_ai::parser::{
-    parse_ai_pending_actions_for, ActionKind, CommandPlanNotice, ParsedPendingAction,
+    extract_empty_command_plan_notice, parse_ai_pending_actions_for, strip_command_plan_block,
+    ActionKind, CommandPlanNotice, ParsedPendingAction,
 };
 use ops_i18n::t;
 use serde::Deserialize;
@@ -54,6 +55,10 @@ pub struct ChatMsg {
     pub command_plan_notice: Option<CommandPlanNotice>,
     pub rdp_parse_error: Option<String>,
     pub rdp_parse_diagnostic: Option<String>,
+    /// 缓存已完成消息剥离命令计划块后的展示正文，避免重绘时全量重跑正则。
+    pub cached_display: Option<String>,
+    /// 缓存已完成消息的空命令计划提示。
+    pub cached_notice: Option<CommandPlanNotice>,
 }
 
 impl ChatMsg {
@@ -69,7 +74,32 @@ impl ChatMsg {
             command_plan_notice: None,
             rdp_parse_error: None,
             rdp_parse_diagnostic: None,
+            cached_display: None,
+            cached_notice: None,
         }
+    }
+
+    /// 对已结束的 assistant 消息预计算展示正文与提示，渲染期直接复用。
+    pub(crate) fn refresh_display_cache(&mut self) {
+        if self.role != Role::Assistant || self.streaming {
+            self.cached_display = None;
+            self.cached_notice = None;
+            return;
+        }
+        let fallback = if self.command_plan_notice.is_none() {
+            extract_empty_command_plan_notice(&self.content)
+        } else {
+            None
+        };
+        let display = fallback
+            .as_ref()
+            .map(|f| f.display_content.clone())
+            .unwrap_or_else(|| strip_command_plan_block(&self.content));
+        self.cached_notice = self
+            .command_plan_notice
+            .clone()
+            .or_else(|| fallback.and_then(|f| f.command_plan_notice));
+        self.cached_display = Some(display);
     }
 }
 
@@ -186,6 +216,8 @@ pub struct AiChatStore {
     pub sessions: HashMap<String, SessionState>,
     /// Conversation lists per chat session.
     pub conversations: HashMap<String, Vec<Conversation>>,
+    stream_notify_task: Option<Task<()>>,
+    last_stream_notify: Option<std::time::Instant>,
     _tasks: Vec<Task<()>>,
 }
 
@@ -220,13 +252,14 @@ fn history_message(m: ops_ai::client::ConversationMessage) -> ChatMsg {
     if !m.model.is_empty() {
         msg.model = Some(m.model);
     }
+    msg.refresh_display_cache();
     msg
 }
 
 impl AiChatStore {
     pub fn new(cx: &mut Context<Self>) -> Self {
-        let ctx = crate::services::ctx(cx);
-        let events = ctx.events.subscribe("ai-stream-chunk");
+        let core = crate::services::core(cx);
+        let events = core.events.subscribe("ai-stream-chunk");
         let task = cx.spawn(async move |this, cx| {
             while let Ok(ev) = events.recv_async().await {
                 let Some(chunk) = ev.parse::<StreamChunk>() else {
@@ -244,6 +277,8 @@ impl AiChatStore {
             active_session: None,
             sessions: HashMap::new(),
             conversations: HashMap::new(),
+            stream_notify_task: None,
+            last_stream_notify: None,
             _tasks: vec![task],
         }
     }
@@ -285,16 +320,16 @@ impl AiChatStore {
 
     pub fn clear_session(&mut self, session_id: &str, cx: &mut Context<Self>) {
         self.sessions.remove(session_id);
+        self.conversations.remove(session_id);
         if self.active_session.as_deref() == Some(session_id) {
             self.active_session = None;
         }
         cx.notify();
     }
 
-    pub fn set_input_text(&mut self, sid: &str, text: String, cx: &mut Context<Self>) {
+    pub fn set_input_text(&mut self, sid: &str, text: String, _cx: &mut Context<Self>) {
         if let Some(s) = self.session_mut(sid) {
             s.input_text = text;
-            cx.notify();
         }
     }
 
@@ -310,11 +345,11 @@ impl AiChatStore {
         let Some(scope) = self.sessions.get(sid).map(|s| s.scope.clone()) else {
             return;
         };
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let (req, sid) = (scope.clone(), sid.to_string());
         cx.spawn(async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                ai_list_conversations(&ctx.db, Some(req.scope), Some(req.scope_id)).await
+                ai_list_conversations(&core.db, Some(req.scope), Some(req.scope_id)).await
             })
             .await
             .and_then(|r| r);
@@ -331,11 +366,11 @@ impl AiChatStore {
     }
 
     pub fn open_conversation(&mut self, sid: &str, id: String, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let sid = sid.to_string();
         cx.spawn(async move |this, cx| {
             let cid = id.clone();
-            let result = ops_core::rt::run(async move { ai_get_conversation(&ctx.db, cid).await })
+            let result = ops_core::rt::run(async move { ai_get_conversation(&core.db, cid).await })
                 .await
                 .and_then(|r| r);
             let Ok((conversation, msgs)) = result else {
@@ -363,17 +398,19 @@ impl AiChatStore {
     pub fn new_conversation(&mut self, sid: &str, cx: &mut Context<Self>) {
         if let Some(s) = self.session_mut(sid) {
             s.reset_conversation();
+            self.stream_notify_task = None;
+            self.last_stream_notify = None;
             cx.notify();
         }
     }
 
     pub fn delete_conversation(&mut self, sid: &str, id: String, cx: &mut Context<Self>) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let sid = sid.to_string();
         cx.spawn(async move |this, cx| {
             let cid = id.clone();
             let result =
-                ops_core::rt::run(async move { ai_delete_conversation(&ctx.db, cid).await })
+                ops_core::rt::run(async move { ai_delete_conversation(&core.db, cid).await })
                     .await
                     .and_then(|r| r);
             if result.is_err() {
@@ -534,11 +571,11 @@ impl AiChatStore {
         }
         cx.notify();
 
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let sid = sid.to_string();
         cx.spawn(async move |this, cx| {
             let result =
-                ops_core::rt::run(async move { ai_chat_stream(&ctx.core, &ctx.db, request).await })
+                ops_core::rt::run(async move { ai_chat_stream(&core, &core.db, request).await })
                     .await
                     .and_then(|r| r);
             if let Err(e) = result {
@@ -550,11 +587,14 @@ impl AiChatStore {
                         return;
                     }
                     if let Some(m) = s.messages.iter_mut().find(|m| m.id == assistant_id) {
-                        m.content = format!("错误: {e}");
+                        m.content = t!("ai.errorMessage", error = e);
                         m.streaming = false;
+                        m.refresh_display_cache();
                     }
                     s.streaming_message_id = None;
                     s.active_request_id = None;
+                    this.stream_notify_task = None;
+                    this.last_stream_notify = None;
                     cx.notify();
                 });
             }
@@ -590,9 +630,32 @@ impl AiChatStore {
             if let Some(m) = session.messages.iter_mut().find(|m| m.id == streaming_id) {
                 m.content.push_str(&chunk.delta);
             }
-            cx.notify();
+            // 流式输出对 UI 重绘做 33ms 合并节流（首块立即刷新），避免每 token 整面板重排。
+            const STREAM_NOTIFY_INTERVAL: std::time::Duration =
+                std::time::Duration::from_millis(33);
+            let now = std::time::Instant::now();
+            let due_now = self
+                .last_stream_notify
+                .is_none_or(|last| now.duration_since(last) >= STREAM_NOTIFY_INTERVAL);
+            if due_now {
+                self.stream_notify_task = None;
+                self.last_stream_notify = Some(now);
+                cx.notify();
+            } else if self.stream_notify_task.is_none() {
+                self.stream_notify_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(STREAM_NOTIFY_INTERVAL).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.stream_notify_task = None;
+                        this.last_stream_notify = Some(std::time::Instant::now());
+                        cx.notify();
+                    });
+                }));
+            }
             return;
         }
+
+        self.stream_notify_task = None;
+        self.last_stream_notify = None;
 
         let raw = session
             .messages
@@ -627,11 +690,12 @@ impl AiChatStore {
             m.command_plan_notice = parsed.command_plan_notice;
             m.rdp_parse_error = parsed.rdp_parse_error.clone();
             m.rdp_parse_diagnostic = parsed.rdp_parse_diagnostic.clone();
+            m.refresh_display_cache();
         }
         cx.notify();
 
         if let Some(error) = &parsed.rdp_parse_error {
-            let ctx = crate::services::ctx(cx);
+            let core = crate::services::core(cx);
             let detail = format!(
                 "messageId={streaming_id}\nconversationId={}\nerror={error}\n{}",
                 chunk.conversation_id,
@@ -640,7 +704,7 @@ impl AiChatStore {
                     .as_deref()
                     .unwrap_or("diagnostic=<empty>")
             );
-            ops_core::log::emit_log(&ctx.core, "warn", "rdp.ai.parse", &detail, "frontend");
+            ops_core::log::emit_log(&core, "warn", "rdp.ai.parse", &detail, "frontend");
         }
         for (action_id, command) in to_assess {
             self.assess_action(&sid, &streaming_id, action_id, command, cx);
@@ -656,12 +720,29 @@ impl AiChatStore {
         command: String,
         cx: &mut Context<Self>,
     ) {
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
+        let runtime_limits = crate::ai::runtime::limits(cx);
+        let host_id = self
+            .sessions
+            .get(sid)
+            .filter(|s| s.scope.scope == "ssh_host")
+            .map(|s| s.scope.scope_id.clone());
         let (sid, message_id) = (sid.to_string(), message_id.to_string());
+        let policy_sid = sid.clone();
         cx.spawn(async move |this, cx| {
-            let result = ops_core::rt::run(async move { ai_assess_action(&ctx.db, command) })
-                .await
-                .and_then(|r| r);
+            let result = ops_core::rt::run(async move {
+                // 仅在后台基于最新危险规则做基础评估，再一次性叠加主线程读取的最新内存策略快照，避免非幂等三次覆盖。
+                let assessment = ai_assess_action_base(&core.db, &command)?;
+                Ok::<_, String>(ops_ai::client::apply_prefs_policy_with_context(
+                    assessment,
+                    &command,
+                    &runtime_limits,
+                    Some(&policy_sid),
+                    host_id.as_deref(),
+                ))
+            })
+            .await
+            .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 let Some(action) = this.find_action_mut(&sid, &message_id, &action_id) else {
                     return;
@@ -673,7 +754,7 @@ impl AiChatStore {
                         action.assessment_error = None;
                     }
                     Err(e) => {
-                        let error = format!("策略评估失败: {e}");
+                        let error = t!("ai.policyAssessFailed", error = e);
                         action.assessment = Some(blocked_assessment(&error));
                         action.assessment_error = Some(error);
                     }
@@ -814,7 +895,7 @@ impl AiChatStore {
         if action.kind != ActionKind::Command {
             return;
         }
-        let ctx = crate::services::ctx(cx);
+        let core = crate::services::core(cx);
         let audit = AiActionAuditEvent {
             action_id: action.id.clone(),
             event: event.to_string(),
@@ -825,7 +906,7 @@ impl AiChatStore {
             assessment,
         };
         cx.background_spawn(async move {
-            let _ = ops_core::rt::run(async move { ai_record_action_event(&ctx.db, audit) }).await;
+            let _ = ops_core::rt::run(async move { ai_record_action_event(&core.db, audit) }).await;
         })
         .detach();
     }

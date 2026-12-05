@@ -3,12 +3,40 @@
 
 use std::collections::HashMap;
 use std::sync::OnceLock;
+use std::time::Duration;
 
 use regex::Regex;
 
 fn placeholder_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    RE.get_or_init(|| Regex::new(r"\{\{([A-Za-z0-9_]+)(?::([^}]+))?\}\}").unwrap())
+    RE.get_or_init(|| {
+        Regex::new(r"\{\{([A-Za-z0-9_]+)(?::([^}]+))?\}\}").expect("valid static placeholder regex")
+    })
+}
+
+fn dollar_param_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(r"\$\{([A-Za-z0-9_.-]+)\}").expect("valid static dollar param regex")
+    })
+}
+
+fn is_valid_param_name(name: &str) -> bool {
+    if name.is_empty() {
+        return false;
+    }
+    let rest = name.strip_prefix('-').unwrap_or(name);
+    !rest.is_empty()
+        && rest
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn is_safe_bare_shell_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.chars().all(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '/' | ':' | '@' | '=' | '+')
+        })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -49,12 +77,20 @@ pub struct RemoteScriptParam {
 }
 
 pub fn quote_shell_arg(value: &str) -> String {
-    format!("'{}'", value.replace('\'', "'\\''"))
+    let sanitized: String = value
+        .chars()
+        .filter(|ch| *ch != '\0' && !ch.is_control())
+        .collect();
+    ops_core::security::shell_quote(&sanitized)
+        .unwrap_or_else(|_| format!("'{}'", sanitized.replace('\'', "'\\''")))
 }
 
 fn build_args(params: &[RemoteScriptParam], values: &HashMap<String, String>) -> Vec<String> {
     let mut args = Vec::new();
     for p in params {
+        if !is_valid_param_name(&p.name) {
+            continue;
+        }
         let value = values
             .get(&p.name)
             .unwrap_or(&p.default_value)
@@ -64,7 +100,13 @@ fn build_args(params: &[RemoteScriptParam], values: &HashMap<String, String>) ->
             continue;
         }
         if p.name == "args" {
-            args.push(value);
+            for token in value.split_whitespace() {
+                if is_safe_bare_shell_token(token) {
+                    args.push(token.to_string());
+                } else {
+                    args.push(quote_shell_arg(token));
+                }
+            }
         } else if p.name.starts_with('-') {
             args.push(p.name.clone());
             if value != "true" {
@@ -77,31 +119,80 @@ fn build_args(params: &[RemoteScriptParam], values: &HashMap<String, String>) ->
     args
 }
 
+/// 校验远程脚本地址：仅允许 `http://` 或 `https://`（忽略大小写），且拒绝空白、控制字符或 NUL。
+pub fn validate_remote_script_url(url: &str) -> Result<&str, String> {
+    let trimmed = url.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return Err("仅支持 http:// 或 https:// 远程脚本地址".to_string());
+    }
+    if trimmed
+        .chars()
+        .any(|c| c.is_whitespace() || c.is_control() || c == '\0')
+    {
+        return Err("远程脚本地址不能包含空白或控制字符".to_string());
+    }
+    Ok(trimmed)
+}
+
+pub fn try_build_remote_script_command(
+    url: &str,
+    params: &[RemoteScriptParam],
+    values: &HashMap<String, String>,
+) -> Result<String, String> {
+    let valid_url = validate_remote_script_url(url)?;
+    let args = build_args(params, values).join(" ");
+    if args.is_empty() {
+        Ok(format!(
+            "curl -sSL -- {} | bash",
+            quote_shell_arg(valid_url)
+        ))
+    } else {
+        Ok(format!(
+            "curl -sSL -- {} | bash -s -- {}",
+            quote_shell_arg(valid_url),
+            args
+        ))
+    }
+}
+
 pub fn build_remote_script_command(
     url: &str,
     params: &[RemoteScriptParam],
     values: &HashMap<String, String>,
 ) -> String {
-    let args = build_args(params, values).join(" ");
-    if args.is_empty() {
-        format!("curl -sSL {} | bash", quote_shell_arg(url))
-    } else {
-        format!("curl -sSL {} | bash -s -- {}", quote_shell_arg(url), args)
+    match try_build_remote_script_command(url, params, values) {
+        Ok(cmd) => cmd,
+        Err(err) => format!("echo {} >&2; false", quote_shell_arg(&err)),
     }
 }
 
-/// Replace `${NAME}` with the supplied value (or the parameter default) for every declared parameter.
+/// Replace `${NAME}` with the supplied value (or the parameter default) for every declared parameter
+/// in a single pass so substituted values containing `${OTHER}` are never re-expanded.
 pub fn resolve_command_params(
     command: &str,
     params: &[RemoteScriptParam],
     values: &HashMap<String, String>,
 ) -> String {
-    let mut out = command.to_string();
-    for p in params {
-        let value = values.get(&p.name).unwrap_or(&p.default_value);
-        out = out.replace(&format!("${{{}}}", p.name), value);
-    }
-    out
+    let resolved_map: HashMap<&str, &str> = params
+        .iter()
+        .filter(|p| is_valid_param_name(&p.name))
+        .map(|p| {
+            let val = values
+                .get(&p.name)
+                .map(String::as_str)
+                .unwrap_or(p.default_value.as_str());
+            (p.name.as_str(), val)
+        })
+        .collect();
+    dollar_param_re()
+        .replace_all(command, |caps: &regex::Captures<'_>| {
+            match resolved_map.get(&caps[1]) {
+                Some(val) => (*val).to_string(),
+                None => caps[0].to_string(),
+            }
+        })
+        .into_owned()
 }
 
 /// The command that is inserted into a terminal for a library entry: remote scripts become `curl | bash`.
@@ -118,9 +209,31 @@ pub fn effective_command(
     }
 }
 
+fn shared_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .timeout(Duration::from_secs(30))
+                .build()
+                .map_err(|e| e.to_string())
+        })
+        .as_ref()
+        .map_err(Clone::clone)
+}
+
 /// Fetch the source of a remote script for the preview tab.
 pub async fn fetch_remote_script(url: &str) -> Result<String, String> {
-    let resp = reqwest::get(url).await.map_err(|e| e.to_string())?;
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("仅支持 http:// 或 https:// 脚本地址".to_string());
+    }
+    let client = shared_http_client()?;
+    let resp = client
+        .get(trimmed)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         let s = resp.status();
         return Err(format!(
@@ -155,7 +268,7 @@ mod tests {
         let c = build_remote_script_command(ECS, &[p("-m"), p("-en"), p("args")], &HashMap::new());
         assert_eq!(
             c,
-            "curl -sSL 'https://raw.githubusercontent.com/spiritLHLS/ecs/main/ecs.sh' | bash"
+            "curl -sSL -- 'https://raw.githubusercontent.com/spiritLHLS/ecs/main/ecs.sh' | bash"
         );
     }
 
@@ -170,7 +283,7 @@ mod tests {
                 ("args", "-base -ctype gb5"),
             ]),
         );
-        assert_eq!(c, "curl -sSL 'https://raw.githubusercontent.com/spiritLHLS/ecs/main/ecs.sh' | bash -s -- -m '1' -banup -base -ctype gb5");
+        assert_eq!(c, "curl -sSL -- 'https://raw.githubusercontent.com/spiritLHLS/ecs/main/ecs.sh' | bash -s -- -m '1' -banup -base -ctype gb5");
     }
 
     #[test]
@@ -180,7 +293,7 @@ mod tests {
             &[p("--name"), p("--path")],
             &vals(&[("--name", "mio's app"), ("--path", "/opt/Ops Batch")]),
         );
-        assert_eq!(c, "curl -sSL 'https://example.com/install.sh' | bash -s -- --name 'mio'\\''s app' --path '/opt/Ops Batch'");
+        assert_eq!(c, "curl -sSL -- 'https://example.com/install.sh' | bash -s -- --name 'mio'\\''s app' --path '/opt/Ops Batch'");
     }
 
     #[test]
@@ -257,7 +370,36 @@ mod tests {
         assert_eq!(effective_command("ls", "", &[], &none), "ls");
         assert_eq!(
             effective_command("ignored", "https://x/y.sh", &[], &none),
-            "curl -sSL 'https://x/y.sh' | bash"
+            "curl -sSL -- 'https://x/y.sh' | bash"
         );
+        assert!(try_build_remote_script_command("file:///etc/passwd", &[], &none).is_err());
+        assert!(try_build_remote_script_command("-K/etc/curlrc", &[], &none).is_err());
+        assert!(try_build_remote_script_command("https://x/y.sh\nrm -rf /", &[], &none).is_err());
+        let bad = build_remote_script_command("file:///etc/passwd", &[], &none);
+        assert!(!bad.contains("curl "));
+    }
+
+    #[test]
+    fn rejects_invalid_param_names_quotes_metachars_and_avoids_double_expansion() {
+        let c = build_remote_script_command(
+            "https://example.com/install.sh",
+            &[p("-m;id"), p("args")],
+            &vals(&[("-m;id", "1"), ("args", "-base; $(id)")]),
+        );
+        assert!(!c.contains("-m;id"));
+        assert!(c.contains("'-base;' '$(id)'"), "{c}");
+
+        let params = [
+            RemoteScriptParam {
+                name: "A".into(),
+                default_value: String::new(),
+            },
+            RemoteScriptParam {
+                name: "B".into(),
+                default_value: "secret".into(),
+            },
+        ];
+        let out = resolve_command_params("echo ${A} ${B}", &params, &vals(&[("A", "${B}")]));
+        assert_eq!(out, "echo ${B} secret");
     }
 }

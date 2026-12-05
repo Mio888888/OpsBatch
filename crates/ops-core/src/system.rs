@@ -64,6 +64,8 @@ struct FileTime {
 }
 
 #[cfg(target_os = "windows")]
+// 完整保留 Windows `PROCESS_MEMORY_COUNTERS` C ABI 布局，未读取字段仍需占位于此。
+#[allow(dead_code)]
 #[repr(C)]
 struct ProcessMemoryCounters {
     cb: u32,

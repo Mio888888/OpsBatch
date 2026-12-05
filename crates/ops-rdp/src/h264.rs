@@ -18,6 +18,9 @@ const H264_DECODE_QUEUE_CAPACITY: usize = 64;
 /// 发往 UI 的 FrameChannel 积压上限，慢 UI 时暂停发帧并保留 diff 基线防 OOM。
 pub(super) const MAX_UI_FRAME_BACKLOG: usize = 32;
 
+/// 解码写入复用缓冲区后借出的单帧画面切片：`(width, height, rgba_slice)`。
+pub(super) type DecodedRgbaFrame<'a> = (u16, u16, &'a [u8]);
+
 pub(super) struct H264Decoder {
     decoder: Option<Decoder>,
     /// 复用 RGBA 像素解码缓冲区，避免每帧重新分配与零初始化整屏内存。
@@ -70,7 +73,7 @@ impl H264Decoder {
     pub(super) fn decode_into_scratch(
         &mut self,
         frame: &RdpEncodedVideoFrame,
-    ) -> Result<Option<(u16, u16, &[u8])>, String> {
+    ) -> Result<Option<DecodedRgbaFrame<'_>>, String> {
         let annex_b = Self::prepare_annex_b(&mut self.annex_b_scratch, frame)?;
         if self.decoder.is_none() {
             self.decoder =
@@ -141,8 +144,7 @@ impl DiffState {
             self.rgba.extend_from_slice(rgba);
             let rgba_len_u32 =
                 u32::try_from(full_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
-            let header =
-                encode_frame_header(width, height, 0, 0, width, height, rgba_len_u32);
+            let header = encode_frame_header(width, height, 0, 0, width, height, rgba_len_u32);
             let mut message = Vec::with_capacity(FRAME_HEADER_LEN + full_len);
             message.extend_from_slice(&header);
             message.extend_from_slice(rgba);
@@ -173,7 +175,10 @@ impl DiffState {
             let (old_px, _) = old.as_chunks::<BPP>();
             let (new_px, _) = new.as_chunks::<BPP>();
             let first = (0..w).find(|&x| old_px[x] != new_px[x]).unwrap_or(0);
-            let last = (first..w).rev().find(|&x| old_px[x] != new_px[x]).unwrap_or(first);
+            let last = (first..w)
+                .rev()
+                .find(|&x| old_px[x] != new_px[x])
+                .unwrap_or(first);
             left = left.min(first);
             right = right.max(last);
         }
@@ -517,10 +522,20 @@ mod tests {
             .expect("first frame emits full");
         let f1 = crate::frame::decode_frame_payload(&msg1).unwrap();
         assert_eq!(
-            (f1.width, f1.height, f1.x, f1.y, f1.region_width, f1.region_height),
+            (
+                f1.width,
+                f1.height,
+                f1.x,
+                f1.y,
+                f1.region_width,
+                f1.region_height
+            ),
             (16, 12, 0, 0, 16, 12)
         );
-        assert!(diff.diff_to_message(16, 12, &base_pic.rgba).unwrap().is_none());
+        assert!(diff
+            .diff_to_message(16, 12, &base_pic.rgba)
+            .unwrap()
+            .is_none());
 
         let changed_pic = picture(16, 12, |x, y| {
             if (x, y) == (3, 2) || (x, y) == (9, 6) {

@@ -876,7 +876,10 @@ impl Render for AiChatPanel {
         let ui = crate::theme::ui(cx);
         let (messages_view, conversations, streaming, pending, done, active_conv) = {
             let store = self.store.read(cx);
-            let session = self.target.as_ref().and_then(|t| store.session(&t.session_id));
+            let session = self
+                .target
+                .as_ref()
+                .and_then(|t| store.session(&t.session_id));
             let conversations = if self.show_history {
                 self.target
                     .as_ref()
@@ -906,7 +909,11 @@ impl Render for AiChatPanel {
                     .p_2()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .children(msgs.iter().enumerate().filter_map(|(i, m)| self.message(i, m, cx)))
+                    .children(
+                        msgs.iter()
+                            .enumerate()
+                            .filter_map(|(i, m)| self.message(i, m, cx)),
+                    )
                     .into_any_element(),
             };
             let streaming = session.is_some_and(|s| s.streaming());

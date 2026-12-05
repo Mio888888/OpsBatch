@@ -188,12 +188,7 @@ pub fn current_language() -> Language {
     }
     let resolved = resolve_system_language();
     let encoded = encode_language(resolved);
-    match CURRENT_LANG.compare_exchange(
-        LANG_UNSET,
-        encoded,
-        Ordering::Relaxed,
-        Ordering::Relaxed,
-    ) {
+    match CURRENT_LANG.compare_exchange(LANG_UNSET, encoded, Ordering::Relaxed, Ordering::Relaxed) {
         Ok(_) => resolved,
         Err(actual) => decode_language(actual).unwrap_or(resolved),
     }

@@ -135,13 +135,15 @@ impl Workbench {
         subs.push(update_sub);
         subs.push(cx.observe(&crate::mcp_bridge::bridge(cx), |_, _, cx| cx.notify()));
         let initial_mcp_pending = crate::mcp_bridge::activity(cx).read(cx).pending_count();
-        subs.push(cx.observe(&crate::mcp_bridge::activity(cx), |this, activity, cx| {
-            let pending = activity.read(cx).pending_count();
-            if pending != this.last_mcp_pending {
-                this.last_mcp_pending = pending;
-                cx.notify();
-            }
-        }));
+        subs.push(
+            cx.observe(&crate::mcp_bridge::activity(cx), |this, activity, cx| {
+                let pending = activity.read(cx).pending_count();
+                if pending != this.last_mcp_pending {
+                    this.last_mcp_pending = pending;
+                    cx.notify();
+                }
+            }),
+        );
         let mut this = Self {
             mode,
             assets,

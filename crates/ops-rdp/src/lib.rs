@@ -243,7 +243,9 @@ impl RdpManager {
                     core,
                     "warn",
                     "rdp.input",
-                    &format!("stage=queue_failed sessionId={session_id} event={summary} error={error}"),
+                    &format!(
+                        "stage=queue_failed sessionId={session_id} event={summary} error={error}"
+                    ),
                     "backend",
                 );
             }

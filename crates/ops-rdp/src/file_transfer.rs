@@ -113,12 +113,19 @@ pub(super) fn create_session_download_dir(session_id: &str) -> Result<PathBuf, S
     };
     let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
 
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            let mut b = std::fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::DirBuilder::new()
+        }
+    };
     builder
         .create(&dir)
         .map_err(|e| format!("创建 RDP 会话下载目录失败 {}: {e}", dir.display()))?;

@@ -1202,12 +1202,19 @@ pub fn candidate_csv_export_dirs() -> Vec<PathBuf> {
 
 /// 创建用户私有临时子目录（Unix `0o700` 随机名称），避免在共享 `/tmp` 遭遇预置目录或符号链接攻击。
 fn create_private_temp_export_dir(base_tmp: &Path) -> Result<PathBuf, String> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt as _;
-        builder.mode(0o700);
-    }
+    let builder = {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            let mut b = fs::DirBuilder::new();
+            b.mode(0o700);
+            b
+        }
+        #[cfg(not(unix))]
+        {
+            fs::DirBuilder::new()
+        }
+    };
     for _ in 0..16 {
         let sub = base_tmp.join(format!("opsbatch-export-{}", uuid::Uuid::new_v4().simple()));
         match builder.create(&sub) {

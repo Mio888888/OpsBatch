@@ -546,7 +546,9 @@ impl BatchCommandsWindow {
                 .into_any_element();
         }
         let (text, runs) = build_ansi_runs(&r.output);
-        StyledText::new(text).with_highlights(runs).into_any_element()
+        StyledText::new(text)
+            .with_highlights(runs)
+            .into_any_element()
     }
 
     fn execute_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -652,7 +654,11 @@ impl BatchCommandsWindow {
                             .bg(theme.muted)
                             .font_family(crate::theme::mono_font())
                             .text_size(px(12.))
-                            .child(Self::output_text(r, self.ansi_cache.get(&r.host_id), &theme)),
+                            .child(Self::output_text(
+                                r,
+                                self.ansi_cache.get(&r.host_id),
+                                &theme,
+                            )),
                     )
                     .into_any_element()
             })

@@ -1,6 +1,12 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+#[path = "update_install.rs"]
+mod install;
+pub use install::*;
 
 const RELEASES_PAGE_URL: &str = "https://github.com/Mio888888/OpsBatch/releases/latest";
 const RELEASES_ATOM_URL: &str = "https://github.com/Mio888888/OpsBatch/releases.atom";
@@ -230,6 +236,14 @@ pub async fn check_app_update(current_version: &str) -> Result<AppUpdateInfo, St
 
 const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;
+const METADATA_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// 用户主动取消下载时返回的固定错误文案，供 UI 层区分取消与真实异常。
+pub const UPDATE_CANCELLED_ERROR: &str = "更新下载已取消";
+
+/// 判断错误字符串是否表示用户主动取消了更新下载。
+pub fn is_update_cancelled_error(err: &str) -> bool {
+    err == UPDATE_CANCELLED_ERROR
+}
 
 fn update_http_client() -> &'static reqwest::Client {
     static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
@@ -255,7 +269,8 @@ fn update_http_client() -> &'static reqwest::Client {
         });
         reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(15))
-            .timeout(std::time::Duration::from_secs(300))
+            // 仅限制单次读超时而非整包总时长，避免慢速网络下载大安装包被误掐断，同时断流 45s 即超时。
+            .read_timeout(std::time::Duration::from_secs(45))
             .redirect(policy)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new())
@@ -324,6 +339,7 @@ pub async fn check_app_update_from(
     let response = update_http_client()
         .get(&source.releases_page_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
+        .timeout(METADATA_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("检查更新失败: {}", e))?
@@ -332,7 +348,18 @@ pub async fn check_app_update_from(
     let release_url = response.url().to_string();
     let latest_version = parse_release_tag_from_url(&release_url)
         .ok_or_else(|| format!("解析更新信息失败: {}", release_url))?;
-    let release_notes = fetch_release_notes(source, &latest_version).await.ok();
+    let atom_notes = fetch_release_notes(source, &latest_version).await.ok();
+    let release_notes = match atom_notes {
+        Some(notes) if !notes.body.trim().is_empty() => Some(notes),
+        fallback => match fetch_release_notes_from_manifest(source, &latest_version)
+            .await
+            .ok()
+        {
+            Some(manifest_notes) if !manifest_notes.body.trim().is_empty() => Some(manifest_notes),
+            Some(manifest_notes) => fallback.or(Some(manifest_notes)),
+            None => fallback,
+        },
+    };
 
     let has_update = is_remote_version_newer(&latest_version, &current_version);
     Ok(AppUpdateInfo {
@@ -350,6 +377,7 @@ async fn fetch_release_notes(source: &UpdateSource, tag: &str) -> Result<Release
     let resp = update_http_client()
         .get(&source.releases_atom_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
+        .timeout(METADATA_REQUEST_TIMEOUT)
         .send()
         .await
         .map_err(|e| format!("获取更新内容失败: {}", e))?
@@ -361,25 +389,107 @@ async fn fetch_release_notes(source: &UpdateSource, tag: &str) -> Result<Release
         .ok_or_else(|| format!("未找到版本 {} 的更新内容", tag))
 }
 
+async fn fetch_release_notes_from_manifest(
+    source: &UpdateSource,
+    tag: &str,
+) -> Result<ReleaseNotes, String> {
+    let valid_tag = validate_release_tag(tag)?;
+    let base = source.download_base.trim_end_matches('/');
+    let resp = update_http_client()
+        .get(format!("{base}/{valid_tag}/latest.json"))
+        .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
+        .timeout(METADATA_REQUEST_TIMEOUT)
+        .send()
+        .await
+        .map_err(|e| format!("获取更新清单失败: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("获取更新清单失败: {e}"))?;
+    let text = read_limited_text(resp, MAX_UPDATE_METADATA_BYTES, "更新清单").await?;
+    let manifest: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| format!("解析更新清单 JSON 失败: {e}"))?;
+    let body = manifest
+        .get("notes")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let published_at = manifest
+        .get("pub_date")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let title = manifest
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|v| format!("OpsBatch v{v}"))
+        .unwrap_or_else(|| valid_tag.to_string());
+    Ok(ReleaseNotes {
+        title,
+        body,
+        published_at,
+    })
+}
+
+fn normalize_update_arch(arch: &str) -> Option<&'static str> {
+    match arch {
+        "aarch64" | "arm64" => Some("aarch64"),
+        "x86_64" | "amd64" => Some("x86_64"),
+        _ => None,
+    }
+}
+
+fn validate_single_component_name(name: String) -> Option<String> {
+    let mut comps = Path::new(&name).components();
+    (matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none())
+        .then_some(name)
+}
+
+/// 按当前平台返回更新资产候选文件名列表（按优先级从高到低排列）。
+/// macOS 优先下载可直接原子替换 `.app` 的 `.app.tar.gz`，若缺失则回退 `.dmg`。
+pub fn update_asset_candidates(version: &str, os: &str, arch: &str) -> Vec<String> {
+    let Ok(valid_tag) = validate_release_tag(version) else {
+        return Vec::new();
+    };
+    let version = valid_tag.trim_start_matches(['v', 'V']);
+    let Some(arch) = normalize_update_arch(arch) else {
+        return Vec::new();
+    };
+    let raw = match os {
+        "macos" => vec![
+            format!("OpsBatch-{version}-macos-{arch}.app.tar.gz"),
+            format!("OpsBatch-{version}-macos-{arch}.dmg"),
+        ],
+        "windows" => vec![format!("OpsBatch-{version}-windows-{arch}-setup.exe")],
+        "linux" => vec![format!("OpsBatch-{version}-linux-{arch}.AppImage")],
+        _ => Vec::new(),
+    };
+    raw.into_iter()
+        .filter_map(validate_single_component_name)
+        .collect()
+}
+
 /// Name of the installer a release publishes for this platform (`version` may carry a leading `v`).
 /// The release workflow in `.github/workflows/release.yml` uses the same names.
 pub fn installer_asset_name(version: &str, os: &str, arch: &str) -> Option<String> {
     let valid_tag = validate_release_tag(version).ok()?;
     let version = valid_tag.trim_start_matches(['v', 'V']);
-    let arch = match arch {
-        "aarch64" | "arm64" => "aarch64",
-        "x86_64" | "amd64" => "x86_64",
-        _ => return None,
-    };
+    let arch = normalize_update_arch(arch)?;
     let name = match os {
         "macos" => format!("OpsBatch-{version}-macos-{arch}.dmg"),
         "windows" => format!("OpsBatch-{version}-windows-{arch}-setup.exe"),
         "linux" => format!("OpsBatch-{version}-linux-{arch}.AppImage"),
         _ => return None,
     };
-    let mut comps = Path::new(&name).components();
-    (matches!(comps.next(), Some(std::path::Component::Normal(_))) && comps.next().is_none())
-        .then_some(name)
+    validate_single_component_name(name)
+}
+
+fn ensure_not_cancelled(cancel: Option<&Arc<AtomicBool>>) -> Result<(), String> {
+    if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+        Err(UPDATE_CANCELLED_ERROR.to_string())
+    } else {
+        Ok(())
+    }
 }
 
 /// Hash of `name` in a `sha256sum`-style listing (`<hex>  <file>` or `<hex> *<file>`).
@@ -406,41 +516,77 @@ pub async fn download_update(
     os: &str,
     arch: &str,
     dest_dir: &Path,
+    on_progress: impl FnMut(u64, Option<u64>),
+) -> Result<PathBuf, String> {
+    download_update_cancellable(
+        source,
+        tag,
+        current_version,
+        os,
+        arch,
+        dest_dir,
+        None,
+        on_progress,
+    )
+    .await
+}
+
+/// 支持取消信号的可中止更新下载流程，保留全量 SHA-256 与 minisign 校验及临时文件清理保护。
+#[allow(clippy::too_many_arguments)]
+pub async fn download_update_cancellable(
+    source: &UpdateSource,
+    tag: &str,
+    current_version: &str,
+    os: &str,
+    arch: &str,
+    dest_dir: &Path,
+    cancel: Option<Arc<AtomicBool>>,
     mut on_progress: impl FnMut(u64, Option<u64>),
 ) -> Result<PathBuf, String> {
     #[cfg(not(any(debug_assertions, test)))]
     if source.pubkey.is_none() {
         return Err("未配置更新校验公钥，已拒绝未签名更新包".to_string());
     }
+    ensure_not_cancelled(cancel.as_ref())?;
     let tag = validate_release_tag(tag)?;
     if !is_remote_version_newer(tag, current_version) {
         return Err(format!(
             "目标版本 ({tag}) 不高于当前版本 ({current_version})，已拒绝降级或重复安装"
         ));
     }
-    let name = installer_asset_name(tag, os, arch)
-        .ok_or_else(|| format!("当前平台暂无可安装的更新包 ({os}/{arch})"))?;
+    let candidates = update_asset_candidates(tag, os, arch);
+    if candidates.is_empty() {
+        return Err(format!("当前平台暂无可安装的更新包 ({os}/{arch})"));
+    }
     let client = update_http_client();
-    let get = |url: String| {
-        client
-            .get(url)
-            .header(reqwest::header::USER_AGENT, "OpsBatch updater")
-            .send()
-    };
     let base = source.download_base.trim_end_matches('/');
-    let sums_resp = get(format!("{base}/{tag}/SHA256SUMS"))
+    ensure_not_cancelled(cancel.as_ref())?;
+    let sums_resp = client
+        .get(format!("{base}/{tag}/SHA256SUMS"))
+        .header(reqwest::header::USER_AGENT, "OpsBatch updater")
+        .timeout(METADATA_REQUEST_TIMEOUT)
+        .send()
         .await
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("获取校验文件失败: {e}"))?;
     let sums = read_limited_text(sums_resp, MAX_UPDATE_METADATA_BYTES, "校验文件").await?;
-    let expected =
-        parse_sha256sums(&sums, &name).ok_or_else(|| format!("校验文件中没有 {name}"))?;
+    let (name, expected) = candidates
+        .iter()
+        .find_map(|candidate| {
+            parse_sha256sums(&sums, candidate).map(|hash| (candidate.clone(), hash))
+        })
+        .ok_or_else(|| format!("校验文件中没有 {}", candidates.join(" 或 ")))?;
+    ensure_not_cancelled(cancel.as_ref())?;
     // with an updater key configured the installer's minisign signature is mandatory (the Tauri updater's rule)
     let signature = match &source.pubkey {
         Some(key) => {
             let public = minisign_verify::PublicKey::decode(&decode_minisign_text(key)?)
                 .map_err(|e| format!("更新公钥无效: {e}"))?;
-            let sig_resp = get(format!("{base}/{tag}/{name}.sig"))
+            let sig_resp = client
+                .get(format!("{base}/{tag}/{name}.sig"))
+                .header(reqwest::header::USER_AGENT, "OpsBatch updater")
+                .timeout(METADATA_REQUEST_TIMEOUT)
+                .send()
                 .await
                 .and_then(|r| r.error_for_status())
                 .map_err(|e| format!("获取签名文件失败: {e}"))?;
@@ -460,6 +606,7 @@ pub async fn download_update(
         None => None,
     };
 
+    ensure_not_cancelled(cancel.as_ref())?;
     tokio::fs::create_dir_all(dest_dir)
         .await
         .map_err(|e| format!("创建下载目录失败: {e}"))?;
@@ -468,7 +615,11 @@ pub async fn download_update(
     let mut part_guard = UpdatePartGuard::new(part.clone());
     let result = async {
         use tokio::io::AsyncWriteExt;
-        let mut response = get(format!("{base}/{tag}/{name}"))
+        ensure_not_cancelled(cancel.as_ref())?;
+        let mut response = client
+            .get(format!("{base}/{tag}/{name}"))
+            .header(reqwest::header::USER_AGENT, "OpsBatch updater")
+            .send()
             .await
             .and_then(|r| r.error_for_status())
             .map_err(|e| format!("下载失败: {e}"))?;
@@ -495,11 +646,18 @@ pub async fn download_update(
         };
         let mut downloaded = 0u64;
         on_progress(0, total);
-        while let Some(chunk) = response
-            .chunk()
-            .await
-            .map_err(|e| format!("下载失败: {e}"))?
-        {
+        while {
+            ensure_not_cancelled(cancel.as_ref())?;
+            true
+        } {
+            let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|e| format!("下载失败: {e}"))?
+            else {
+                break;
+            };
+            ensure_not_cancelled(cancel.as_ref())?;
             downloaded = downloaded
                 .checked_add(chunk.len() as u64)
                 .ok_or_else(|| "安装包大小溢出".to_string())?;
@@ -517,6 +675,7 @@ pub async fn download_update(
             }
             on_progress(downloaded, total);
         }
+        ensure_not_cancelled(cancel.as_ref())?;
         file.flush()
             .await
             .map_err(|e| format!("写入下载文件失败: {e}"))?;
@@ -535,6 +694,7 @@ pub async fn download_update(
         if actual != expected {
             return Err(format!("安装包校验失败 (SHA-256 不匹配): {name}"));
         }
+        ensure_not_cancelled(cancel.as_ref())?;
         tokio::fs::rename(&part, &target)
             .await
             .map_err(|e| format!("保存安装包失败: {e}"))?;

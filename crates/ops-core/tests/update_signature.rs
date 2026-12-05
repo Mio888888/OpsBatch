@@ -4,7 +4,9 @@ use std::io::{Cursor, Read, Write};
 use std::net::TcpListener;
 use std::sync::Arc;
 
-use ops_core::update::{download_update, installer_asset_name, UpdateSource};
+use ops_core::update::{
+    download_update, installer_asset_name, update_asset_candidates, UpdateSource,
+};
 use sha2::{Digest, Sha256};
 
 const TAG: &str = "v9.9.9";
@@ -201,5 +203,21 @@ fn a_valid_signature_is_accepted_and_everything_else_is_rejected() {
     let mut source = UpdateSource::with_base(&base);
     source.pubkey = None;
     assert!(run(source, &dir).is_ok());
+
+    // macOS 首选 .app.tar.gz 同样校验 minisign 签名及 file: 绑定
+    let tarball = update_asset_candidates(TAG, "macos", "aarch64")
+        .into_iter()
+        .next()
+        .unwrap();
+    assert!(tarball.ends_with(".app.tar.gz"));
+    let sign_tar = |pair: &minisign::KeyPair, data: &[u8]| {
+        sign_with_comment(pair, data, &format!("timestamp:1700000000\tfile:{tarball}"))
+    };
+    let base = start(tarball.clone(), Some(sign_tar(&key, &payload())));
+    let mut source = UpdateSource::with_base(&base);
+    source.pubkey = Some(public(&key));
+    let tar_path = run(source, &dir).expect("signed app.tar.gz should be accepted");
+    assert_eq!(tar_path.file_name().unwrap(), tarball.as_str());
+
     let _ = std::fs::remove_dir_all(&dir);
 }

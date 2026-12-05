@@ -12,6 +12,7 @@ pub const TAG: &str = "v9.9.9";
 pub struct Mirror {
     pub base: String,
     pub corrupt: Arc<AtomicBool>,
+    pub hold_download: Arc<AtomicBool>,
 }
 
 pub fn payload() -> Vec<u8> {
@@ -22,11 +23,12 @@ pub fn start(asset: String) -> Mirror {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let corrupt = Arc::new(AtomicBool::new(false));
-    let (c, b) = (corrupt.clone(), base.clone());
+    let hold_download = Arc::new(AtomicBool::new(false));
+    let (c, h, b) = (corrupt.clone(), hold_download.clone(), base.clone());
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (c, b, asset) = (c.clone(), b.clone(), asset.clone());
+            let (c, h, b, asset) = (c.clone(), h.clone(), b.clone(), asset.clone());
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 let len = stream.read(&mut buf).unwrap_or(0);
@@ -37,9 +39,20 @@ pub fn start(asset: String) -> Mirror {
                              body: &[u8],
                              stream: &mut std::net::TcpStream| {
                     let _ = stream.write_all(format!("HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n", body.len()).as_bytes());
-                    for chunk in body.chunks(32 * 1024) {
-                        let _ = stream.write_all(chunk);
-                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    for (idx, chunk) in body.chunks(32 * 1024).enumerate() {
+                        if stream.write_all(chunk).is_err() {
+                            break;
+                        }
+                        if idx == 0 && h.load(Ordering::SeqCst) {
+                            for _ in 0..1000 {
+                                if !h.load(Ordering::SeqCst) {
+                                    break;
+                                }
+                                std::thread::sleep(std::time::Duration::from_millis(5));
+                            }
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_millis(2));
+                        }
                     }
                 };
                 let good = payload();
@@ -83,5 +96,9 @@ pub fn start(asset: String) -> Mirror {
             });
         }
     });
-    Mirror { base, corrupt }
+    Mirror {
+        base,
+        corrupt,
+        hold_download,
+    }
 }

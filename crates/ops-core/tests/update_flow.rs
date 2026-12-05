@@ -6,7 +6,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use ops_core::update::{
-    check_app_update_from, download_update, installer_asset_name, UpdateSource,
+    check_app_update_from, download_update, download_update_cancellable, installer_asset_name,
+    is_update_cancelled_error, update_asset_candidates, UpdateSource,
 };
 use sha2::{Digest, Sha256};
 
@@ -16,6 +17,7 @@ struct Mirror {
     base: String,
     corrupt: Arc<AtomicBool>,
     no_sums: Arc<AtomicBool>,
+    atom_404: Arc<AtomicBool>,
 }
 
 fn sha(bytes: &[u8]) -> String {
@@ -30,18 +32,28 @@ fn payload() -> Vec<u8> {
 }
 
 fn start(os: &'static str, arch: &'static str) -> Mirror {
+    let asset = installer_asset_name(TAG, os, arch).unwrap();
+    start_with_assets(vec![asset])
+}
+
+fn start_with_assets(assets: Vec<String>) -> Mirror {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
-    let (corrupt, no_sums) = (
+    let (corrupt, no_sums, atom_404) = (
+        Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
         Arc::new(AtomicBool::new(false)),
     );
-    let (c, n, b) = (corrupt.clone(), no_sums.clone(), base.clone());
-    let asset = installer_asset_name(TAG, os, arch).unwrap();
+    let (c, n, a, b) = (
+        corrupt.clone(),
+        no_sums.clone(),
+        atom_404.clone(),
+        base.clone(),
+    );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
-            let (c, n, b, asset) = (c.clone(), n.clone(), b.clone(), asset.clone());
+            let (c, n, a, b, assets) = (c.clone(), n.clone(), a.clone(), b.clone(), assets.clone());
             std::thread::spawn(move || {
                 let mut buf = [0u8; 2048];
                 let len = stream.read(&mut buf).unwrap_or(0);
@@ -68,10 +80,18 @@ fn start(os: &'static str, arch: &'static str) -> Mirror {
                         reply("200 OK", "", b"release", &mut stream)
                     }
                     "/releases.atom" => {
-                        let feed = format!(
-                            "<feed><entry><title>{TAG}</title><link href=\"https://example.test/releases/tag/{TAG}\" /><updated>2026-10-01T00:00:00Z</updated><content type=\"html\">&lt;li&gt;mirror notes&lt;/li&gt;</content></entry></feed>"
-                        );
-                        reply("200 OK", "", feed.as_bytes(), &mut stream)
+                        if a.load(Ordering::SeqCst) {
+                            reply("404 Not Found", "", b"", &mut stream)
+                        } else {
+                            let feed = format!(
+                                "<feed><entry><title>{TAG}</title><link href=\"https://example.test/releases/tag/{TAG}\" /><updated>2026-10-01T00:00:00Z</updated><content type=\"html\">&lt;li&gt;mirror notes&lt;/li&gt;</content></entry></feed>"
+                            );
+                            reply("200 OK", "", feed.as_bytes(), &mut stream)
+                        }
+                    }
+                    p if p == format!("/releases/download/{TAG}/latest.json") => {
+                        let manifest = r#"{"version":"9.9.9","notes":"manifest fallback notes","pub_date":"2026-10-02T00:00:00Z"}"#;
+                        reply("200 OK", "", manifest.as_bytes(), &mut stream)
                     }
                     p if p == format!("/releases/download/{TAG}/SHA256SUMS") => {
                         if n.load(Ordering::SeqCst) {
@@ -82,15 +102,18 @@ fn start(os: &'static str, arch: &'static str) -> Mirror {
                                 &mut stream,
                             )
                         } else {
-                            reply(
-                                "200 OK",
-                                "",
-                                format!("{}  {asset}\n", sha(&good)).as_bytes(),
-                                &mut stream,
-                            )
+                            let digest = sha(&good);
+                            let listing = assets
+                                .iter()
+                                .map(|asset| format!("{digest}  {asset}\n"))
+                                .collect::<String>();
+                            reply("200 OK", "", listing.as_bytes(), &mut stream)
                         }
                     }
-                    p if p == format!("/releases/download/{TAG}/{asset}") => {
+                    p if assets
+                        .iter()
+                        .any(|asset| p == format!("/releases/download/{TAG}/{asset}")) =>
+                    {
                         let mut body = good;
                         if c.load(Ordering::SeqCst) {
                             body[1000] ^= 0xff;
@@ -106,6 +129,7 @@ fn start(os: &'static str, arch: &'static str) -> Mirror {
         base,
         corrupt,
         no_sums,
+        atom_404,
     }
 }
 
@@ -207,4 +231,101 @@ fn tampered_missing_or_unsupported_downloads_are_rejected() {
     assert!(run("freebsd", "x86_64").unwrap_err().contains("暂无可安装"));
     assert!(run("windows", "x86_64").is_ok());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn macos_prefers_app_tar_gz_and_falls_back_to_dmg() {
+    let candidates = update_asset_candidates(TAG, "macos", "aarch64");
+    assert_eq!(
+        candidates,
+        vec![
+            "OpsBatch-9.9.9-macos-aarch64.app.tar.gz".to_string(),
+            "OpsBatch-9.9.9-macos-aarch64.dmg".to_string(),
+        ]
+    );
+
+    let both = start_with_assets(candidates.clone());
+    let dir = std::env::temp_dir().join(format!("opsbatch-update-pref-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = ops_core::rt::block_on(download_update(
+        &unsigned(&both.base),
+        TAG,
+        "0.1.0",
+        "macos",
+        "aarch64",
+        &dir,
+        |_, _| {},
+    ))
+    .unwrap();
+    assert_eq!(
+        path.file_name().unwrap(),
+        "OpsBatch-9.9.9-macos-aarch64.app.tar.gz"
+    );
+
+    let dmg_only = start_with_assets(vec!["OpsBatch-9.9.9-macos-aarch64.dmg".to_string()]);
+    let path = ops_core::rt::block_on(download_update(
+        &unsigned(&dmg_only.base),
+        TAG,
+        "0.1.0",
+        "macos",
+        "aarch64",
+        &dir,
+        |_, _| {},
+    ))
+    .unwrap();
+    assert_eq!(
+        path.file_name().unwrap(),
+        "OpsBatch-9.9.9-macos-aarch64.dmg"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cancellable_download_aborts_cleanly_and_removes_partial_files() {
+    let m = start("macos", "aarch64");
+    let source = unsigned(&m.base);
+    let dir = std::env::temp_dir().join(format!("opsbatch-update-cancel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancel_cb = cancel.clone();
+
+    let err = ops_core::rt::block_on(download_update_cancellable(
+        &source,
+        TAG,
+        "0.1.0",
+        "macos",
+        "aarch64",
+        &dir,
+        Some(cancel),
+        move |downloaded, _| {
+            if downloaded > 0 {
+                cancel_cb.store(true, Ordering::SeqCst);
+            }
+        },
+    ))
+    .unwrap_err();
+
+    assert!(is_update_cancelled_error(&err), "{err}");
+    if dir.exists() {
+        assert_eq!(
+            std::fs::read_dir(&dir).unwrap().count(),
+            0,
+            "取消下载后不应残留任何文件或 .part"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn release_notes_fall_back_to_latest_json_when_atom_is_unavailable() {
+    let m = start("macos", "aarch64");
+    m.atom_404.store(true, Ordering::SeqCst);
+    let source = UpdateSource::with_base(&m.base);
+    let info = ops_core::rt::block_on(check_app_update_from(&source, "0.1.0")).unwrap();
+    assert!(info.has_update);
+    assert_eq!(
+        info.release_notes.as_deref(),
+        Some("manifest fallback notes")
+    );
+    assert_eq!(info.published_at.as_deref(), Some("2026-10-02T00:00:00Z"));
 }

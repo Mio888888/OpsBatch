@@ -6,7 +6,7 @@ dir="${1:-$(cd "$(dirname "$0")/.." && pwd)/dist}"
 cd "$dir"
 rm -f SHA256SUMS
 set --
-for f in *.dmg *.exe *.AppImage *.deb *.rpm; do
+for f in *.dmg *.app.tar.gz *.exe *.AppImage *.deb *.rpm; do
   [ -f "$f" ] && set -- "$@" "$f"
 done
 [ "$#" -gt 0 ] || { echo "no release assets in $dir" >&2; exit 1; }

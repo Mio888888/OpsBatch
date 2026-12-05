@@ -669,7 +669,7 @@ impl Render for Workbench {
             .border_color(ui.border)
             .children(Mode::ALL.map(|m| mode_tab(m, m == mode, &ui, cx).into_any_element()));
 
-        let (has_update, latest) = {
+        let (has_update, latest, update_phase, update_percent) = {
             let u = crate::update::update_store(cx).read(cx);
             (
                 u.has_update(),
@@ -677,12 +677,17 @@ impl Render for Workbench {
                     .as_ref()
                     .and_then(|i| i.latest_version.clone())
                     .unwrap_or_default(),
+                u.phase,
+                u.percent(),
             )
         };
-        let update_tip = if has_update {
-            t!("appUpdate.availableTooltip", version = latest)
-        } else {
-            t!("appUpdate.check")
+        let update_tip = match update_phase {
+            crate::update::Phase::Ready => t!("appUpdate.installReady"),
+            crate::update::Phase::Downloading => {
+                t!("appUpdate.downloadingPercent", percent = update_percent)
+            }
+            _ if has_update => t!("appUpdate.availableTooltip", version = latest),
+            _ => t!("appUpdate.check"),
         };
         let mcp_status = crate::mcp_bridge::bridge(cx).read(cx).status().clone();
         let mcp_pending = crate::mcp_bridge::activity(cx).read(cx).pending_count();

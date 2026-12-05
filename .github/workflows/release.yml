@@ -9,8 +9,8 @@ name: Release
 # A release serves two updaters, which is what lets installed Tauri builds of OpsBatch move to this version:
 #   * the Tauri updater of the original app reads latest.json from releases/latest/download and installs
 #     OpsBatch-<ver>-macos-<arch>.app.tar.gz / -windows-x86_64-setup.exe / -linux-x86_64.AppImage after checking their .sig
-#   * the in-app updater of this build (crates/ops-core/src/update.rs) downloads OpsBatch-<ver>-<os>-<arch>.<dmg|setup.exe|AppImage>,
-#     SHA256SUMS and the .sig of the installer
+#   * the in-app updater of this build (crates/ops-core/src/update.rs) downloads OpsBatch-<ver>-macos-<arch>.app.tar.gz
+#     (falling back to .dmg), OpsBatch-<ver>-windows-<arch>-setup.exe, or OpsBatch-<ver>-linux-<arch>.AppImage, plus SHA256SUMS and .sig
 # Both verify the same minisign key, so the Tauri updater key secrets are reused (same names as the original repo):
 #   TAURI_UPDATER_PUBKEY, TAURI_UPDATER_PRIVATE_KEY, TAURI_UPDATER_PRIVATE_KEY_PASSWORD
 # The public key is compiled into the app as OPSBATCH_UPDATER_PUBKEY.

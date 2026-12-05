@@ -3,6 +3,11 @@ fn main() {
     if std::env::args_os().any(|a| a == "--mcp-stdio") {
         std::process::exit(opsbatch_app::mcp_bridge::run_stdio_launcher());
     }
+    // Windows 离线更新助手：等待旧进程退出后静默安装并重新拉起新版，不初始化 UI/数据库。
+    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    if args.iter().any(|a| a == "--apply-update") {
+        std::process::exit(ops_core::update::run_apply_update_helper(&args));
+    }
     opsbatch_app::logging::BridgeLogger::init("warn");
     ops_core::tls::install_default_crypto_provider();
 

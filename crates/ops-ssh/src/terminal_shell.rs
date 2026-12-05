@@ -86,7 +86,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use super::{select_local_shell, utf8_env_vars, ShellPlatform};
+    use super::{select_local_shell, ShellPlatform};
 
     fn exists(path: &str) -> bool {
         matches!(
@@ -144,6 +144,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn skips_non_utf8_env_vars_without_panicking() {
+        use super::utf8_env_vars;
         use std::ffi::OsString;
         use std::os::unix::ffi::OsStringExt;
 

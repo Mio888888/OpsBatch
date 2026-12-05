@@ -843,6 +843,7 @@ pub fn write_discovery(
     token: &str,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
+        #[cfg(unix)]
         let existed = dir.exists();
         std::fs::create_dir_all(dir)?;
         #[cfg(unix)]

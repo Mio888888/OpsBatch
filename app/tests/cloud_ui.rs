@@ -4,7 +4,7 @@ mod common;
 
 use std::collections::BTreeMap;
 
-use common::{assets, serial, setup, wait_until, Fixture};
+use common::{assets, click_until, serial, setup, wait_until, Fixture};
 use gpui_kit::test::TestWindowExt;
 use gpui_kit::{AppContext as _, Entity, TestAppContext};
 use ops_cloud::{
@@ -31,6 +31,8 @@ fn open_cloud_mode(
     fx: &Fixture,
 ) -> (Entity<CloudPage>, Entity<CloudStore>) {
     cx.update_window(fx.handle.into(), |_, window, cx| {
+        // 禁用 GPUI 弹窗入场滑动动画，避免高负载 CI 下 MouseDown/MouseUp 帧间位移导致点击落空
+        cx.set_reduce_motion(true);
         // 放大测试窗口以确保宽表格右侧的操作按钮完全落在可视区域内
         window.resize(gpui_kit::size(gpui_kit::px(1600.), gpui_kit::px(960.)));
         window.render_frame(cx);
@@ -3213,10 +3215,20 @@ fn instance_metrics_dialog_window_switching_and_capabilities_gate(cx: &mut TestA
             window.find("cloud-metrics-collected-at").label(),
             Some("2026-12-05 01:05:00")
         );
+    })
+    .unwrap();
 
-        // 切换到 1 小时窗口
-        window.click("cloud-metrics-window-60", cx);
-        window.render_frame(cx);
+    // 切换到 1 小时窗口
+    click_until(cx, &fx, "cloud-metrics-window-60", |cx| {
+        cx.update_window(fx.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find("cloud-metrics-cpu-avg")
+                .is_some_and(|s| s.label() == Some("32.0%"))
+        })
+        .unwrap()
+    });
+    cx.update_window(fx.handle.into(), |_, window, _| {
         assert_eq!(window.find("cloud-metrics-cpu-avg").label(), Some("32.0%"));
         assert_eq!(window.find("cloud-metrics-cpu-max").label(), Some("78.5%"));
         assert_eq!(
@@ -3231,10 +3243,20 @@ fn instance_metrics_dialog_window_switching_and_capabilities_gate(cx: &mut TestA
             window.find("cloud-metrics-collected-at").label(),
             Some("2026-12-05 01:00:00")
         );
+    })
+    .unwrap();
 
-        // 切换到 6 小时窗口
-        window.click("cloud-metrics-window-360", cx);
-        window.render_frame(cx);
+    // 切换到 6 小时窗口
+    click_until(cx, &fx, "cloud-metrics-window-360", |cx| {
+        cx.update_window(fx.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window
+                .try_find("cloud-metrics-cpu-avg")
+                .is_some_and(|s| s.label() == Some("18.2%"))
+        })
+        .unwrap()
+    });
+    cx.update_window(fx.handle.into(), |_, window, _| {
         assert_eq!(window.find("cloud-metrics-cpu-avg").label(), Some("18.2%"));
         assert_eq!(window.find("cloud-metrics-cpu-max").label(), Some("45.0%"));
         assert_eq!(
@@ -3249,12 +3271,16 @@ fn instance_metrics_dialog_window_switching_and_capabilities_gate(cx: &mut TestA
             window.find("cloud-metrics-collected-at").label(),
             Some("2026-12-05 00:00:00")
         );
-
-        window.click("cloud-metrics-close", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("cloud-metrics-dialog").is_none());
     })
     .unwrap();
+
+    click_until(cx, &fx, "cloud-metrics-close", |cx| {
+        cx.update_window(fx.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.try_find("cloud-metrics-dialog").is_none()
+        })
+        .unwrap()
+    });
 
     // 4. 验证轻量页签及安全组/存储页签目标实例栏也按 Capabilities::metrics 门控
     cx.update_window(fx.handle.into(), |_, window, cx| {

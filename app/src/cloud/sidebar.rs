@@ -13,7 +13,7 @@ use ops_cloud::{CloudAccount, ProviderKind};
 use ops_i18n::t;
 
 use super::page::CloudPage;
-use super::store::{CloudTab, InstanceGroup};
+use super::store::CloudTab;
 use super::ui::{self, Tone};
 use super::{env_label, is_prod_env, provider_label, provider_region_group_label};
 
@@ -622,6 +622,7 @@ impl CloudPage {
             };
             let disabled_tip = (disabled && !store.accounts.is_empty())
                 .then(|| t!("cloud.sync.disabledAccountTip"));
+            let (vm_count, lightweight_count) = store.visible_group_counts();
             (
                 store.active_tab,
                 store.syncing,
@@ -629,8 +630,8 @@ impl CloudPage {
                 acc_info,
                 disabled,
                 disabled_tip,
-                store.filtered_instances(InstanceGroup::Vm).len(),
-                store.filtered_instances(InstanceGroup::Lightweight).len(),
+                vm_count,
+                lightweight_count,
                 store.operations.len(),
             )
         };

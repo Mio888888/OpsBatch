@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File};
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn validate_recording_id(label: &str, id: &str) -> Result<(), String> {
@@ -67,31 +67,32 @@ pub fn write_asciinema_recording(
         },
     };
 
-    let mut lines: Vec<String> = Vec::new();
-    lines.push(serde_json::to_string(&header).map_err(|e| e.to_string())?);
+    let mut writer = BufWriter::new(File::create(&filepath).map_err(|e| e.to_string())?);
+    serde_json::to_writer(&mut writer, &header).map_err(|e| e.to_string())?;
+    writer.write_all(b"\n").map_err(|e| e.to_string())?;
 
     // Command line as first output event [time, "o", "content"]
-    let cmd_line = format!("{}\r\n", command);
-    lines.push(format!(
-        "[0.000000, \"o\", {}]",
-        serde_json::to_string(&cmd_line).map_err(|e| e.to_string())?
-    ));
+    let mut line_buf = String::with_capacity(command.len() + 2);
+    line_buf.push_str(&command);
+    line_buf.push_str("\r\n");
+    writer
+        .write_all(b"[0.000000, \"o\", ")
+        .map_err(|e| e.to_string())?;
+    serde_json::to_writer(&mut writer, &line_buf).map_err(|e| e.to_string())?;
+    writer.write_all(b"]").map_err(|e| e.to_string())?;
 
     // Output with incremental timing (simulate streaming at ~10ms per line)
-    let output_lines: Vec<&str> = output.split('\n').collect();
     let mut elapsed = 0.05; // small delay after command prompt
-    for line in &output_lines {
-        let line_with_newline = format!("{}\r\n", line);
-        lines.push(format!(
-            "[{:.6}, \"o\", {}]",
-            elapsed,
-            serde_json::to_string(&line_with_newline).map_err(|e| e.to_string())?
-        ));
+    for line in output.split('\n') {
+        line_buf.clear();
+        line_buf.push_str(line);
+        line_buf.push_str("\r\n");
+        write!(writer, "\n[{elapsed:.6}, \"o\", ").map_err(|e| e.to_string())?;
+        serde_json::to_writer(&mut writer, &line_buf).map_err(|e| e.to_string())?;
+        writer.write_all(b"]").map_err(|e| e.to_string())?;
         elapsed += 0.01 + (line.len() as f64 * 0.0001);
     }
-
-    let content = lines.join("\n");
-    fs::write(&filepath, &content).map_err(|e| e.to_string())?;
+    writer.flush().map_err(|e| e.to_string())?;
 
     Ok(filepath.to_string_lossy().to_string())
 }
@@ -126,32 +127,38 @@ pub fn read_asciinema_recording(
         return Ok(None);
     }
 
-    let content = fs::read_to_string(&filepath).map_err(|e| e.to_string())?;
-    let mut lines = content.lines();
+    let file = File::open(&filepath).map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(file);
+    let mut line_str = String::new();
 
     // Parse header
-    let header_line = lines.next().ok_or("Empty recording file")?;
+    let n = reader.read_line(&mut line_str).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Err("Empty recording file".to_string());
+    }
+    let header_line = line_str.trim_end_matches(['\r', '\n']);
     let header: AsciinemaHeader = serde_json::from_str(header_line).map_err(|e| e.to_string())?;
 
     // Parse events
     let mut events = Vec::new();
-    for line in lines {
-        if line.trim().is_empty() {
+    loop {
+        line_str.clear();
+        let read = reader.read_line(&mut line_str).map_err(|e| e.to_string())?;
+        if read == 0 {
+            break;
+        }
+        let line = line_str.trim();
+        if line.is_empty() {
             continue;
         }
-        // Parse [time, "type", "content"]
-        if let Ok(arr) = serde_json::from_str::<serde_json::Value>(line) {
-            if let Some(arr_items) = arr.as_array() {
-                if arr_items.len() >= 3 {
-                    events.push(AsciinemaEvent {
-                        time: arr_items[0].as_f64().unwrap_or(0.0),
-                        event_type: arr_items[1].as_str().unwrap_or("o").into(),
-                        // `Value` parsing already unescaped the JSON string; decoding it a second time (as the
-                        // Tauri build did) turned every event into an empty string.
-                        content: arr_items[2].as_str().unwrap_or("").to_string(),
-                    });
-                }
-            }
+        // 直接反序列化强类型三元组 `[time, "type", "content"]`，避免每行构建动态 Value DOM。
+        if let Ok((time, event_type, content)) = serde_json::from_str::<(f64, String, String)>(line)
+        {
+            events.push(AsciinemaEvent {
+                time,
+                event_type,
+                content,
+            });
         }
     }
 
@@ -204,9 +211,10 @@ fn read_recording_duration(path: &std::path::Path) -> f64 {
             &text
         };
         if let Some(last_line) = slice.lines().rev().find(|line| !line.trim().is_empty()) {
-            if let Some(ts) = serde_json::from_str::<serde_json::Value>(last_line)
-                .ok()
-                .and_then(|v| v.as_array()?.first()?.as_f64())
+            if let Ok((ts, _, _)) =
+                serde_json::from_str::<(f64, serde::de::IgnoredAny, serde::de::IgnoredAny)>(
+                    last_line,
+                )
             {
                 return ts;
             }

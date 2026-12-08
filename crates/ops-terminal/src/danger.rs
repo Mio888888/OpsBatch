@@ -116,13 +116,19 @@ fn deobfuscate_shell_quotes(input: &str) -> String {
 /// Names of all rules the command matches (checks both raw and control-stripped/normalized lines).
 pub fn check_dangerous_command(compiled: &[CompiledDangerRule], cmd: &str) -> Vec<String> {
     let normalized = normalize_command_for_danger_check(cmd);
-    let deobfuscated = deobfuscate_shell_quotes(&normalized);
+    let check_normalized = normalized != cmd;
+    let deobfuscated = if normalized.contains(['\'', '"', '\\']) {
+        let candidate = deobfuscate_shell_quotes(&normalized);
+        (candidate != normalized && candidate != cmd).then_some(candidate)
+    } else {
+        None
+    };
     compiled
         .iter()
         .filter(|r| {
             r.regex.is_match(cmd)
-                || r.regex.is_match(&normalized)
-                || r.regex.is_match(&deobfuscated)
+                || (check_normalized && r.regex.is_match(&normalized))
+                || deobfuscated.as_deref().is_some_and(|d| r.regex.is_match(d))
         })
         .map(|r| r.name.clone())
         .collect()
@@ -217,7 +223,10 @@ pub fn default_danger_rules() -> Vec<DangerRule> {
 }
 
 pub fn default_compiled_danger_rules() -> Vec<CompiledDangerRule> {
-    compile_danger_rules(&default_danger_rules())
+    static DEFAULT_COMPILED: OnceLock<Vec<CompiledDangerRule>> = OnceLock::new();
+    DEFAULT_COMPILED
+        .get_or_init(|| compile_danger_rules(&default_danger_rules()))
+        .clone()
 }
 
 #[cfg(test)]

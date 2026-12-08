@@ -39,12 +39,22 @@ pub fn last_run_text(ts: &str) -> String {
     }
 }
 
+struct CachedActions {
+    rev: u64,
+    category: Option<String>,
+    query: String,
+    rows: std::sync::Arc<Vec<QuickActionEntry>>,
+    total: usize,
+    counts: std::collections::BTreeMap<String, usize>,
+}
+
 pub struct QuickActionsPage {
     store: Entity<LibraryStore>,
     assets: Entity<AssetsStore>,
     search: Entity<InputState>,
     category: Option<String>,
     scroll: UniformListScrollHandle,
+    cached: Option<CachedActions>,
     _subs: Vec<Subscription>,
 }
 
@@ -71,6 +81,7 @@ impl QuickActionsPage {
             search,
             category: None,
             scroll: UniformListScrollHandle::new(),
+            cached: None,
             _subs: subs,
         }
     }
@@ -314,18 +325,35 @@ impl Render for QuickActionsPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = crate::theme::ui(cx);
         let query = self.search.read(cx).value().to_string();
-        let hosts_selected = self.selected_hosts(cx).len();
-        let (rows, total, counts): (Vec<QuickActionEntry>, usize, _) = {
-            let all = &self.store.read(cx).actions;
-            (
-                filter_actions(all, self.category.as_deref(), &query)
-                    .into_iter()
-                    .cloned()
-                    .collect(),
-                all.len(),
-                category_counts(all.iter().map(|a| a.category.as_str())),
-            )
-        };
+        let hosts_selected = self.assets.read(cx).selected.len();
+        {
+            let store = self.store.read(cx);
+            let cache_hit = self.cached.as_ref().is_some_and(|c| {
+                c.rev == store.actions_rev && c.category == self.category && c.query == query
+            });
+            if !cache_hit {
+                let all = &store.actions;
+                let rows: Vec<QuickActionEntry> =
+                    filter_actions(all, self.category.as_deref(), &query)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                let total = all.len();
+                let counts = category_counts(all.iter().map(|a| a.category.as_str()));
+                self.cached = Some(CachedActions {
+                    rev: store.actions_rev,
+                    category: self.category.clone(),
+                    query,
+                    rows: std::sync::Arc::new(rows),
+                    total,
+                    counts,
+                });
+            }
+        }
+        let cached = self.cached.as_ref().expect("actions cache populated");
+        let rows = std::sync::Arc::clone(&cached.rows);
+        let total = cached.total;
+        let counts = cached.counts.clone();
         let filtered = rows.len();
         let weak = cx.entity().downgrade();
         let rail_weak = weak.clone();
@@ -333,7 +361,6 @@ impl Render for QuickActionsPage {
         let list = if rows.is_empty() {
             empty_state(t!("quickActions.noMatch"), cx).into_any_element()
         } else {
-            let rows = std::sync::Arc::new(rows);
             v_flex()
                 .id("qa-list")
                 .test_support()
@@ -346,9 +373,18 @@ impl Render for QuickActionsPage {
                         "qa-scroll-list",
                         filtered,
                         cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                            let theme = cx.theme().clone();
+                            let (primary, muted_foreground, success, danger, warning) = {
+                                let theme = cx.theme();
+                                (
+                                    theme.primary,
+                                    theme.muted_foreground,
+                                    theme.success,
+                                    theme.danger,
+                                    theme.warning,
+                                )
+                            };
                             let ui = crate::theme::ui(cx);
-                            let hosts_selected = this.selected_hosts(cx).len();
+                            let hosts_selected = this.assets.read(cx).selected.len();
                             let weak = cx.entity().downgrade();
                             range
                                 .map(|ix| {
@@ -356,22 +392,24 @@ impl Render for QuickActionsPage {
                                     let has_params =
                                         !parse_quick_action_params(&a.command).is_empty();
                                     let status = match a.last_status.as_str() {
-                                        "success" => Some((
-                                            t!("quickActions.status.success"),
-                                            theme.success,
-                                        )),
-                                        "failed" => {
-                                            Some((t!("quickActions.status.failed"), theme.danger))
+                                        "success" => {
+                                            Some((t!("quickActions.status.success"), success))
                                         }
-                                        "partial" => Some((
-                                            t!("quickActions.status.partial"),
-                                            theme.warning,
-                                        )),
+                                        "failed" => {
+                                            Some((t!("quickActions.status.failed"), danger))
+                                        }
+                                        "partial" => {
+                                            Some((t!("quickActions.status.partial"), warning))
+                                        }
                                         _ => None,
                                     };
                                     let (w_run, w_edit, w_del) =
                                         (weak.clone(), weak.clone(), weak.clone());
-                                    let (a_run, a_edit, id) = (a.clone(), a.clone(), a.id.clone());
+                                    let (r_run, r_edit) = (
+                                        std::sync::Arc::clone(&rows),
+                                        std::sync::Arc::clone(&rows),
+                                    );
+                                    let id = a.id.clone();
                                     div().pb(px(2.)).child(
                                         h_flex()
                                             .id(("qa-row", ix))
@@ -404,9 +442,9 @@ impl Render for QuickActionsPage {
                                                                     .rounded(px(3.))
                                                                     .bg(Hsla {
                                                                         a: 0.15,
-                                                                        ..theme.primary
+                                                                        ..primary
                                                                     })
-                                                                    .text_color(theme.primary)
+                                                                    .text_color(primary)
                                                                     .text_size(px(10.))
                                                                     .child(lang_label(&a.language)),
                                                             )
@@ -434,7 +472,7 @@ impl Render for QuickActionsPage {
                                                             .truncate()
                                                             .font_family(crate::theme::mono_font())
                                                             .text_size(px(11.))
-                                                            .text_color(theme.muted_foreground)
+                                                            .text_color(muted_foreground)
                                                             .child(a.command.clone()),
                                                     ),
                                             )
@@ -443,7 +481,7 @@ impl Render for QuickActionsPage {
                                                     .gap_2()
                                                     .items_center()
                                                     .text_size(px(11.))
-                                                    .text_color(theme.muted_foreground)
+                                                    .text_color(muted_foreground)
                                                     .when_some(status, |d, (text, color)| {
                                                         d.child(
                                                             h_flex()
@@ -483,12 +521,11 @@ impl Render for QuickActionsPage {
                                                             .tooltip(t!("quickActions.execute"))
                                                             .disabled(hosts_selected == 0)
                                                             .on_click(move |_, window, cx| {
-                                                                let a = a_run.clone();
                                                                 let _ = w_run.update(
                                                                     cx,
                                                                     |this, cx| {
                                                                         drop(this.execute(
-                                                                            &a, window, cx,
+                                                                            &r_run[ix], window, cx,
                                                                         ))
                                                                     },
                                                                 );
@@ -499,7 +536,7 @@ impl Render for QuickActionsPage {
                                                         IconName::SquarePen,
                                                         t!("common.edit"),
                                                         move |_, window, cx| {
-                                                            let a = a_edit.clone();
+                                                            let a = r_edit[ix].clone();
                                                             let _ = w_edit.update(cx, |this, cx| {
                                                                 drop(this.open_edit(
                                                                     Some(a), window, cx,

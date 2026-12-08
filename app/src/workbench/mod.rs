@@ -206,15 +206,14 @@ impl Workbench {
         let target_id = id.to_string();
         let core = crate::services::core(cx);
         cx.spawn_in(window, async move |this, cx| {
-            let found = ops_core::rt::run(async move {
-                ops_ssh::hosts::list_hosts(&core.db)
-                    .await
-                    .ok()
-                    .and_then(|hosts| hosts.into_iter().find(|h| h.id == target_id))
-            })
-            .await
-            .ok()
-            .flatten();
+            let found =
+                ops_core::rt::run(
+                    async move { ops_ssh::hosts::get_host(&core.db, target_id).await },
+                )
+                .await
+                .ok()
+                .and_then(|r| r.ok())
+                .flatten();
             if let Some(host) = found {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.assets.update(cx, |s, cx| s.reload(cx));

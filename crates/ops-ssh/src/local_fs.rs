@@ -61,9 +61,6 @@ pub fn local_authorize_directory(manager: &LocalFsManager, path: &Path) -> Resul
     manager.authorize_root(&canonical)?;
     Ok(canonical.to_string_lossy().to_string())
 }
-pub fn local_is_authorized(manager: &LocalFsManager, path: String) -> Result<bool, String> {
-    manager.is_authorized(&path)
-}
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
@@ -248,19 +245,17 @@ fn local_list_dir_blocking(path: String) -> Result<Vec<FileEntry>, String> {
         });
     }
 
-    entries.sort_by(|a, b| {
-        b.is_dir
-            .cmp(&a.is_dir)
-            .then(a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-    });
+    entries.sort_by_cached_key(|e| (!e.is_dir, e.name.to_lowercase()));
 
     Ok(entries)
 }
-pub async fn local_read_file(
+
+/// 读取已授权本地文件原始字节（带大小上限，防止 TOCTOU OOM）。
+pub async fn local_read_file_bytes(
     manager: &LocalFsManager,
     path: String,
     max_size: Option<u64>,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     manager.ensure_authorized(&path)?;
     let limit = max_size.unwrap_or(10 * 1024 * 1024);
     ops_core::rt::run_blocking(move || {
@@ -277,9 +272,18 @@ pub async fn local_read_file(
                 limit, limit
             ));
         }
-        Ok(BASE64.encode(&buf))
+        Ok(buf)
     })
     .await?
+}
+
+pub async fn local_read_file(
+    manager: &LocalFsManager,
+    path: String,
+    max_size: Option<u64>,
+) -> Result<String, String> {
+    let buf = local_read_file_bytes(manager, path, max_size).await?;
+    Ok(BASE64.encode(&buf))
 }
 pub fn local_mkdir(manager: &LocalFsManager, path: String) -> Result<(), String> {
     manager.ensure_authorized(&path)?;
@@ -303,18 +307,11 @@ pub fn local_remove(manager: &LocalFsManager, path: String) -> Result<(), String
         fs::remove_file(p).map_err(|e| format!("remove failed: {}", e))
     }
 }
-pub fn local_home_dir(manager: &LocalFsManager) -> Result<String, String> {
-    let home = home_dir();
-    if !manager.is_authorized(&home)? {
-        return Err("home directory is not authorized".to_string());
-    }
-    Ok(home)
-}
 
 fn home_dir() -> String {
-    std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .unwrap_or_else(|_| "/".to_string())
+    ops_core::paths::home_dir()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "/".to_string())
 }
 
 #[cfg(test)]

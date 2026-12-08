@@ -15,16 +15,16 @@ use crate::driver::CloudDriver;
 use crate::http::truncate_utf8_chars;
 use crate::model::{CloudError, ProviderKind};
 
-pub use aliyun::AliyunDriver;
-pub use aws::AwsDriver;
-pub use azure::AzureDriver;
-pub use digitalocean::DigitalOceanDriver;
-pub use gcp::GcpDriver;
-pub use huawei::HuaweiDriver;
-pub use linode::LinodeDriver;
-pub use tencent::TencentDriver;
-pub use volcengine::VolcengineDriver;
-pub use vultr::VultrDriver;
+use aliyun::AliyunDriver;
+use aws::AwsDriver;
+use azure::AzureDriver;
+use digitalocean::DigitalOceanDriver;
+use gcp::GcpDriver;
+use huawei::HuaweiDriver;
+use linode::LinodeDriver;
+use tencent::TencentDriver;
+use volcengine::VolcengineDriver;
+use vultr::VultrDriver;
 
 /// 单次列表查询最大分页次数，防止异常分页响应引发死循环。
 pub(crate) const MAX_CLOUD_PAGES: usize = 50;

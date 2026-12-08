@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
-type Pool = r2d2::Pool<r2d2_sqlite::SqliteConnectionManager>;
+type Pool = ops_core::db::DbPool;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1775,10 +1775,17 @@ fn import_commands_recursive(
             .map(|arr| normalize_yaml_parameters(arr))
             .unwrap_or_else(|| "[]".to_string());
 
-        match conn.execute(
-            "INSERT INTO commands (id, name, command, category, tags, risk, description, platform, parameters, url, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, ?11)",
-            params![id, name, command, category, tags, risk, description, platform, parameters, url, repo_id],
-        ) {
+        let insert_res = conn
+            .prepare_cached(
+                "INSERT INTO commands (id, name, command, category, tags, risk, description, platform, parameters, url, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, 0, ?11)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    id, name, command, category, tags, risk, description, platform, parameters,
+                    url, repo_id
+                ])
+            });
+        match insert_res {
             Ok(_) => result.added.push(format!("{}: {}", item_label, relative)),
             Err(e) => result
                 .errors
@@ -1962,10 +1969,17 @@ fn import_scripts_recursive(
             let parameters = script_parameters_from_meta(&meta);
             let platform = script_platform_from_meta(&meta, "linux");
 
-            match conn.execute(
-                "INSERT INTO scripts (id, name, language, category, tags, risk, description, content, parameters, url, platform, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?9, ?10, 0, 0, ?11)",
-                params![id, name, language, category, tags, risk, description, parameters, url, platform, repo_id],
-            ) {
+            let insert_res = conn
+                .prepare_cached(
+                    "INSERT INTO scripts (id, name, language, category, tags, risk, description, content, parameters, url, platform, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8, ?9, ?10, 0, 0, ?11)",
+                )
+                .and_then(|mut stmt| {
+                    stmt.execute(params![
+                        id, name, language, category, tags, risk, description, parameters, url,
+                        platform, repo_id
+                    ])
+                });
+            match insert_res {
                 Ok(_) => result.added.push(format!("script: {}", relative)),
                 Err(e) => result.errors.push(format!("script {}: {}", relative, e)),
             }
@@ -2077,10 +2091,17 @@ fn import_scripts_recursive(
             }
         }
 
-        match conn.execute(
-            "INSERT INTO scripts (id, name, language, category, tags, risk, description, content, parameters, url, platform, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12)",
-            params![id, name, language, category, tags, risk, description, content, parameters, url, platform, repo_id],
-        ) {
+        let insert_res = conn
+            .prepare_cached(
+                "INSERT INTO scripts (id, name, language, category, tags, risk, description, content, parameters, url, platform, starred, is_builtin, source_repo_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 0, 0, ?12)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    id, name, language, category, tags, risk, description, content, parameters,
+                    url, platform, repo_id
+                ])
+            });
+        match insert_res {
             Ok(_) => result.added.push(format!("script: {}", relative)),
             Err(e) => result.errors.push(format!("script {}: {}", relative, e)),
         }
@@ -2188,13 +2209,17 @@ fn import_quick_actions(
             continue;
         }
 
-        match conn.execute(
-            "INSERT INTO quick_actions (id, name, command, category, parameters, sort_order, starred, description, tags, language, source_repo_id) VALUES (?1, ?2, ?3, ?4, '[]', 0, 0, ?5, ?6, 'shell', ?7)",
-            params![id, name, command, category, description, tags, repo_id],
-        ) {
-            Ok(_) => result
-                .added
-                .push(format!("quick-action: {}", relative)),
+        let insert_res = conn
+            .prepare_cached(
+                "INSERT INTO quick_actions (id, name, command, category, parameters, sort_order, starred, description, tags, language, source_repo_id) VALUES (?1, ?2, ?3, ?4, '[]', 0, 0, ?5, ?6, 'shell', ?7)",
+            )
+            .and_then(|mut stmt| {
+                stmt.execute(params![
+                    id, name, command, category, description, tags, repo_id
+                ])
+            });
+        match insert_res {
+            Ok(_) => result.added.push(format!("quick-action: {}", relative)),
             Err(e) => result
                 .errors
                 .push(format!("quick-action {}: {}", relative, e)),

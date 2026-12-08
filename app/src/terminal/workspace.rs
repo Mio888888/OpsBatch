@@ -562,13 +562,9 @@ impl TerminalWorkspace {
     ) -> Task<Result<Option<Host>, String>> {
         let ctx = self.ctx.clone();
         cx.spawn(async move |_, _| {
-            ops_core::rt::run(async move {
-                ops_ssh::hosts::list_hosts(&ctx.db)
-                    .await
-                    .map(|h| h.into_iter().find(|h| h.id == host_id))
-            })
-            .await
-            .and_then(|r| r)
+            ops_core::rt::run(async move { ops_ssh::hosts::get_host(&ctx.db, host_id).await })
+                .await
+                .and_then(|r| r)
         })
     }
 
@@ -588,10 +584,8 @@ impl TerminalWorkspace {
             };
             let c2 = ctx.clone();
             let updated = ops_core::rt::run(async move {
-                let host = ops_ssh::hosts::list_hosts(&c2.db)
+                let host = ops_ssh::hosts::get_host(&c2.db, host_id)
                     .await?
-                    .into_iter()
-                    .find(|h| h.id == host_id)
                     .ok_or_else(|| t!("terminal.authRetryHostMissing"))?;
                 if host.os != "linux" {
                     return Err(t!("terminal.authRetryUnsupportedHost"));

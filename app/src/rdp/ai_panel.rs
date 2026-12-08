@@ -1,7 +1,7 @@
 //! The AI agent panel of the RDP window (port of `RdpAiPanel.tsx`): the model sees a screenshot, answers with an
 //! `<RDP_PLAN>`, the user approves steps (or runs them all), and goal mode loops screenshot → plan → execute.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
 use crate::scale::px;
@@ -213,6 +213,44 @@ struct Goal {
     gen: u64,
 }
 
+struct StrippedMsgCache {
+    len: usize,
+    streaming: bool,
+    shown: SharedString,
+    had_plan_block: bool,
+}
+
+#[derive(Clone, Copy)]
+struct RdpThemeColors {
+    secondary: Hsla,
+    muted_foreground: Hsla,
+    warning: Hsla,
+    border: Hsla,
+    primary: Hsla,
+    primary_foreground: Hsla,
+    muted: Hsla,
+    success: Hsla,
+    danger: Hsla,
+    accent: Hsla,
+}
+
+impl RdpThemeColors {
+    fn from_theme(theme: &gpui_kit::component::Theme) -> Self {
+        Self {
+            secondary: theme.secondary,
+            muted_foreground: theme.muted_foreground,
+            warning: theme.warning,
+            border: theme.border,
+            primary: theme.primary,
+            primary_foreground: theme.primary_foreground,
+            muted: theme.muted,
+            success: theme.success,
+            danger: theme.danger,
+            accent: theme.accent,
+        }
+    }
+}
+
 pub struct RdpAiPanel {
     win: WeakEntity<RdpWindow>,
     sid: String,
@@ -237,6 +275,7 @@ pub struct RdpAiPanel {
     running: HashSet<String>,
     scroll: ScrollHandle,
     input_has_text: bool,
+    stripped_cache: HashMap<String, StrippedMsgCache>,
     send_gen: u64,
     send_task: Option<Task<()>>,
     goal_task: Option<Task<()>>,
@@ -323,6 +362,7 @@ impl RdpAiPanel {
             running: HashSet::new(),
             scroll: ScrollHandle::new(),
             input_has_text: false,
+            stripped_cache: HashMap::new(),
             send_gen: 0,
             send_task: None,
             goal_task: None,
@@ -347,9 +387,6 @@ impl RdpAiPanel {
     }
     pub fn goal_round(&self) -> u32 {
         self.goal.round
-    }
-    pub fn busy_count(&self) -> usize {
-        self.running.len() + usize::from(self.batch_id.is_some())
     }
 
     fn desktop(&self, cx: &App) -> (u32, u32) {
@@ -402,6 +439,7 @@ impl RdpAiPanel {
         self.request = None;
         self.follow_ups = 0;
         self.verdicts.clear();
+        self.stripped_cache.clear();
         self.batch_stopped = false;
         self.stop_goal(cx);
     }
@@ -1027,20 +1065,47 @@ impl RdpAiPanel {
 
     // ---- rendering ----
 
-    fn message(&self, ix: usize, msg: &ChatMsg, cx: &App) -> Option<AnyElement> {
+    fn render_message(
+        ix: usize,
+        msg: &ChatMsg,
+        stripped_cache: &mut HashMap<String, StrippedMsgCache>,
+        colors: RdpThemeColors,
+    ) -> Option<AnyElement> {
         if msg.role == Role::System {
             return None;
         }
-        let theme = cx.theme();
         let user = msg.role == Role::User;
-        let shown = if user {
-            msg.content.clone()
+        let (shown, had_plan_block): (SharedString, bool) = if user {
+            (SharedString::from(msg.content.clone()), false)
         } else {
-            strip_rdp_plan_block(&msg.content)
+            let entry = stripped_cache.entry(msg.id.clone()).or_insert_with(|| {
+                let stripped = strip_rdp_plan_block(&msg.content);
+                let had_plan = msg
+                    .content
+                    .as_bytes()
+                    .windows(9)
+                    .any(|w| w.eq_ignore_ascii_case(b"<rdp_plan"));
+                StrippedMsgCache {
+                    len: msg.content.len(),
+                    streaming: msg.streaming,
+                    shown: SharedString::from(stripped),
+                    had_plan_block: had_plan,
+                }
+            });
+            if entry.len != msg.content.len() || entry.streaming != msg.streaming {
+                entry.len = msg.content.len();
+                entry.streaming = msg.streaming;
+                entry.shown = SharedString::from(strip_rdp_plan_block(&msg.content));
+                entry.had_plan_block = msg
+                    .content
+                    .as_bytes()
+                    .windows(9)
+                    .any(|w| w.eq_ignore_ascii_case(b"<rdp_plan"));
+            }
+            (entry.shown.clone(), entry.had_plan_block)
         };
         let empty = shown.is_empty();
         let has_actions = !msg.pending_actions.is_empty();
-        let had_plan_block = !user && msg.content.to_lowercase().contains("<rdp_plan");
         let parse_failed = !user
             && !msg.streaming
             && !has_actions
@@ -1052,11 +1117,11 @@ impl RdpAiPanel {
                 .gap_1()
                 .p_2()
                 .rounded(px(6.))
-                .when(user, |d| d.bg(theme.secondary))
+                .when(user, |d| d.bg(colors.secondary))
                 .child(
                     div()
                         .text_size(px(10.))
-                        .text_color(theme.muted_foreground)
+                        .text_color(colors.muted_foreground)
                         .child(if user {
                             t!("ai.roleUser")
                         } else {
@@ -1068,7 +1133,7 @@ impl RdpAiPanel {
                     d.child(
                         div()
                             .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
+                            .text_color(colors.muted_foreground)
                             .child(format!("{}…", t!("rdp.aiThinking"))),
                     )
                 })
@@ -1076,7 +1141,7 @@ impl RdpAiPanel {
                     d.child(
                         div()
                             .text_size(px(12.))
-                            .text_color(theme.muted_foreground)
+                            .text_color(colors.muted_foreground)
                             .child(t!("rdp.aiPlanReady")),
                     )
                 })
@@ -1086,10 +1151,10 @@ impl RdpAiPanel {
                             .id(ElementId::Name(format!("rdp-ai-parse-error-{ix}").into()))
                             .test_support()
                             .text_size(px(11.))
-                            .text_color(theme.warning)
+                            .text_color(colors.warning)
                             .child(format!("⚠ {}", t!("rdp.aiParseFailed")))
                             .when_some(msg.rdp_parse_error.clone(), |d, e| {
-                                d.child(div().text_color(theme.muted_foreground).child(e))
+                                d.child(div().text_color(colors.muted_foreground).child(e))
                             }),
                     )
                 })
@@ -1102,9 +1167,9 @@ impl RdpAiPanel {
         ix: usize,
         a: &ParsedPendingAction,
         streaming: bool,
+        colors: RdpThemeColors,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme().clone();
         let running =
             self.running.contains(&a.id) || self.batch_id.as_deref() == Some(a.id.as_str());
         let (approve_id, reject_id) = (a.id.clone(), a.id.clone());
@@ -1115,7 +1180,7 @@ impl RdpAiPanel {
             .p_2()
             .rounded(px(6.))
             .border_1()
-            .border_color(theme.border)
+            .border_color(colors.border)
             .when(a.executed || a.rejected, |d| d.opacity(0.7))
             .child(
                 h_flex()
@@ -1125,8 +1190,8 @@ impl RdpAiPanel {
                         div()
                             .px_1()
                             .rounded(px(3.))
-                            .bg(theme.primary)
-                            .text_color(theme.primary_foreground)
+                            .bg(colors.primary)
+                            .text_color(colors.primary_foreground)
                             .text_size(px(9.))
                             .child("RDP"),
                     )
@@ -1141,7 +1206,7 @@ impl RdpAiPanel {
                 div()
                     .pl_2()
                     .text_size(px(11.))
-                    .text_color(theme.muted_foreground)
+                    .text_color(colors.muted_foreground)
                     .child(format!("• {}", describe_operation(op)))
             }))
             .when_some(a.intent.clone(), |d, intent| {
@@ -1149,8 +1214,8 @@ impl RdpAiPanel {
                     h_flex()
                         .gap_2()
                         .text_size(px(10.))
-                        .text_color(theme.muted_foreground)
-                        .child(div().px_1().rounded(px(3.)).bg(theme.muted).child(intent))
+                        .text_color(colors.muted_foreground)
+                        .child(div().px_1().rounded(px(3.)).bg(colors.muted).child(intent))
                         .when_some(
                             a.expected_outcome.clone().filter(|e| !e.is_empty()),
                             |d, e| d.child(e),
@@ -1164,14 +1229,14 @@ impl RdpAiPanel {
                         .id(ElementId::Name(format!("rdp-ai-verdict-{ix}").into()))
                         .test_support()
                         .text_size(px(11.))
-                        .text_color(theme.primary)
+                        .text_color(colors.primary)
                         .child(format!("● {}", t!("rdp.aiVerifying")))
                         .into_any_element(),
                     Verdict::Passed(obs) => div()
                         .id(ElementId::Name(format!("rdp-ai-verdict-{ix}").into()))
                         .test_support()
                         .text_size(px(11.))
-                        .text_color(theme.success)
+                        .text_color(colors.success)
                         .child(format!(
                             "✓ {}{}",
                             t!("rdp.aiVerified"),
@@ -1186,7 +1251,7 @@ impl RdpAiPanel {
                         .id(ElementId::Name(format!("rdp-ai-verdict-{ix}").into()))
                         .test_support()
                         .text_size(px(11.))
-                        .text_color(theme.muted_foreground)
+                        .text_color(colors.muted_foreground)
                         .child(format!("{}：{why}", t!("rdp.aiVerifySkipped")))
                         .into_any_element(),
                     Verdict::Failed {
@@ -1197,7 +1262,7 @@ impl RdpAiPanel {
                             .id(ElementId::Name(format!("rdp-ai-verdict-{ix}").into()))
                             .test_support()
                             .gap_1()
-                            .child(div().text_size(px(11.)).text_color(theme.danger).child(
+                            .child(div().text_size(px(11.)).text_color(colors.danger).child(
                                 format!(
                                     "✗ {}：{}",
                                     t!("rdp.aiVerifyFailed"),
@@ -1212,7 +1277,7 @@ impl RdpAiPanel {
                                 d.child(
                                     div()
                                         .text_size(px(10.))
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(colors.muted_foreground)
                                         .child(observation),
                                 )
                             })
@@ -1232,19 +1297,19 @@ impl RdpAiPanel {
             .child(if a.executed {
                 div()
                     .text_size(px(11.))
-                    .text_color(theme.success)
+                    .text_color(colors.success)
                     .child(format!("✓ {}", t!("ai.executed")))
                     .into_any_element()
             } else if a.rejected {
                 div()
                     .text_size(px(11.))
-                    .text_color(theme.muted_foreground)
+                    .text_color(colors.muted_foreground)
                     .child(format!("✗ {}", t!("ai.rejectTitle")))
                     .into_any_element()
             } else if running {
                 div()
                     .text_size(px(11.))
-                    .text_color(theme.primary)
+                    .text_color(colors.primary)
                     .child(format!("● {}", t!("ai.executing")))
                     .into_any_element()
             } else {
@@ -1276,16 +1341,65 @@ impl RdpAiPanel {
 
 impl Render for RdpAiPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
-        let (messages, active_conv) = self
-            .store
-            .read(cx)
-            .session(&self.sid)
-            .map(|s| (s.messages.clone(), s.active_conversation_id.clone()))
-            .unwrap_or_default();
-        let conversations = self.store.read(cx).conversations_of(&self.sid).to_vec();
-        let streaming = self.streaming(cx);
-        let actions = self.rdp_actions(cx);
+        let colors = RdpThemeColors::from_theme(cx.theme());
+        let (messages_list_el, active_conv, conversations, streaming, actions) = {
+            let store = self.store.read(cx);
+            let session = store.session(&self.sid);
+            let msgs = session.map(|s| s.messages.as_slice()).unwrap_or(&[]);
+            if msgs.is_empty() {
+                self.stripped_cache.clear();
+            } else if self.stripped_cache.len() > msgs.len() {
+                self.stripped_cache
+                    .retain(|id, _| msgs.iter().any(|m| &m.id == id));
+            }
+            let messages_list_el = if msgs.is_empty() {
+                None
+            } else {
+                Some(
+                    v_flex()
+                        .id("rdp-ai-messages")
+                        .test_support()
+                        .flex_1()
+                        .min_h_0()
+                        .gap_1()
+                        .p_2()
+                        .overflow_y_scroll()
+                        .track_scroll(&self.scroll)
+                        .children(msgs.iter().enumerate().filter_map(|(i, m)| {
+                            Self::render_message(i, m, &mut self.stripped_cache, colors)
+                        }))
+                        .into_any_element(),
+                )
+            };
+            let active_conv = session.and_then(|s| s.active_conversation_id.clone());
+            let conversations: Vec<(String, String)> = if self.show_history {
+                store
+                    .conversations_of(&self.sid)
+                    .iter()
+                    .map(|c| (c.id.clone(), c.title.clone()))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let streaming = session.is_some_and(|s| s.streaming());
+            let actions: Vec<ParsedPendingAction> = session
+                .map(|s| {
+                    s.messages
+                        .iter()
+                        .flat_map(|m| m.pending_actions.iter())
+                        .filter(|a| a.kind == ActionKind::RdpAction && !a.rejected)
+                        .cloned()
+                        .collect()
+                })
+                .unwrap_or_default();
+            (
+                messages_list_el,
+                active_conv,
+                conversations,
+                streaming,
+                actions,
+            )
+        };
         let pending = actions.iter().filter(|a| !a.executed).count();
         let (w, h) = self.desktop(cx);
         let has_session = self
@@ -1326,7 +1440,7 @@ impl Render for RdpAiPanel {
                     .gap_1()
                     .items_center()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(colors.border)
                     .child(
                         div()
                             .flex_1()
@@ -1338,7 +1452,7 @@ impl Render for RdpAiPanel {
                         d.child(
                             div()
                                 .text_size(px(10.))
-                                .text_color(theme.muted_foreground)
+                                .text_color(colors.muted_foreground)
                                 .child(format!("{w}×{h}")),
                         )
                     })
@@ -1399,74 +1513,77 @@ impl Render for RdpAiPanel {
                         .max_h(px(140.))
                         .overflow_y_scroll()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(colors.border)
                         .when(conversations.is_empty(), |d| {
                             d.child(
                                 div()
                                     .p_2()
                                     .text_size(px(12.))
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(colors.muted_foreground)
                                     .child(t!("ai.noHistory")),
                             )
                         })
-                        .children(conversations.iter().enumerate().map(|(i, c)| {
-                            let (open_id, del_id, open_sid, del_sid) =
-                                (c.id.clone(), c.id.clone(), sid.clone(), sid.clone());
-                            h_flex()
-                                .id(ElementId::Name(format!("rdp-ai-history-item-{i}").into()))
-                                .test_support()
-                                .px_2()
-                                .py_1()
-                                .gap_2()
-                                .items_center()
-                                .cursor_pointer()
-                                .when(active_conv.as_deref() == Some(c.id.as_str()), |d| {
-                                    d.bg(theme.accent)
-                                })
-                                .hover(|d| d.bg(theme.accent))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .truncate()
-                                        .text_size(px(12.))
-                                        .child(if c.title.is_empty() {
-                                            t!("ai.noTitle")
-                                        } else {
-                                            c.title.clone()
-                                        }),
-                                )
-                                .child(
-                                    Button::new(ElementId::Name(
-                                        format!("rdp-ai-history-del-{i}").into(),
-                                    ))
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(Icon::new(IconName::X))
-                                    .on_click(cx.listener(
-                                        move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            let id = del_id.clone();
-                                            if this.active_conversation_id(cx).as_deref()
-                                                == Some(id.as_str())
-                                            {
-                                                this.reset_transient_state(cx);
-                                            }
-                                            this.store.update(cx, |s, cx| {
-                                                s.delete_conversation(&del_sid, id, cx)
-                                            });
-                                        },
-                                    )),
-                                )
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let id = open_id.clone();
-                                    this.reset_transient_state(cx);
-                                    this.store
-                                        .update(cx, |s, cx| s.open_conversation(&open_sid, id, cx));
-                                    this.show_history = false;
-                                    cx.notify();
-                                }))
-                        })),
+                        .children(conversations.into_iter().enumerate().map(
+                            |(i, (cid, ctitle))| {
+                                let (open_id, del_id, open_sid, del_sid) =
+                                    (cid.clone(), cid.clone(), sid.clone(), sid.clone());
+                                h_flex()
+                                    .id(ElementId::Name(format!("rdp-ai-history-item-{i}").into()))
+                                    .test_support()
+                                    .px_2()
+                                    .py_1()
+                                    .gap_2()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .when(active_conv.as_deref() == Some(cid.as_str()), |d| {
+                                        d.bg(colors.accent)
+                                    })
+                                    .hover(move |d| d.bg(colors.accent))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .truncate()
+                                            .text_size(px(12.))
+                                            .child(if ctitle.is_empty() {
+                                                t!("ai.noTitle")
+                                            } else {
+                                                ctitle
+                                            }),
+                                    )
+                                    .child(
+                                        Button::new(ElementId::Name(
+                                            format!("rdp-ai-history-del-{i}").into(),
+                                        ))
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(Icon::new(IconName::X))
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                let id = del_id.clone();
+                                                if this.active_conversation_id(cx).as_deref()
+                                                    == Some(id.as_str())
+                                                {
+                                                    this.reset_transient_state(cx);
+                                                }
+                                                this.store.update(cx, |s, cx| {
+                                                    s.delete_conversation(&del_sid, id, cx)
+                                                });
+                                            }),
+                                        ),
+                                    )
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        let id = open_id.clone();
+                                        this.reset_transient_state(cx);
+                                        this.store.update(cx, |s, cx| {
+                                            s.open_conversation(&open_sid, id, cx)
+                                        });
+                                        this.show_history = false;
+                                        cx.notify();
+                                    }))
+                            },
+                        )),
                 )
             })
             .when(self.goal_mode, |d| {
@@ -1478,7 +1595,7 @@ impl Render for RdpAiPanel {
                         .p_2()
                         .items_center()
                         .border_b_1()
-                        .border_color(theme.border)
+                        .border_color(colors.border)
                         .child(if self.goal.active {
                             h_flex()
                                 .flex_1()
@@ -1494,7 +1611,7 @@ impl Render for RdpAiPanel {
                                         .id("rdp-ai-goal-round")
                                         .test_support()
                                         .text_size(px(11.))
-                                        .text_color(theme.muted_foreground)
+                                        .text_color(colors.muted_foreground)
                                         .child(t!(
                                             "rdp.aiGoalRound",
                                             round = self.goal.round,
@@ -1543,8 +1660,9 @@ impl Render for RdpAiPanel {
                         }),
                 )
             })
-            .child(if messages.is_empty() {
-                v_flex()
+            .child(match messages_list_el {
+                Some(el) => el,
+                None => v_flex()
                     .flex_1()
                     .items_center()
                     .justify_center()
@@ -1559,7 +1677,7 @@ impl Render for RdpAiPanel {
                     .child(
                         div()
                             .text_size(px(11.))
-                            .text_color(theme.muted_foreground)
+                            .text_color(colors.muted_foreground)
                             .child(t!("rdp.aiEmptyHint")),
                     )
                     .children(examples.into_iter().map(|(id, label, text)| {
@@ -1574,24 +1692,7 @@ impl Render for RdpAiPanel {
                             },
                         ))
                     }))
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .id("rdp-ai-messages")
-                    .test_support()
-                    .flex_1()
-                    .min_h_0()
-                    .gap_1()
-                    .p_2()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .children(
-                        messages
-                            .iter()
-                            .enumerate()
-                            .filter_map(|(i, m)| self.message(i, m, cx)),
-                    )
-                    .into_any_element()
+                    .into_any_element(),
             })
             .when(!actions.is_empty(), |d| {
                 d.child(
@@ -1601,7 +1702,7 @@ impl Render for RdpAiPanel {
                         .flex_none()
                         .max_h(px(260.))
                         .border_t_1()
-                        .border_color(theme.border)
+                        .border_color(colors.border)
                         .child(
                             h_flex()
                                 .px_2()
@@ -1638,7 +1739,7 @@ impl Render for RdpAiPanel {
                                             .id("rdp-ai-batch-stopped")
                                             .test_support()
                                             .text_size(px(11.))
-                                            .text_color(theme.warning)
+                                            .text_color(colors.warning)
                                             .child(format!("⚠ {}", t!("rdp.aiBatchStopped"))),
                                     )
                                 })
@@ -1649,8 +1750,8 @@ impl Render for RdpAiPanel {
                                             .test_support()
                                             .px_1p5()
                                             .rounded_full()
-                                            .bg(theme.primary)
-                                            .text_color(theme.primary_foreground)
+                                            .bg(colors.primary)
+                                            .text_color(colors.primary_foreground)
                                             .text_size(px(10.))
                                             .child(pending.to_string()),
                                     )
@@ -1674,7 +1775,7 @@ impl Render for RdpAiPanel {
                                             .id("rdp-ai-batch-running")
                                             .test_support()
                                             .text_size(px(11.))
-                                            .text_color(theme.primary)
+                                            .text_color(colors.primary)
                                             .child(format!("● {}", t!("rdp.aiBatchRunning"))),
                                     )
                                 }),
@@ -1688,10 +1789,9 @@ impl Render for RdpAiPanel {
                                 .p_2()
                                 .overflow_y_scroll()
                                 .children(
-                                    actions
-                                        .iter()
-                                        .enumerate()
-                                        .map(|(i, a)| self.action_card(i, a, streaming, cx)),
+                                    actions.iter().enumerate().map(|(i, a)| {
+                                        self.action_card(i, a, streaming, colors, cx)
+                                    }),
                                 ),
                         ),
                 )

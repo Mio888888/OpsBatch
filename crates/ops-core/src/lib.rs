@@ -1,7 +1,6 @@
 //! OpsBatch core: models, database, vault, settings, event bus, runtime bridge (TASKS M1-01..13).
 
 pub mod asciinema;
-pub mod clipboard;
 pub mod core;
 pub mod db;
 pub mod events;

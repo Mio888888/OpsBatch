@@ -526,16 +526,8 @@ impl WorkflowEditor {
         None
     }
 
-    pub fn drag_state(&self) -> Option<&Drag> {
-        self.drag.as_ref()
-    }
-
     pub fn selected_edge(&self) -> Option<&str> {
         self.selected_edge.as_deref()
-    }
-
-    pub fn menu_target(&self) -> Option<&MenuTarget> {
-        self.menu.as_ref().map(|m| &m.target)
     }
 
     // ---- mouse ----

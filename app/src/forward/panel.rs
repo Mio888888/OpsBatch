@@ -141,11 +141,6 @@ impl PortForwardPanel {
         &self.forwards
     }
 
-    pub fn set_form_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
-        self.show_form = visible;
-        cx.notify();
-    }
-
     fn upsert(&mut self, entry: ForwardEntry) {
         match self.forwards.iter_mut().find(|f| f.id == entry.id) {
             Some(slot) => *slot = entry,

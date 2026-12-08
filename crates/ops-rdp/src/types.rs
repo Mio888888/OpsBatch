@@ -113,6 +113,7 @@ pub(super) struct RdpBitmapFrame {
     pub y: u16,
     pub region_width: u16,
     pub region_height: u16,
+    pub header_prefixed: bool,
     pub rgba: Vec<u8>,
 }
 

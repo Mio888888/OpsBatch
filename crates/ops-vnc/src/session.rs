@@ -544,7 +544,7 @@ async fn run(
                         end += 1;
                     }
                     if end > idx {
-                        let slice = queued[idx..end].to_vec();
+                        let slice = &queued[idx..end];
                         let has_key_input = !view_only
                             && slice.iter().any(|c| {
                                 matches!(c, VncCommand::Key { .. } | VncCommand::CtrlAltDel)
@@ -702,14 +702,14 @@ pub(crate) fn encode_commands(
     update_request: impl Fn(bool) -> [u8; 10],
     view_only: bool,
 ) -> (Vec<u8>, bool) {
-    encode_commands_with_opts(commands, update_request, view_only, false, None)
+    encode_commands_with_opts(&commands, update_request, view_only, false, None)
 }
 
 /// The wire bytes for a run of UI commands, and whether one of them asked to disconnect (anything after it is
 /// dropped). Consecutive pointer moves with the same buttons collapse into the last one: the remote only needs to
 /// know where the pointer ended up, and a slow link must not be left replaying every intermediate position.
 fn encode_commands_with_opts(
-    commands: Vec<VncCommand>,
+    commands: &[VncCommand],
     update_request: impl Fn(bool) -> [u8; 10],
     view_only: bool,
     apple: bool,
@@ -742,15 +742,15 @@ fn encode_commands_with_opts(
             }
             _ if view_only => {}
             VncCommand::Pointer { x, y, buttons } => match pointer {
-                Some((_, _, b)) if b == buttons => pointer = Some((x, y, buttons)),
+                Some((_, _, b)) if b == *buttons => pointer = Some((*x, *y, *buttons)),
                 _ => {
                     flush(&mut out, &mut pointer);
-                    pointer = Some((x, y, buttons));
+                    pointer = Some((*x, *y, *buttons));
                 }
             },
             VncCommand::Key { keysym, down } => {
                 flush(&mut out, &mut pointer);
-                push_key(&mut out, keysym, down);
+                push_key(&mut out, *keysym, *down);
             }
             VncCommand::Paste {
                 text,
@@ -758,25 +758,25 @@ fn encode_commands_with_opts(
             } => {
                 flush(&mut out, &mut pointer);
                 if apple {
-                    if let Ok(frame) = encode_apple_packed_text(&text) {
+                    if let Ok(frame) = encode_apple_packed_text(text) {
                         out.extend_from_slice(&frame);
                     }
                 } else {
-                    out.extend_from_slice(&cut_text_message(&text));
+                    out.extend_from_slice(&cut_text_message(text));
                 }
-                for (sym, down) in keys::paste_chord(remote_is_mac) {
+                for (sym, down) in keys::paste_chord(*remote_is_mac) {
                     push_key(&mut out, sym, down);
                 }
             }
             VncCommand::Copy { remote_is_mac } => {
                 flush(&mut out, &mut pointer);
-                for (sym, down) in keys::copy_chord(remote_is_mac) {
+                for (sym, down) in keys::copy_chord(*remote_is_mac) {
                     push_key(&mut out, sym, down);
                 }
             }
             VncCommand::TypeText(text) => {
                 flush(&mut out, &mut pointer);
-                for sym in keys::keysyms_for_text(&text) {
+                for sym in keys::keysyms_for_text(text) {
                     push_key(&mut out, sym, true);
                     push_key(&mut out, sym, false);
                 }
@@ -790,11 +790,11 @@ fn encode_commands_with_opts(
             VncCommand::Clipboard(text) => {
                 flush(&mut out, &mut pointer);
                 if apple {
-                    if let Ok(frame) = encode_apple_packed_text(&text) {
+                    if let Ok(frame) = encode_apple_packed_text(text) {
                         out.extend_from_slice(&frame);
                     }
                 } else {
-                    out.extend_from_slice(&cut_text_message(&text));
+                    out.extend_from_slice(&cut_text_message(text));
                 }
             }
         }

@@ -36,6 +36,44 @@ pub fn hsla_of(c: Rgb) -> Hsla {
 
 pub const LINE_HEIGHT_FACTOR: f32 = 1.35;
 
+/// 按 `(font_family, font_size)` 缓存真实文本系统量测到的等宽字符宽度，避免每帧（含光标闪烁）重复解析与测量字体；
+/// 若处于 headless 测试等无真实文本系统的情况则返回回退值且不写入缓存。
+fn resolve_cached_cell_width(
+    family: &SharedString,
+    font_size: f32,
+    ts: &std::sync::Arc<WindowTextSystem>,
+) -> Pixels {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    const MAX_CACHE: usize = 32;
+    static CACHE: OnceLock<Mutex<HashMap<(SharedString, u32), Pixels>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let size_bits = font_size.to_bits();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cached) = guard.get(&(family.clone(), size_bits)) {
+            return cached;
+        }
+    }
+    let f = font(family.clone());
+    let font_id = ts.resolve_font(&f);
+    let measured = ts
+        .advance(font_id, px(font_size), 'm')
+        .map(|s| s.width)
+        .unwrap_or(px(0.));
+    if measured >= px(font_size * 0.3) {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_CACHE {
+            guard.clear();
+        }
+        guard.insert((family.clone(), size_bits), measured);
+        measured
+    } else {
+        px(font_size * 0.6)
+    }
+}
+
 /// Geometry of the last paint, used to map mouse positions and IME bounds back to cells.
 #[derive(Clone, Copy, Debug)]
 pub struct Layout {
@@ -183,19 +221,8 @@ impl Element for TerminalElement {
             (p.font_family().clone(), p.font_size())
         };
         let ts = window.text_system();
-        let f = font(family);
-        let font_id = ts.resolve_font(&f);
-        let measured = ts
-            .advance(font_id, px(font_size), 'm')
-            .map(|s| s.width)
-            .unwrap_or(px(0.));
-        // A text system that cannot measure (headless tests) must not produce a 1px grid.
-        let cell_w = if measured >= px(font_size * 0.3) {
-            measured
-        } else {
-            px(font_size * 0.6)
-        };
         let line_h = px((font_size * LINE_HEIGHT_FACTOR).round());
+        let cell_w = resolve_cached_cell_width(&family, font_size, ts);
         let cols = (bounds.size.width / cell_w).floor().max(1.) as usize;
         let lines = (bounds.size.height / line_h).floor().max(1.) as usize;
         let layout = Layout {
@@ -251,7 +278,7 @@ impl Element for TerminalElement {
             draw_cursor && focused && cursor_visible && matches!(cursor.shape, CursorShape::Block);
 
         let mut rows: Vec<Vec<Seg>> = (0..n_lines).map(|_| Vec::new()).collect();
-        let mut bg_quads: Vec<(usize, usize, usize, Hsla)> = Vec::new();
+        let mut bg_quads: Vec<(usize, usize, usize, Rgb)> = Vec::new();
         let mut pending_spaces: Vec<usize> = vec![0; n_lines];
 
         for ic in content.display_iter {
@@ -280,11 +307,7 @@ impl Element for TerminalElement {
             let default_bg = matches!(cell.bg, Color::Named(NamedColor::Background))
                 && !cell.flags.contains(Flags::INVERSE);
             if selected || !default_bg {
-                let c = if selected {
-                    hsla_of(colors.selection)
-                } else {
-                    hsla_of(bg)
-                };
+                let c = if selected { colors.selection } else { bg };
                 match bg_quads.last_mut() {
                     Some((r, c0, n, last)) if *r == row && *c0 + *n == col && *last == c => {
                         *n += ncols
@@ -382,7 +405,7 @@ impl Element for TerminalElement {
         for (row, col, n, color) in bg_quads {
             window.paint_quad(fill(
                 Bounds::new(cell_origin(row, col), size(m.cell_w * n as f32, m.line_h)),
-                color,
+                hsla_of(color),
             ));
         }
 

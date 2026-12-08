@@ -10,4 +10,3 @@ publish.workspace = true
 [dependencies]
 regex = "1"
 ops-core.workspace = true
-serde.workspace = true

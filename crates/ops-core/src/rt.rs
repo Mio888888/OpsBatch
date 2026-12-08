@@ -49,18 +49,14 @@ where
     F::Output: Send + 'static,
 {
     let (tx, rx) = flume::bounded(1);
-    let handle = spawn(fut);
     spawn(async move {
-        let out = handle
-            .await
-            .map_err(|e| format!("background task failed: {e}"));
-        let _ = tx.send_async(out).await;
+        let out = fut.await;
+        let _ = tx.send(out);
     });
     async move {
-        match rx.recv_async().await {
-            Ok(res) => res,
-            Err(_) => Err("task cancelled".to_string()),
-        }
+        rx.recv_async()
+            .await
+            .map_err(|_| "background task failed".to_string())
     }
 }
 
@@ -71,17 +67,13 @@ where
     R: Send + 'static,
 {
     let (tx, rx) = flume::bounded(1);
-    let handle = spawn_blocking(f);
-    spawn(async move {
-        let out = handle
-            .await
-            .map_err(|e| format!("blocking task failed: {e}"));
-        let _ = tx.send_async(out).await;
+    spawn_blocking(move || {
+        let out = f();
+        let _ = tx.send(out);
     });
-    match rx.recv_async().await {
-        Ok(res) => res,
-        Err(_) => Err("blocking task cancelled".to_string()),
-    }
+    rx.recv_async()
+        .await
+        .map_err(|_| "blocking task failed".to_string())
 }
 
 #[cfg(test)]

@@ -137,6 +137,7 @@ pub fn init_cloud_tables(conn: &rusqlite::Connection) -> Result<(), String> {
         CREATE INDEX IF NOT EXISTS idx_cloud_instances_account ON cloud_instances(account_id, gone);
         CREATE INDEX IF NOT EXISTS idx_cloud_links_instance ON cloud_host_links(account_id, region, instance_id);
         CREATE INDEX IF NOT EXISTS idx_cloud_ops_created ON cloud_operations(created_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_cloud_ops_account_created ON cloud_operations(account_id, created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_cloud_temp_rules_active ON cloud_temp_rules(revoked, expires_at);
         ",
     )

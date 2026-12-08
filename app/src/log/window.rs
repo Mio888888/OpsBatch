@@ -91,6 +91,13 @@ pub fn format_log_message(message: &str) -> String {
     if message == "全局日志窗口已连接" || message == "Global log connected" {
         return t!("log.connectedMessage");
     }
+    // 快路径：所有可国际化模版均以固定中文前缀开头，非匹配消息直接跳过 12 次正则检查。
+    if !message.starts_with("主机 ")
+        && !message.starts_with("开始执行命令 ")
+        && !message.starts_with("命令执行")
+    {
+        return message.to_string();
+    }
     for (re, key, names) in MESSAGE_PATTERNS.iter() {
         if let Some(caps) = re.captures(message) {
             let lang = ops_i18n::current_language();
@@ -106,10 +113,60 @@ pub fn format_log_message(message: &str) -> String {
 }
 
 /// Entries that pass the level/origin filters (`"all"` disables a filter).
-pub fn filter_logs<'a>(logs: &'a [AppLogEntry], level: &str, origin: &str) -> Vec<&'a AppLogEntry> {
-    logs.iter()
+pub fn filter_logs<'a>(
+    logs: impl IntoIterator<Item = &'a AppLogEntry>,
+    level: &str,
+    origin: &str,
+) -> Vec<&'a AppLogEntry> {
+    logs.into_iter()
         .filter(|l| (level == "all" || l.level == level) && (origin == "all" || l.origin == origin))
         .collect()
+}
+
+#[derive(Clone, Copy)]
+enum LogLevelTone {
+    Error,
+    Warn,
+    Success,
+    Info,
+}
+
+impl LogLevelTone {
+    fn from_level(level: &str) -> Self {
+        match level {
+            "error" => Self::Error,
+            "warn" => Self::Warn,
+            "success" => Self::Success,
+            _ => Self::Info,
+        }
+    }
+
+    fn color(self, primary: Hsla) -> Hsla {
+        match self {
+            Self::Error => gpui_kit::rgb(0xef4444).into(),
+            Self::Warn => gpui_kit::rgb(0xf59e0b).into(),
+            Self::Success => gpui_kit::rgb(0x22c55e).into(),
+            Self::Info => primary,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedLogLine {
+    timestamp: SharedString,
+    origin: SharedString,
+    source: SharedString,
+    text: SharedString,
+    tone: LogLevelTone,
+}
+
+struct CachedLogRows {
+    rev: u64,
+    level: String,
+    origin: String,
+    lang: ops_i18n::Language,
+    total: usize,
+    rows: Vec<CachedLogLine>,
 }
 
 pub struct GlobalLogWindow {
@@ -120,6 +177,7 @@ pub struct GlobalLogWindow {
     origin_select: Entity<ChoiceSelect>,
     scroll: ScrollHandle,
     follow: bool,
+    cached: Option<CachedLogRows>,
     _subs: Vec<Subscription>,
 }
 
@@ -176,6 +234,7 @@ impl GlobalLogWindow {
             origin_select,
             scroll: ScrollHandle::new(),
             follow: true,
+            cached: None,
             _subs: subs,
         }
     }
@@ -242,35 +301,42 @@ impl Render for GlobalLogWindow {
         // Following stops when the user scrolls away from the newest entries (the top).
         self.follow = f32::from(self.scroll.offset().y).abs() < 40.0;
         // levelColors: error / warn / success / info(primary)
-        let level_color = |level: &str| -> Hsla {
-            match level {
-                "error" => gpui_kit::rgb(0xef4444).into(),
-                "warn" => gpui_kit::rgb(0xf59e0b).into(),
-                "success" => gpui_kit::rgb(0x22c55e).into(),
-                _ => ui.primary,
-            }
-        };
-        let (total, loading, lines, colors) = {
+        let primary = ui.primary;
+        let lang = ops_i18n::current_language();
+        let (total, loading, rows) = {
             let s = self.store.read(cx);
-            let mut total = 0usize;
-            let mut lines = Vec::new();
-            let mut colors = Vec::new();
-            for l in s.logs.iter().filter(|l| {
-                (self.level == "all" || l.level == self.level)
-                    && (self.origin == "all" || l.origin == self.origin)
-            }) {
-                total += 1;
-                if lines.len() < MAX_RENDERED_LOGS {
-                    lines.push((
-                        l.timestamp.clone(),
-                        origin_label(&l.origin),
-                        source_label(&l.source),
-                        format_log_message(&l.message),
-                    ));
-                    colors.push(level_color(&l.level));
+            let cache_hit = self.cached.as_ref().is_some_and(|c| {
+                c.rev == s.rev && c.level == self.level && c.origin == self.origin && c.lang == lang
+            });
+            if !cache_hit {
+                let mut total = 0usize;
+                let mut rows = Vec::new();
+                for l in s.logs.iter().filter(|l| {
+                    (self.level == "all" || l.level == self.level)
+                        && (self.origin == "all" || l.origin == self.origin)
+                }) {
+                    total += 1;
+                    if rows.len() < MAX_RENDERED_LOGS {
+                        rows.push(CachedLogLine {
+                            timestamp: SharedString::from(l.timestamp.clone()),
+                            origin: SharedString::from(format!("[{}]", origin_label(&l.origin))),
+                            source: SharedString::from(format!("[{}]", source_label(&l.source))),
+                            text: SharedString::from(format_log_message(&l.message)),
+                            tone: LogLevelTone::from_level(&l.level),
+                        });
+                    }
                 }
+                self.cached = Some(CachedLogRows {
+                    rev: s.rev,
+                    level: self.level.clone(),
+                    origin: self.origin.clone(),
+                    lang,
+                    total,
+                    rows,
+                });
             }
-            (total, s.loading, lines, colors)
+            let cached = self.cached.as_ref().expect("log cache populated");
+            (cached.total, s.loading, cached.rows.clone())
         };
         // `.global-log-action-btn`: 24px, 11px text, surface-soft fill, 5px corners
         let action = |id: &'static str, label: String| {
@@ -377,7 +443,7 @@ impl Render for GlobalLogWindow {
                                 .child(t!("log.loading")),
                         )
                     })
-                    .when(!loading && lines.is_empty(), |d| {
+                    .when(!loading && rows.is_empty(), |d| {
                         d.child(
                             div()
                                 .id("log-empty")
@@ -388,31 +454,30 @@ impl Render for GlobalLogWindow {
                                 .child(t!("log.empty")),
                         )
                     })
-                    .children(lines.into_iter().zip(colors).enumerate().map(
-                        |(i, ((time, origin, source, text), color))| {
-                            h_flex()
-                                .id(ElementId::Name(format!("log-line-{i}").into()))
-                                .test_support()
-                                .gap(px(8.))
-                                .items_baseline()
-                                .whitespace_nowrap()
-                                .child(div().flex_none().text_color(ui.text_muted).child(time))
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(color)
-                                        .child(format!("[{origin}]")),
-                                )
-                                .child(
-                                    div()
-                                        .flex_none()
-                                        .text_color(color)
-                                        .child(format!("[{source}]")),
-                                )
-                                .child(div().child(text))
-                        },
-                    )),
+                    .children(rows.into_iter().enumerate().map(|(i, row)| {
+                        let color = row.tone.color(primary);
+                        h_flex()
+                            .id(ElementId::Name(format!("log-line-{i}").into()))
+                            .test_support()
+                            .gap(px(8.))
+                            .items_baseline()
+                            .whitespace_nowrap()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .text_color(ui.text_muted)
+                                    .child(row.timestamp),
+                            )
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(color)
+                                    .child(row.origin),
+                            )
+                            .child(div().flex_none().text_color(color).child(row.source))
+                            .child(div().child(row.text))
+                    })),
             )
     }
 }

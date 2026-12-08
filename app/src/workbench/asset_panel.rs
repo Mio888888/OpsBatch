@@ -389,7 +389,10 @@ fn check_box(state: CheckState, cx: &App) -> impl IntoElement {
 
 impl Render for AssetPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let (muted_foreground, theme_danger) = {
+            let theme = cx.theme();
+            (theme.muted_foreground, theme.danger)
+        };
         let ui = crate::theme::ui(cx);
         let (default_name, total, selected_count, loading, linux_targets, error, lang) = {
             let store = self.assets.read(cx);
@@ -421,11 +424,7 @@ impl Render for AssetPanel {
                 &self.expand,
                 &store.selected,
             );
-            let visible = store
-                .hosts
-                .iter()
-                .filter(|h| host_matches(h, &self.query))
-                .count();
+            let visible = crate::asset_tree::visible_host_count(&store.hosts, &self.query);
             let auto = auto_expanded_groups(&store.hosts, &store.groups);
             self.cached_tree = Some(CachedAssetTree {
                 query: self.query.clone(),
@@ -503,7 +502,7 @@ impl Render for AssetPanel {
                                     IconName::ChevronRight
                                 })
                                 .size_3p5()
-                                .text_color(theme.muted_foreground),
+                                .text_color(muted_foreground),
                             )
                             .child(
                                 div()
@@ -559,10 +558,19 @@ impl Render for AssetPanel {
                 TreeRow::Host { id, depth, checked } => {
                     let depth = *depth;
                     let checked = *checked;
-                    let Some(host) = self.assets.read(cx).host(id).cloned() else {
-                        continue;
+                    // 渲染期仅提取展示所需的轻量字段，避免对每行主机整份深拷贝 4 次。
+                    let (host_name, subtitle, host_remark, kind) = {
+                        let store = self.assets.read(cx);
+                        let Some(host) = store.host(id) else {
+                            continue;
+                        };
+                        (
+                            host.name.clone(),
+                            format!("{}@{}:{}", host.username, host.ip, host.port),
+                            host.remark.clone(),
+                            HostKind::of(host),
+                        )
                     };
-                    let kind = HostKind::of(&host);
                     let kind_label = match kind {
                         HostKind::Linux => t!("assets.linuxHost"),
                         HostKind::Windows => t!("assets.windowsHost"),
@@ -571,14 +579,14 @@ impl Render for AssetPanel {
                     let toggle_id = id.clone();
                     let _group_name: SharedString = format!("host-row-{index}").into();
                     let menu_env = env.clone();
-                    let menu_host = host.clone();
+                    let menu_id = id.clone();
                     let open_id = id.clone();
-                    let edit_host = host.clone();
-                    let del_host = host.clone();
+                    let edit_id = id.clone();
+                    let del_id = id.clone();
                     let edit_env = env.clone();
                     let del_env = env.clone();
                     let drag_id = id.clone();
-                    let drag_name = host.name.clone();
+                    let drag_name = host_name.clone();
                     let cloud_link = self.cloud_links.get(id).cloned();
                     let open_icon = if kind == HostKind::Linux {
                         IconName::Code
@@ -694,11 +702,11 @@ impl Render for AssetPanel {
                                                     .text_size(px(12.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(ui.text)
-                                                    .child(host.name.clone()),
+                                                    .child(host_name),
                                             )
                                             .when_some(cloud_link, |d, link| {
                                                 let badge_color = if link.gone {
-                                                    theme.danger
+                                                    theme_danger
                                                 } else {
                                                     ui.primary
                                                 };
@@ -751,10 +759,7 @@ impl Render for AssetPanel {
                                             .truncate()
                                             .text_size(px(11.))
                                             .text_color(ui.text_muted)
-                                            .child(format!(
-                                                "{}@{}:{}",
-                                                host.username, host.ip, host.port
-                                            )),
+                                            .child(subtitle),
                                     )
                                     .child(
                                         h_flex()
@@ -762,8 +767,8 @@ impl Render for AssetPanel {
                                             .text_size(px(11.))
                                             .text_color(ui.text_muted)
                                             .child(kind_label)
-                                            .when(!host.remark.is_empty(), |d| {
-                                                d.child(div().truncate().child(host.remark.clone()))
+                                            .when(!host_remark.is_empty(), |d| {
+                                                d.child(div().truncate().child(host_remark))
                                             }),
                                     ),
                             )
@@ -778,13 +783,17 @@ impl Render for AssetPanel {
                                         t!("common.edit"),
                                         false,
                                         Box::new(move |_, window, cx| {
-                                            HostDialog::open(
-                                                edit_env.store.clone(),
-                                                Some(edit_host.clone()),
-                                                None,
-                                                window,
-                                                cx,
-                                            )
+                                            if let Some(host) =
+                                                edit_env.store.read(cx).host(&edit_id).cloned()
+                                            {
+                                                HostDialog::open(
+                                                    edit_env.store.clone(),
+                                                    Some(host),
+                                                    None,
+                                                    window,
+                                                    cx,
+                                                )
+                                            }
                                         }),
                                     ))
                                     .child(icon_btn(
@@ -793,20 +802,29 @@ impl Render for AssetPanel {
                                         t!("common.delete"),
                                         true,
                                         Box::new(move |_, window, cx| {
-                                            asset_menu::confirm_delete_host(
-                                                &del_env, &del_host, window, cx,
-                                            )
+                                            if let Some(host) =
+                                                del_env.store.read(cx).host(&del_id).cloned()
+                                            {
+                                                asset_menu::confirm_delete_host(
+                                                    &del_env, &host, window, cx,
+                                                )
+                                            }
                                         }),
                                     )),
                             )
                             .context_menu(move |menu, window, cx| {
-                                asset_menu::host_menu(
-                                    menu_env.clone(),
-                                    menu_host.clone(),
-                                    menu,
-                                    window,
-                                    cx,
-                                )
+                                if let Some(host) = menu_env.store.read(cx).host(&menu_id).cloned()
+                                {
+                                    asset_menu::host_menu(
+                                        menu_env.clone(),
+                                        host,
+                                        menu,
+                                        window,
+                                        cx,
+                                    )
+                                } else {
+                                    menu
+                                }
                             })
                             .into_any_element(),
                     );
@@ -819,21 +837,21 @@ impl Render for AssetPanel {
             div()
                 .p_4()
                 .text_size(px(12.))
-                .text_color(theme.muted_foreground)
+                .text_color(muted_foreground)
                 .child(t!("assets.loadingHosts"))
                 .into_any_element()
         } else if total == 0 {
             div()
                 .p_4()
                 .text_size(px(12.))
-                .text_color(theme.muted_foreground)
+                .text_color(muted_foreground)
                 .child(t!("assets.noHosts"))
                 .into_any_element()
         } else if visible == 0 {
             div()
                 .p_4()
                 .text_size(px(12.))
-                .text_color(theme.muted_foreground)
+                .text_color(muted_foreground)
                 .child(t!("assets.noMatchedHosts"))
                 .into_any_element()
         } else {
@@ -976,7 +994,7 @@ impl Render for AssetPanel {
                             .child(summary),
                     )
                     .when_some(error, |d, e| {
-                        d.child(div().text_size(px(11.)).text_color(theme.danger).child(e))
+                        d.child(div().text_size(px(11.)).text_color(theme_danger).child(e))
                     })
                     .child(
                         div()

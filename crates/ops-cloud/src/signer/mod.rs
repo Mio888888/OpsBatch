@@ -8,129 +8,59 @@ pub mod huawei;
 pub mod tencent;
 pub mod volcengine;
 
-use hmac::{Hmac, KeyInit, Mac};
-use sha2::{Digest, Sha256};
+use ring::{digest, hmac};
 
-type HmacSha256 = Hmac<Sha256>;
+const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// 按 RFC 3986 对 UTF-8 字节逐字节进行百分号编码（阿里云 RPC / AWS SigV4 通用）。
 pub fn percent_encode(s: &str) -> String {
-    s.bytes()
-        .map(|b| {
-            if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' || b == b'~' {
-                (b as char).to_string()
-            } else {
-                format!("%{:02X}", b)
-            }
-        })
-        .collect()
+    let mut out = String::with_capacity(s.len());
+    for &b in s.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push('%');
+            out.push(HEX_UPPER[(b >> 4) as usize] as char);
+            out.push(HEX_UPPER[(b & 0x0f) as usize] as char);
+        }
+    }
+    out
 }
 
 /// 计算 HMAC-SHA1 消息认证码（用于阿里云签名算法）。
 pub fn hmac_sha1(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    let key_padded = {
-        let mut k = [0u8; 64];
-        if key.len() > 64 {
-            let digest = sha1_hash(key);
-            k[..20].copy_from_slice(&digest);
-        } else {
-            k[..key.len()].copy_from_slice(key);
-        }
-        k
-    };
-    for i in 0..64 {
-        ipad[i] ^= key_padded[i];
-        opad[i] ^= key_padded[i];
-    }
-    let mut inner = ipad.to_vec();
-    inner.extend_from_slice(data);
-    let inner_hash = sha1_hash(&inner);
-    let mut outer = opad.to_vec();
-    outer.extend_from_slice(&inner_hash);
-    sha1_hash(&outer).to_vec()
+    let k = hmac::Key::new(hmac::HMAC_SHA1_FOR_LEGACY_USE_ONLY, key);
+    hmac::sign(&k, data).as_ref().to_vec()
 }
 
-/// 计算 SHA-1 摘要（用于阿里云 HMAC-SHA1 签名；按轮次索引 w[] 为算法固有写法）。
-#[allow(clippy::needless_range_loop)]
+/// 计算 SHA-1 摘要（用于测试及兼容摘要验证）。
 pub fn sha1_hash(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x67452301;
-    let mut h1: u32 = 0xEFCDAB89;
-    let mut h2: u32 = 0x98BADCFE;
-    let mut h3: u32 = 0x10325476;
-    let mut h4: u32 = 0xC3D2E1F0;
-
-    let ml = data.len() as u64 * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&ml.to_be_bytes());
-
-    for chunk in msg.chunks(64) {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for i in 0..80 {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | (!b & d), 0x5A827999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9EBA1),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1BBCDC),
-                _ => (b ^ c ^ d, 0xCA62C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(w[i]);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
+    let d = digest::digest(&digest::SHA1_FOR_LEGACY_USE_ONLY, data);
     let mut result = [0u8; 20];
-    for (i, v) in [h0, h1, h2, h3, h4].iter().enumerate() {
-        result[i * 4..(i + 1) * 4].copy_from_slice(&v.to_be_bytes());
-    }
+    result.copy_from_slice(d.as_ref());
     result
 }
 
 /// 计算 HMAC-SHA256 消息认证码（用于 AWS SigV4 与腾讯云 TC3 签名）。
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    let mut mac = HmacSha256::new_from_slice(key).expect("HMAC 支持任意长度密钥");
-    mac.update(data);
-    mac.finalize().into_bytes().to_vec()
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    hmac::sign(&k, data).as_ref().to_vec()
 }
 
 /// 计算原始 SHA-256 摘要字节。
 pub fn sha256_raw(data: &[u8]) -> Vec<u8> {
-    Sha256::digest(data).to_vec()
+    digest::digest(&digest::SHA256, data).as_ref().to_vec()
 }
 
 /// 将字节序列格式化为小写十六进制字符串。
 pub fn hex_encode(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX_LOWER[(b >> 4) as usize] as char);
+        out.push(HEX_LOWER[(b & 0x0f) as usize] as char);
+    }
+    out
 }
 
 /// 构造 HTTP 请求头名称，防止包含控制字符/非法字节时静默跳过请求头。
@@ -158,6 +88,112 @@ pub(crate) fn header_value(
 /// 计算 SHA-256 的小写十六进制摘要字符串。
 pub fn hex_sha256(data: &[u8]) -> String {
     hex_encode(&sha256_raw(data))
+}
+
+/// Access Token 提前刷新缓冲窗口（秒）。
+const OAUTH_TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
+
+#[derive(Clone)]
+struct CachedOAuthToken {
+    access_token: String,
+    expires_at_unix: i64,
+}
+
+impl Drop for CachedOAuthToken {
+    fn drop(&mut self) {
+        crate::model::wipe_string(&mut self.access_token);
+    }
+}
+
+/// 线程安全的 OAuth2 Token 进程内共享缓存（带按 key 串行化刷新锁，防止并发同步击穿）。
+#[derive(Default)]
+pub(crate) struct OAuthTokenCache {
+    cache:
+        std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, CachedOAuthToken>>>,
+    refresh_locks: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    >,
+}
+
+impl OAuthTokenCache {
+    pub(crate) const fn new() -> Self {
+        Self {
+            cache: std::sync::OnceLock::new(),
+            refresh_locks: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn cache_map(&self) -> &std::sync::Mutex<std::collections::HashMap<String, CachedOAuthToken>> {
+        self.cache
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn refresh_lock_for(&self, key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
+        let locks = self
+            .refresh_locks
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(key.to_string())
+            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub(crate) fn get_or_refresh<F>(
+        &self,
+        key: String,
+        now_unix: i64,
+        fetch: F,
+    ) -> Result<String, crate::model::CloudError>
+    where
+        F: FnOnce() -> Result<(String, i64), crate::model::CloudError>,
+    {
+        let cache = self.cache_map();
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                if now_unix.saturating_add(OAUTH_TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix
+                {
+                    return Ok(entry.access_token.clone());
+                }
+            }
+        }
+
+        // 同键串行刷新，避免多区域并发同步同时击穿触发多次 OAuth2 请求。
+        let key_lock = self.refresh_lock_for(&key);
+        let _refresh_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+
+        {
+            let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(entry) = guard.get(&key) {
+                if now_unix.saturating_add(OAUTH_TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix
+                {
+                    return Ok(entry.access_token.clone());
+                }
+            }
+        }
+
+        let (access_token, expires_in) = fetch()?;
+        let cached = CachedOAuthToken {
+            access_token: access_token.clone(),
+            expires_at_unix: now_unix.saturating_add(expires_in),
+        };
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, entry| now_unix < entry.expires_at_unix);
+        guard.insert(key, cached);
+        Ok(access_token)
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Some(cache) = self.cache.get() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.clear();
+        }
+        if let Some(locks) = self.refresh_locks.get() {
+            let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
+    }
 }
 
 #[cfg(test)]

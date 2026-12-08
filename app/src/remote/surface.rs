@@ -97,18 +97,16 @@ impl RemoteSurface {
         let (x0, y0) = (tx * TILE, ty * TILE);
         let (w, h) = ((dw - x0).min(TILE), (dh - y0).min(TILE));
         let (pw, ph) = (w + 2, h + 2);
-        let mut out = vec![0u8; pw * ph * 4];
+        let mut out = Vec::with_capacity(pw * ph * 4);
         let pixel = |x: usize, y: usize| -> &[u8] {
             let o = (y * dw + x) * 4;
             &self.buf[o..o + 4]
         };
         for py in 0..ph {
             let sy = (y0 + py).saturating_sub(1).min(dh - 1);
-            let row = &mut out[py * pw * 4..(py + 1) * pw * 4];
-            row[4..4 + w * 4]
-                .copy_from_slice(&self.buf[(sy * dw + x0) * 4..(sy * dw + x0 + w) * 4]);
-            row[..4].copy_from_slice(pixel(x0.saturating_sub(1), sy));
-            row[(w + 1) * 4..].copy_from_slice(pixel((x0 + w).min(dw - 1), sy));
+            out.extend_from_slice(pixel(x0.saturating_sub(1), sy));
+            out.extend_from_slice(&self.buf[(sy * dw + x0) * 4..(sy * dw + x0 + w) * 4]);
+            out.extend_from_slice(pixel((x0 + w).min(dw - 1), sy));
         }
         Some((out, pw, ph))
     }

@@ -2,10 +2,7 @@
 
 use super::{current_synced_at, map_provider_error, pagination_limit_error, MAX_CLOUD_PAGES};
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     format_port_range_slash, normalize_ingress_protocol, normalize_ipv4_cidr,
     parse_port_range_for_protocol, validate_cloud_region, AccountCredential, AccountIdentity,
@@ -113,28 +110,22 @@ impl GcpDriver {
             .map_err(|e| CloudError::Auth(format!("构造 GCP Authorization 头失败: {}", e)))?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let body_bytes = if let Some(json_body) = body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Some(json_body.to_string().into_bytes())
+        } else {
+            None
+        };
 
-        let client = shared_blocking_client()?;
-        let mut req = client.request(method, &url).headers(headers);
-        if let Some(json_body) = body {
-            req = req
-                .header(CONTENT_TYPE, "application/json")
-                .body(json_body.to_string());
-        }
-
-        let resp = req
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-        let status = resp.status().as_u16();
-        let req_id_hdr = resp
-            .headers()
-            .get("x-guploader-uploadid")
-            .or_else(|| resp.headers().get("x-request-id"))
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &url,
+            headers,
+            body_bytes,
+            &secrets,
+            &["x-guploader-uploadid", "x-request-id"],
+        )?;
+        let (status, req_id_hdr, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() {
             if status >= 400 {
@@ -311,7 +302,7 @@ impl GcpDriver {
                 token_holder = pt.clone();
                 query.push(("pageToken", token_holder.as_str()));
             }
-            let body = self.call_compute(
+            let mut body = self.call_compute(
                 Method::GET,
                 &path,
                 &query,
@@ -319,8 +310,8 @@ impl GcpDriver {
                 cred,
                 "compute.firewalls.list",
             )?;
-            if let Some(arr) = body["items"].as_array() {
-                results.extend(arr.iter().cloned());
+            if let Some(arr) = body["items"].as_array_mut() {
+                results.append(arr);
             }
             page_token = body["nextPageToken"]
                 .as_str()

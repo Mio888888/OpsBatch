@@ -5,10 +5,7 @@ use super::{
     resolve_same_origin_url, MAX_CLOUD_PAGES,
 };
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     normalize_ingress_protocol, normalize_ipv4_cidr, parse_port_range_for_protocol,
     validate_cloud_region, AccountCredential, AccountIdentity, BillingSummary, Capabilities,
@@ -81,27 +78,22 @@ impl DigitalOceanDriver {
         })?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let body_bytes = if let Some(json_body) = body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Some(json_body.to_string().into_bytes())
+        } else {
+            None
+        };
 
-        let client = shared_blocking_client()?;
-        let mut req = client.request(method, &url).headers(headers);
-        if let Some(json_body) = body {
-            req = req
-                .header(CONTENT_TYPE, "application/json")
-                .body(json_body.to_string());
-        }
-
-        let resp = req
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-        let status = resp.status().as_u16();
-        let req_id = resp
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &url,
+            headers,
+            body_bytes,
+            &secrets,
+            &["x-request-id"],
+        )?;
+        let (status, req_id, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() {
             if status >= 400 {
@@ -161,9 +153,9 @@ impl DigitalOceanDriver {
             let Some(ref target) = next_url else {
                 break;
             };
-            let (body, _) = self.call_api(Method::GET, target, None, cred, action_hint)?;
-            if let Some(arr) = body[array_key].as_array() {
-                items.extend(arr.iter().cloned());
+            let (mut body, _) = self.call_api(Method::GET, target, None, cred, action_hint)?;
+            if let Some(arr) = body[array_key].as_array_mut() {
+                items.append(arr);
             }
             next_url = body["links"]["pages"]["next"]
                 .as_str()

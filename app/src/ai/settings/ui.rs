@@ -234,18 +234,6 @@ pub fn set_textarea(input: &Entity<TextareaState>, value: &str, window: &mut Win
     }
 }
 
-/// A small outlined button with an optional icon.
-pub fn small_button(
-    id: impl Into<ElementId>,
-    label: impl Into<SharedString>,
-    icon: Option<IconName>,
-) -> Button {
-    Button::new(id)
-        .small()
-        .label(label)
-        .when_some(icon, |b, i| b.icon(Icon::new(i)))
-}
-
 /// Segmented tab bar (`TabsList` / `TabsTrigger`).
 pub fn tab_bar<T: Copy + PartialEq + 'static>(
     id: &'static str,

@@ -228,8 +228,9 @@ pub fn find_in_path(command: &str) -> Option<PathBuf> {
 
 /// `extractCliSemver`: the first `major.minor.patch` in the `--version` output.
 pub fn extract_cli_semver(text: &str) -> Option<String> {
-    let re = regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").ok()?;
-    let c = re.captures(text)?;
+    static SEMVER_RE: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r"(\d+)\.(\d+)\.(\d+)").unwrap());
+    let c = SEMVER_RE.captures(text)?;
     Some(format!("{}.{}.{}", &c[1], &c[2], &c[3]))
 }
 
@@ -604,12 +605,6 @@ pub async fn codex_login_status(binary: &Path) -> CodexStatus {
     }
 }
 
-/// `codex logout`; returns the refreshed status.
-pub async fn codex_logout(binary: &Path) -> CodexStatus {
-    let _ = run_cli(binary, &["logout"]).await;
-    codex_login_status(binary).await
-}
-
 /// First `https://` URL in a line of CLI output.
 pub fn find_login_url(text: &str) -> Option<String> {
     let start = text.find("https://")?;
@@ -620,62 +615,6 @@ pub fn find_login_url(text: &str) -> Option<String> {
             .trim_end_matches(['.', ',', ')'])
             .to_string(),
     )
-}
-
-/// A running `codex login` (the browser flow): the URL it printed and a way to stop it.
-pub struct CodexLogin {
-    pub url: Option<String>,
-    pub output: String,
-    child: tokio::process::Child,
-}
-
-impl CodexLogin {
-    pub async fn cancel(mut self) {
-        let _ = self.child.kill().await;
-    }
-
-    /// `Some(exit code)` once the login process ended.
-    pub fn finished(&mut self) -> Option<Option<i32>> {
-        self.child.try_wait().ok().flatten().map(|s| s.code())
-    }
-}
-
-/// Starts `codex login` and waits (up to 15 s) for the URL it prints.
-pub async fn codex_login_start(binary: &Path) -> Result<CodexLogin, String> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let mut child = tokio::process::Command::new(binary)
-        .arg("login")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let mut lines = BufReader::new(child.stdout.take().ok_or("no stdout")?).lines();
-    let mut err_lines = BufReader::new(child.stderr.take().ok_or("no stderr")?).lines();
-    let mut output = String::new();
-    let mut url = None;
-    let wait = async {
-        loop {
-            let line = tokio::select! {
-                l = lines.next_line() => l,
-                l = err_lines.next_line() => l,
-            };
-            match line {
-                Ok(Some(l)) => {
-                    output.push_str(&l);
-                    output.push('\n');
-                    if let Some(u) = find_login_url(&l) {
-                        url = Some(u);
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
-    };
-    let _ = tokio::time::timeout(Duration::from_secs(15), wait).await;
-    Ok(CodexLogin { url, output, child })
 }
 
 // ---------------------------------------------------------------------------

@@ -7,7 +7,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use dashmap::DashMap;
-use russh_sftp::client::fs::DirEntry;
 use russh_sftp::protocol::FileAttributes;
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -244,14 +243,6 @@ fn format_file_attributes(name: String, path: String, m: &FileAttributes) -> Fil
     }
 }
 
-fn format_remote_metadata(dir_entry: &DirEntry) -> FileEntry {
-    format_file_attributes(
-        dir_entry.file_name(),
-        dir_entry.path(),
-        &dir_entry.metadata(),
-    )
-}
-
 pub async fn sftp_list_dir(
     app: Arc<Ctx>,
     host_id: String,
@@ -266,15 +257,14 @@ pub async fn sftp_list_dir(
             .await
             .map_err(|e| format!("read_dir failed: {}", e))?;
 
-        let items: Vec<DirEntry> = read_dir.collect();
-        let mut result: Vec<FileEntry> = items
-            .iter()
+        let mut result: Vec<FileEntry> = read_dir
             .filter_map(|item| {
                 let name = item.file_name();
                 if name == "." || name == ".." {
                     return None;
                 }
-                Some(format_remote_metadata(item))
+                let path = item.path();
+                Some(format_file_attributes(name, path, &item.metadata()))
             })
             .collect();
 
@@ -580,18 +570,6 @@ pub async fn sftp_upload(
     .await?
 }
 
-/// 强制校验 `LocalFsManager` 授权目录边界的 SFTP 上传入口，供外部或非可信选择器路径调用。
-pub async fn sftp_upload_authorized(
-    app: Arc<Ctx>,
-    host_id: String,
-    local_path: String,
-    remote_path: String,
-    transfer_id: String,
-) -> Result<(), String> {
-    app.local_fs.ensure_authorized(&local_path)?;
-    sftp_upload(app, host_id, local_path, remote_path, transfer_id).await
-}
-
 pub async fn sftp_download(
     app: Arc<Ctx>,
     host_id: String,
@@ -696,18 +674,6 @@ pub async fn sftp_download(
         }
     })
     .await?
-}
-
-/// 强制校验 `LocalFsManager` 授权目录边界的 SFTP 下载入口，供外部或非可信选择器路径调用。
-pub async fn sftp_download_authorized(
-    app: Arc<Ctx>,
-    host_id: String,
-    remote_path: String,
-    local_path: String,
-    transfer_id: String,
-) -> Result<(), String> {
-    app.local_fs.ensure_authorized(&local_path)?;
-    sftp_download(app, host_id, remote_path, local_path, transfer_id).await
 }
 
 pub fn sftp_home_dir(manager: &SftpManager, host_id: String) -> Result<String, String> {
@@ -892,20 +858,35 @@ fn read_tree_node<'a>(
             });
         }
 
-        let items: Vec<DirEntry> = sftp
+        struct TreeChild {
+            name: String,
+            path: String,
+            is_dir: bool,
+            is_symlink: bool,
+        }
+
+        // 文件树仅需名称、路径及目录/软链标记，跳过无用的权限位与日期字符串格式化。
+        let mut entries: Vec<TreeChild> = sftp
             .read_dir(path)
             .await
             .map_err(|e| format!("read_dir {} failed: {}", path, e))?
-            .collect();
-
-        let mut entries: Vec<FileEntry> = items
-            .iter()
             .filter_map(|item| {
                 let item_name = item.file_name();
                 if item_name == "." || item_name == ".." {
                     return None;
                 }
-                Some(format_remote_metadata(item))
+                let meta = item.metadata();
+                let raw_path = item.path();
+                Some(TreeChild {
+                    name: item_name,
+                    path: if raw_path.is_empty() {
+                        "/".to_string()
+                    } else {
+                        raw_path
+                    },
+                    is_dir: meta.is_dir(),
+                    is_symlink: meta.is_symlink(),
+                })
             })
             .collect();
 

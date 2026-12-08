@@ -18,7 +18,7 @@ use ops_terminal::tabs::TabCloseMode;
 
 use super::auth_dialog::AuthRetryDialog;
 use super::monitor_panel::HostMonitorPanel;
-use super::pane::{pane_element_id, SearchResult, TerminalPane};
+use super::pane::{SearchResult, TerminalPane};
 use super::workspace::{ConnState, TabKind, TerminalWorkspace, WorkspaceEvent};
 use crate::ai::inline::{AiInlinePanel, InlineEvent};
 use crate::ai::panel::{AiChatPanel, AiTarget};
@@ -1489,9 +1489,4 @@ impl Render for TerminalPage {
             .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
-}
-
-#[allow(dead_code)]
-fn _ids(_: ElementId) {
-    let _ = pane_element_id;
 }

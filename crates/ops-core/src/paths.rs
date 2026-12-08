@@ -33,14 +33,36 @@ fn base_data_dir() -> PathBuf {
         .unwrap_or_else(|| home().join(".local").join("share"))
 }
 
-fn home() -> PathBuf {
+/// 返回当前用户主目录路径。
+pub fn home_dir() -> Option<PathBuf> {
     #[cfg(windows)]
-    let var = "USERPROFILE";
+    {
+        if let Some(profile) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return Some(PathBuf::from(profile));
+        }
+        if let (Some(drive), Some(path)) =
+            (std::env::var_os("HOMEDRIVE"), std::env::var_os("HOMEPATH"))
+        {
+            let mut buf = PathBuf::from(drive);
+            buf.push(path);
+            if !buf.as_os_str().is_empty() {
+                return Some(buf);
+            }
+        }
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
     #[cfg(not(windows))]
-    let var = "HOME";
-    std::env::var_os(var)
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
+    {
+        std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    }
+}
+
+fn home() -> PathBuf {
+    home_dir().unwrap_or_else(|| PathBuf::from("."))
 }
 
 /// Directory the *running application* uses.
@@ -64,10 +86,6 @@ pub fn run_data_dir() -> PathBuf {
 
 pub fn database_path() -> PathBuf {
     run_data_dir().join("opsbatch.db")
-}
-
-pub fn diagnostics_log_path() -> PathBuf {
-    run_data_dir().join("opsbatch-diagnostics.log")
 }
 
 #[cfg(test)]

@@ -532,10 +532,6 @@ impl SharedSshConnection {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
 
-    pub fn runtime_handle(&self) -> &Handle {
-        &self.inner.runtime
-    }
-
     pub fn is_closed(&self) -> bool {
         self.inner.handle.is_closed() || self.inner._jump_handles.iter().any(|h| h.is_closed())
     }
@@ -904,21 +900,6 @@ async fn authenticate_handle(
     }
 }
 
-pub async fn execute_command_on_shared_connection(
-    conn: &SharedSshConnection,
-    command: &str,
-    start: std::time::Instant,
-) -> Result<ExecResult, String> {
-    let (mut read_half, write_half) = conn.open_channel_split_async().await?;
-
-    write_half
-        .exec(true, command)
-        .await
-        .map_err(|e| format!("exec failed: {}", e))?;
-
-    read_command_output(&mut read_half, &write_half, start).await
-}
-
 enum SharedExecError {
     /// 打开 SSH 会话通道前失败（命令尚未发送到服务端，可安全重连重试一次）
     ChannelOpen(String),
@@ -932,23 +913,6 @@ impl SharedExecError {
             Self::ChannelOpen(m) | Self::AfterExec(m) => m,
         }
     }
-}
-
-pub async fn execute_command_on_shared_connection_with_timeout(
-    conn: &SharedSshConnection,
-    command: &str,
-    timeout_secs: u64,
-    start: std::time::Instant,
-) -> Result<ExecResult, String> {
-    execute_command_on_shared_connection_inner(
-        conn,
-        command,
-        timeout_secs,
-        Some(timeout_secs),
-        start,
-    )
-    .await
-    .map_err(SharedExecError::into_message)
 }
 
 async fn execute_command_on_shared_connection_inner(
@@ -1011,14 +975,18 @@ async fn execute_command_on_shared_connection_inner(
 /// 流式读取命令输出的最大内存缓冲限制（1 MiB），防止多并发大输出造成 OOM。
 const MAX_STREAM_OUTPUT_BUFFER_BYTES: usize = 1024 * 1024;
 
-fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
+fn append_bounded_tail(
+    buf: &mut std::collections::VecDeque<u8>,
+    chunk: &[u8],
+    truncated: &mut bool,
+) {
     if chunk.is_empty() {
         return;
     }
     if chunk.len() >= MAX_STREAM_OUTPUT_BUFFER_BYTES {
         *truncated = true;
         buf.clear();
-        buf.extend_from_slice(&chunk[chunk.len() - MAX_STREAM_OUTPUT_BUFFER_BYTES..]);
+        buf.extend(&chunk[chunk.len() - MAX_STREAM_OUTPUT_BUFFER_BYTES..]);
         return;
     }
     let projected = buf.len() + chunk.len();
@@ -1027,7 +995,7 @@ fn append_bounded_tail(buf: &mut Vec<u8>, chunk: &[u8], truncated: &mut bool) {
         let drop_len = projected - MAX_STREAM_OUTPUT_BUFFER_BYTES;
         buf.drain(..drop_len);
     }
-    buf.extend_from_slice(chunk);
+    buf.extend(chunk);
 }
 
 async fn read_command_output(
@@ -1035,7 +1003,7 @@ async fn read_command_output(
     write_half: &ChannelWriteHalf<client::Msg>,
     start: std::time::Instant,
 ) -> Result<ExecResult, String> {
-    let mut output = Vec::new();
+    let mut output = std::collections::VecDeque::new();
     let mut truncated = false;
     let mut exit_code = -1i32;
     let mut saw_exit_signal = false;
@@ -1064,12 +1032,13 @@ async fn read_command_output(
     let duration_ms = start.elapsed().as_millis() as u64;
     let _ = write_half.eof().await;
 
+    let contiguous = output.make_contiguous();
     let text = if truncated {
         let mut s = String::from("...[输出已超流式上限截断，仅保留尾部内容]...\n");
-        s.push_str(&String::from_utf8_lossy(&output));
+        s.push_str(&String::from_utf8_lossy(contiguous));
         s
     } else {
-        String::from_utf8_lossy(&output).to_string()
+        String::from_utf8_lossy(contiguous).to_string()
     };
 
     Ok(ExecResult {
@@ -1543,18 +1512,6 @@ impl SshConnectionRegistry {
         }
     }
 
-    pub fn open_terminal_channel(
-        &self,
-        host_id: &str,
-        config: &SshConfig,
-        timeout_secs: u64,
-        cols: u16,
-        rows: u16,
-    ) -> Result<PooledTerminalChannel, String> {
-        self.shared_runtime
-            .block_on(self.open_terminal_channel_async(host_id, config, timeout_secs, cols, rows))
-    }
-
     pub async fn open_sftp_session_via_jump_async(
         &self,
         host_id: &str,
@@ -1655,16 +1612,6 @@ impl SshConnectionRegistry {
             lease: SharedSshChannelLease { connection: conn },
             connection_key,
         })
-    }
-
-    pub async fn get_shared_connection_async(
-        &self,
-        host_id: &str,
-        config: &SshConfig,
-        timeout_secs: u64,
-    ) -> Result<SharedSshConnection, String> {
-        self.get_or_connect_async(host_id, config, timeout_secs)
-            .await
     }
 
     pub fn get_shared_connection(
@@ -1832,12 +1779,6 @@ impl SshConnectionRegistry {
         });
     }
 
-    pub fn remove_connection(&self, host_id: &str) -> bool {
-        let removed = self.connections.remove(host_id).is_some();
-        self.prune_lock_if_idle(host_id);
-        removed
-    }
-
     /// Remove the direct connection for `host_id` AND every jump connection that either targets
     /// `host_id` or routes through `host_id`. Returns all removed pool keys.
     pub fn remove_connections_for_host(&self, host_id: &str) -> Vec<String> {
@@ -1984,58 +1925,6 @@ impl SshConnectionRegistry {
                     )
                     .await?;
                 Self::open_terminal_on_shared_async(conn, pool_key, cols, rows).await
-            }
-        }
-    }
-
-    pub fn open_terminal_channel_via_jump(
-        &self,
-        host_id: &str,
-        target_config: &SshConfig,
-        jump_configs: &[(String, SshConfig)],
-        timeout_secs: u64,
-        cols: u16,
-        rows: u16,
-    ) -> Result<PooledTerminalChannel, String> {
-        self.shared_runtime
-            .block_on(self.open_terminal_channel_via_jump_async(
-                host_id,
-                target_config,
-                jump_configs,
-                timeout_secs,
-                cols,
-                rows,
-            ))
-    }
-
-    #[allow(dead_code)]
-    pub fn get_connection_state(&self, host_id: &str) -> Option<ConnectionState> {
-        self.connections
-            .get(host_id)
-            .map(|e| *e.state.lock().unwrap_or_else(|e| e.into_inner()))
-    }
-
-    #[allow(dead_code)]
-    pub fn mark_link_down(&self, host_id: &str) {
-        let affected_keys: Vec<String> = self
-            .connections
-            .iter()
-            .filter_map(|r| {
-                let key = r.key();
-                if key == host_id || r.route_host_ids.iter().any(|id| id == host_id) {
-                    Some(key.clone())
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut notified_hosts = std::collections::HashSet::new();
-        for key in affected_keys {
-            if let Some(entry) = self.connections.get(&key) {
-                *entry.state.lock().unwrap_or_else(|e| e.into_inner()) = ConnectionState::LinkDown;
-                if notified_hosts.insert(entry.host_id.clone()) {
-                    self.emit_connection_status(&entry.host_id, ConnectionState::LinkDown);
-                }
             }
         }
     }

@@ -267,11 +267,11 @@ impl EnrollDialog {
                     let uname = ssh_username.clone();
                     let failed = ops_core::rt::run(async move {
                         let mut fail_n = 0usize;
-                        match ops_ssh::hosts::list_hosts(&ctx_update.db).await {
+                        let target_len = created_ids.len();
+                        match ops_ssh::hosts::list_hosts_by_ids(&ctx_update.db, created_ids).await {
                             Ok(hosts) => {
                                 for host in hosts {
-                                    if created_ids.contains(&host.id)
-                                        && host.os.eq_ignore_ascii_case("linux")
+                                    if host.os.eq_ignore_ascii_case("linux")
                                         && ops_ssh::hosts::update_host(
                                             ctx_update.core.clone(),
                                             ctx_update.registry.clone(),
@@ -301,7 +301,7 @@ impl EnrollDialog {
                                 }
                             }
                             Err(_) => {
-                                fail_n = created_ids.len();
+                                fail_n = target_len;
                             }
                         }
                         fail_n

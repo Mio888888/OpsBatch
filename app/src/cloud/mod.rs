@@ -3,15 +3,15 @@
 pub mod account_dialog;
 pub mod actions;
 pub mod enroll_dialog;
-pub mod instances_view;
+mod instances_view;
 pub mod metrics_dialog;
-pub mod operations_view;
-pub mod overview_view;
+mod operations_view;
+mod overview_view;
 pub mod page;
 pub mod scheduler;
-pub mod security_view;
+mod security_view;
 pub mod sidebar;
-pub mod storage_view;
+mod storage_view;
 pub mod store;
 pub mod ui;
 
@@ -103,19 +103,6 @@ pub fn is_running_status(status: &str) -> bool {
 /// 判断实例状态是否属于已停止。
 pub fn is_stopped_status(status: &str) -> bool {
     status.trim().eq_ignore_ascii_case("stopped")
-}
-
-/// 归一化实例状态分类，用于过滤与颜色徽标展示。
-pub fn status_category(status: &str, gone: bool) -> &'static str {
-    if gone {
-        "gone"
-    } else if is_running_status(status) {
-        "running"
-    } else if is_stopped_status(status) {
-        "stopped"
-    } else {
-        "other"
-    }
 }
 
 /// 返回实例状态的本地化展示文本。

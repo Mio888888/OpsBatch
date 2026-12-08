@@ -57,10 +57,11 @@ pub fn emit_log(core: &Core, level: &str, source: &str, message: &str, origin: &
 fn emit_sanitized_log(core: &Core, level: &str, source: &str, sanitized: String, origin: &str) {
     let timestamp = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
     if let Ok(conn) = core.db.pool.get() {
-        let _ = conn.execute(
+        if let Ok(mut stmt) = conn.prepare_cached(
             "INSERT INTO app_logs (timestamp, level, source, message, origin) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![timestamp, level, source, &sanitized, origin],
-        );
+        ) {
+            let _ = stmt.execute(rusqlite::params![timestamp, level, source, &sanitized, origin]);
+        }
     }
     let entry = AppLogEntry {
         timestamp,
@@ -173,6 +174,13 @@ fn redact_diagnostic_message(message: &str) -> String {
 
 const MAX_LOG_MESSAGE_CHARS: usize = 12000;
 
+fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
+    haystack
+        .as_bytes()
+        .windows(needle_lower.len())
+        .any(|w| w.eq_ignore_ascii_case(needle_lower))
+}
+
 /// Mask bearer tokens, API keys, tokens and passwords before a message is stored or shown
 /// (port of `sanitizeLogMessage` in `utils/globalLogger.ts`), then cap it at 12 000 characters.
 pub fn sanitize_log_message(message: &str) -> String {
@@ -193,11 +201,31 @@ pub fn sanitize_log_message(message: &str) -> String {
             (Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^:/\s@]+@").unwrap(), "${1}***@"),
         ]
     });
-    let mut out = Cow::Borrowed(message);
-    for (re, replacement) in patterns {
-        if let Cow::Owned(replaced) = re.replace_all(&out, *replacement) {
-            out = Cow::Owned(replaced);
+    fn apply<'a>(out: &mut Cow<'a, str>, (re, replacement): &(Regex, &str)) {
+        if let Cow::Owned(replaced) = re.replace_all(out, *replacement) {
+            *out = Cow::Owned(replaced);
         }
+    }
+    let mut out = Cow::Borrowed(message);
+    // 快速短路预检：常规纯文本日志无需顺序扫描全部 7 条正则。
+    if contains_ascii_ci(&out, b"bearer") {
+        apply(&mut out, &patterns[0]);
+    }
+    if out.contains([':', '='])
+        && (contains_ascii_ci(&out, b"api")
+            || contains_ascii_ci(&out, b"token")
+            || contains_ascii_ci(&out, b"password"))
+    {
+        apply(&mut out, &patterns[1]);
+        apply(&mut out, &patterns[2]);
+    }
+    if out.contains("-----BEGIN ") {
+        apply(&mut out, &patterns[3]);
+        apply(&mut out, &patterns[4]);
+    }
+    if out.contains("://") && out.contains('@') {
+        apply(&mut out, &patterns[5]);
+        apply(&mut out, &patterns[6]);
     }
     if out.len() <= MAX_LOG_MESSAGE_CHARS {
         return out.into_owned();

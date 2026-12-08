@@ -2,11 +2,8 @@
 //! audio and file upload. The browser-specific WebRTC delivery of the original is replaced by a local H.264
 //! decode (see `h264.rs`); frames reach the UI through a flume channel in the original 16-byte-header format.
 
-#![allow(unexpected_cfgs)]
-
 mod audio;
 mod clipboard;
-mod clipboard_files;
 mod config;
 mod drive;
 mod dynamic_channels;

@@ -65,32 +65,76 @@ pub fn sync_due_accounts(db: &Database) -> Result<SyncSummary, CloudError> {
     Ok(sync_accounts_batch(db, due_accounts))
 }
 
+const MAX_ACCOUNT_SYNC_CONCURRENCY: usize = 4;
+
 fn sync_accounts_batch(db: &Database, accounts: Vec<crate::model::CloudAccount>) -> SyncSummary {
     let mut combined = SyncSummary::default();
-
-    for account in accounts {
-        match sync_account(db, &account.id) {
-            Ok(summary) => {
-                combined.account_ids.extend(summary.account_ids);
-                combined.synced_regions += summary.synced_regions;
-                combined.total_instances += summary.total_instances;
-                combined.active_instances += summary.active_instances;
-                combined.marked_gone += summary.marked_gone;
-                combined.updated_host_ips += summary.updated_host_ips;
-                combined.errors.extend(summary.errors);
-            }
-            Err(err) => {
-                combined.account_ids.push(account.id.clone());
-                combined.errors.push(AccountSyncError {
-                    account_id: account.id,
-                    region: None,
-                    message: err.to_string(),
-                });
-            }
+    if accounts.len() <= 1 {
+        for account in accounts {
+            merge_account_sync_outcome(
+                &mut combined,
+                account.id.clone(),
+                sync_account(db, &account.id),
+            );
         }
+        return combined;
+    }
+
+    type AccountSyncOutcome = (usize, String, Result<SyncSummary, CloudError>);
+    let worker_count = accounts.len().clamp(1, MAX_ACCOUNT_SYNC_CONCURRENCY);
+    let queue = Mutex::new(accounts.into_iter().enumerate().collect::<VecDeque<_>>());
+    let results: Mutex<Vec<AccountSyncOutcome>> = Mutex::new(Vec::new());
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            scope.spawn(|| loop {
+                let next = {
+                    let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
+                    guard.pop_front()
+                };
+                let Some((idx, account)) = next else {
+                    break;
+                };
+                let outcome = sync_account(db, &account.id);
+                let mut res_guard = results.lock().unwrap_or_else(|e| e.into_inner());
+                res_guard.push((idx, account.id, outcome));
+            });
+        }
+    });
+
+    let mut outcomes = results.into_inner().unwrap_or_else(|e| e.into_inner());
+    outcomes.sort_by_key(|(idx, _, _)| *idx);
+    for (_, account_id, outcome) in outcomes {
+        merge_account_sync_outcome(&mut combined, account_id, outcome);
     }
 
     combined
+}
+
+fn merge_account_sync_outcome(
+    combined: &mut SyncSummary,
+    account_id: String,
+    outcome: Result<SyncSummary, CloudError>,
+) {
+    match outcome {
+        Ok(summary) => {
+            combined.account_ids.extend(summary.account_ids);
+            combined.synced_regions += summary.synced_regions;
+            combined.total_instances += summary.total_instances;
+            combined.active_instances += summary.active_instances;
+            combined.marked_gone += summary.marked_gone;
+            combined.updated_host_ips += summary.updated_host_ips;
+            combined.errors.extend(summary.errors);
+        }
+        Err(err) => {
+            combined.account_ids.push(account_id.clone());
+            combined.errors.push(AccountSyncError {
+                account_id,
+                region: None,
+                message: err.to_string(),
+            });
+        }
+    }
 }
 
 /// 使用指定驱动执行单账号同步（支持测试注入模拟驱动）。
@@ -325,16 +369,24 @@ fn fetch_region_instances(
     cred: &AccountCredential,
     region: &str,
 ) -> Result<Vec<CloudInstance>, CloudError> {
-    let mut combined = retry_sync_on_throttle(|| driver.list_instances(cred, region))?;
-    if driver.capabilities().list_lightweight {
-        match retry_sync_on_throttle(|| driver.list_lightweight_instances(cred, region)) {
-            Ok(lightweight) => combined.extend(lightweight),
-            Err(err) => {
-                // 驱动自身通常已将权限/不支持区域降级为空；若出现非降级错误则向上汇报该区域错误，防止误标 gone
-                return Err(err);
-            }
-        }
+    if !driver.capabilities().list_lightweight {
+        return retry_sync_on_throttle(|| driver.list_instances(cred, region));
     }
+    // 标准 VM 与轻量实例分别请求独立端点/产品接口，单区域内并发拉取可减半端到端延迟。
+    let (vm_res, light_res) = std::thread::scope(|s| {
+        let vm_h = s.spawn(|| retry_sync_on_throttle(|| driver.list_instances(cred, region)));
+        let light_h =
+            s.spawn(|| retry_sync_on_throttle(|| driver.list_lightweight_instances(cred, region)));
+        (
+            vm_h.join()
+                .unwrap_or_else(|_| Err(CloudError::Network("VM 拉取线程异常".into()))),
+            light_h
+                .join()
+                .unwrap_or_else(|_| Err(CloudError::Network("轻量实例拉取线程异常".into()))),
+        )
+    });
+    let mut combined = vm_res?;
+    combined.extend(light_res?);
     Ok(combined)
 }
 

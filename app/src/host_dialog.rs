@@ -1,8 +1,6 @@
 //! "Add host" / "Edit host" dialog (port of the host Modal in MainLayout.tsx): basic tab plus one advanced tab whose
 //! content depends on the system type (Linux: jump chain + proxy, Windows: RDP + proxy, VNC: proxy).
 
-use std::collections::HashMap;
-
 use crate::scale::px;
 use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
@@ -1030,6 +1028,3 @@ impl Render for HostDialog {
             )
     }
 }
-
-#[allow(dead_code)]
-fn _unused(_: HashMap<(), ()>) {}

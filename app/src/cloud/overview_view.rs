@@ -24,7 +24,7 @@ impl CloudPage {
     pub(super) fn render_billing_section(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let ui = crate::theme::ui(cx);
         let p = ui::palette(cx);
-        let theme = cx.theme().clone();
+        let theme_success = cx.theme().success;
         let store = self.store.read(cx);
         let selected_account_id = store.selected_account_id.clone();
 
@@ -205,7 +205,7 @@ impl CloudPage {
                 };
                 let note_str = summary.note.trim().to_string();
 
-                let balance_bg = theme.success.opacity(if ui.is_dark { 0.08 } else { 0.05 });
+                let balance_bg = theme_success.opacity(if ui.is_dark { 0.08 } else { 0.05 });
                 let spend_bg = ui.primary.opacity(if ui.is_dark { 0.08 } else { 0.04 });
 
                 d.child(
@@ -226,7 +226,7 @@ impl CloudPage {
                                         .min_w(px(220.))
                                         .p(px(14.))
                                         .gap(px(8.))
-                                        .border_color(theme.success.opacity(0.32))
+                                        .border_color(theme_success.opacity(0.32))
                                         .bg(balance_bg)
                                         .child(
                                             h_flex()
@@ -243,7 +243,7 @@ impl CloudPage {
                                                 )
                                                 .child(ui::icon_badge(
                                                     IconName::Coins,
-                                                    theme.success,
+                                                    theme_success,
                                                     26.0,
                                                 )),
                                         )
@@ -252,7 +252,7 @@ impl CloudPage {
                                                 .text_size(px(24.))
                                                 .font_weight(FontWeight::BOLD)
                                                 .font_family(crate::theme::mono_font())
-                                                .text_color(theme.success)
+                                                .text_color(theme_success)
                                                 .child(balance_str),
                                         )
                                         .child(
@@ -538,7 +538,10 @@ impl CloudPage {
         let _ = window;
         let ui = crate::theme::ui(cx);
         let p = ui::palette(cx);
-        let theme = cx.theme().clone();
+        let (theme_success, theme_warning, theme_danger) = {
+            let theme = cx.theme();
+            (theme.success, theme.warning, theme.danger)
+        };
         let store = self.store.read(cx);
         let stats: CloudOverviewStats = store.overview_stats();
         let expiring: Vec<CloudInstance> =
@@ -624,8 +627,8 @@ impl CloudPage {
                                 t!("cloud.overview.running"),
                                 stats.running_instances,
                                 IconName::CircleCheck,
-                                theme.success,
-                                theme.success,
+                                theme_success,
+                                theme_success,
                                 Some((t!("cloud.overview.runningRate"), running_ratio)),
                                 Box::new(|this, window, cx| {
                                     this.clear_filters(window, cx);
@@ -714,12 +717,12 @@ impl CloudPage {
                                         stats.expiring_soon_instances,
                                         IconName::ClockAlert,
                                         if stats.expiring_soon_instances > 0 {
-                                            theme.warning
+                                            theme_warning
                                         } else {
                                             ui.text_muted
                                         },
                                         if stats.expiring_soon_instances > 0 {
-                                            theme.warning
+                                            theme_warning
                                         } else {
                                             ui.text_secondary
                                         },
@@ -740,12 +743,12 @@ impl CloudPage {
                                         stats.gone_instances,
                                         IconName::Unplug,
                                         if stats.gone_instances > 0 {
-                                            theme.danger
+                                            theme_danger
                                         } else {
                                             ui.text_muted
                                         },
                                         if stats.gone_instances > 0 {
-                                            theme.danger
+                                            theme_danger
                                         } else {
                                             ui.text_secondary
                                         },
@@ -777,14 +780,14 @@ impl CloudPage {
                                             IconName::CircleCheck
                                         },
                                         if stats.error_accounts > 0 {
-                                            theme.danger
+                                            theme_danger
                                         } else {
-                                            theme.success
+                                            theme_success
                                         },
                                         if stats.error_accounts > 0 {
-                                            theme.danger
+                                            theme_danger
                                         } else {
-                                            theme.success
+                                            theme_success
                                         },
                                         stats.error_accounts > 0,
                                         Some(if stats.error_accounts > 0 {
@@ -990,7 +993,7 @@ impl CloudPage {
     ) -> impl IntoElement {
         let ui = crate::theme::ui(cx);
         let p = ui::palette(cx);
-        let theme = cx.theme().clone();
+        let theme_warning = cx.theme().warning;
         let expiring_count = expiring.len();
 
         ui::section_card(cx)
@@ -1000,7 +1003,7 @@ impl CloudPage {
             .min_w_0()
             .child(ui::section_header(
                 IconName::ClockAlert,
-                theme.warning,
+                theme_warning,
                 t!("cloud.overview.expiringSection"),
                 None,
                 Some(
@@ -1130,7 +1133,10 @@ impl CloudPage {
     ) -> impl IntoElement {
         let ui = crate::theme::ui(cx);
         let p = ui::palette(cx);
-        let theme = cx.theme().clone();
+        let (theme_success, theme_danger) = {
+            let theme = cx.theme();
+            (theme.success, theme.danger)
+        };
         let error_count = errors.len();
 
         ui::section_card(cx)
@@ -1141,9 +1147,9 @@ impl CloudPage {
             .child(ui::section_header(
                 IconName::CircleAlert,
                 if error_count == 0 {
-                    theme.success
+                    theme_success
                 } else {
-                    theme.danger
+                    theme_danger
                 },
                 t!("cloud.overview.errorAccountsSection"),
                 None,
@@ -1180,8 +1186,8 @@ impl CloudPage {
                     .gap(px(8.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(theme.danger.opacity(0.32))
-                    .bg(theme.danger.opacity(if ui.is_dark { 0.08 } else { 0.04 }))
+                    .border_color(theme_danger.opacity(0.32))
+                    .bg(theme_danger.opacity(if ui.is_dark { 0.08 } else { 0.04 }))
                     .child(
                         h_flex()
                             .justify_between()
@@ -1251,13 +1257,13 @@ impl CloudPage {
                             .py(px(7.))
                             .rounded(px(8.))
                             .border_1()
-                            .border_color(theme.danger.opacity(0.28))
+                            .border_color(theme_danger.opacity(0.28))
                             .bg(p.surface)
                             .items_start()
                             .child(
                                 Icon::new(IconName::TriangleAlert)
                                     .size(px(13.))
-                                    .text_color(theme.danger)
+                                    .text_color(theme_danger)
                                     .mt(px(1.))
                                     .flex_none(),
                             )
@@ -1266,7 +1272,7 @@ impl CloudPage {
                                     .min_w_0()
                                     .flex_1()
                                     .text_size(px(11.))
-                                    .text_color(theme.danger)
+                                    .text_color(theme_danger)
                                     .child(err_text),
                             ),
                     )

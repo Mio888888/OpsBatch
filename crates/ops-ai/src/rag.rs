@@ -200,10 +200,10 @@ fn bm25_score_with_idf(
     score
 }
 
-fn term_frequency(tokens: &[String]) -> HashMap<String, f64> {
-    let mut map = HashMap::new();
+fn term_frequency(tokens: Vec<String>) -> HashMap<String, f64> {
+    let mut map = HashMap::with_capacity(tokens.len());
     for t in tokens {
-        *map.entry(t.clone()).or_insert(0.0) += 1.0;
+        *map.entry(t).or_insert(0.0) += 1.0;
     }
     map
 }
@@ -435,14 +435,27 @@ pub fn rag_import_document(
     let conn = db.pool.get().map_err(|e| e.to_string())?;
 
     let tx = conn.unchecked_transaction().map_err(|e| e.to_string())?;
-    for chunk in &chunks {
-        let tokens = tokenize(&chunk.content);
-        let tokens_json = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
-        tx.execute(
-            "INSERT INTO rag_chunks (id, collection_id, content, heading, heading_level, position, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![chunk.id, chunk.collection_id, chunk.content, chunk.heading, chunk.heading_level, chunk.position, tokens_json],
-        )
-        .map_err(|e| e.to_string())?;
+    {
+        let mut insert_stmt = tx
+            .prepare(
+                "INSERT INTO rag_chunks (id, collection_id, content, heading, heading_level, position, tokens) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .map_err(|e| e.to_string())?;
+        for chunk in &chunks {
+            let tokens = tokenize(&chunk.content);
+            let tokens_json = serde_json::to_string(&tokens).map_err(|e| e.to_string())?;
+            insert_stmt
+                .execute(params![
+                    chunk.id,
+                    chunk.collection_id,
+                    chunk.content,
+                    chunk.heading,
+                    chunk.heading_level,
+                    chunk.position,
+                    tokens_json
+                ])
+                .map_err(|e| e.to_string())?;
+        }
     }
 
     tx.execute(
@@ -483,19 +496,10 @@ pub fn rag_search(
     let limit = clamp_rag_limit(limit);
     let query_tokens = tokenize(&query);
 
-    // Read raw strings from DB and release the pooled connection immediately before CPU scoring.
-    struct RawChunk {
-        id: String,
-        collection_id: String,
-        content: String,
-        heading: String,
-        tokens_json: String,
-    }
-
-    let raw_chunks: Vec<RawChunk> = {
+    // 两阶段查询：第一阶段仅读取 (id, tokens) 计算 RRF 排序，避免提前加载 5000 条正文与标题。
+    let raw_chunks: Vec<(String, String)> = {
         let conn = db.pool.get().map_err(|e| e.to_string())?;
-        let mut sql =
-            "SELECT id, collection_id, content, heading, tokens FROM rag_chunks".to_string();
+        let mut sql = "SELECT id, tokens FROM rag_chunks".to_string();
         let mut param_values: Vec<Box<dyn rusqlite::types::ToSql>> = Vec::new();
         if let Some(ref cids) = collection_ids {
             if cids.is_empty() {
@@ -522,13 +526,7 @@ pub fn rag_search(
         let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map(params.as_slice(), |row| {
-                Ok(RawChunk {
-                    id: row.get(0)?,
-                    collection_id: row.get(1)?,
-                    content: row.get(2)?,
-                    heading: row.get(3)?,
-                    tokens_json: row.get(4)?,
-                })
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })
             .map_err(|e| e.to_string())?;
 
@@ -543,30 +541,19 @@ pub fn rag_search(
         return Ok(Vec::new());
     }
 
-    // Parse tokens and compute per-doc TF maps once
     struct ScoredDoc {
         id: String,
-        collection_id: String,
-        content: String,
-        heading: String,
         dl: f64,
         tf: HashMap<String, f64>,
     }
 
     let docs: Vec<ScoredDoc> = raw_chunks
         .into_iter()
-        .map(|rc| {
-            let tokens: Vec<String> = serde_json::from_str(&rc.tokens_json).unwrap_or_default();
+        .map(|(id, tokens_json)| {
+            let tokens: Vec<String> = serde_json::from_str(&tokens_json).unwrap_or_default();
             let dl = tokens.len() as f64;
-            let tf = term_frequency(&tokens);
-            ScoredDoc {
-                id: rc.id,
-                collection_id: rc.collection_id,
-                content: rc.content,
-                heading: rc.heading,
-                dl,
-                tf,
-            }
+            let tf = term_frequency(tokens);
+            ScoredDoc { id, dl, tf }
         })
         .collect();
 
@@ -574,12 +561,12 @@ pub fn rag_search(
     let avg_dl = docs.iter().map(|d| d.dl).sum::<f64>() / doc_count;
     let df = document_frequency(docs.iter().map(|d| &d.tf));
 
-    // 预计算 IDF 表，同步复用于 BM25 与稀疏向量检索，避免循环内重复 ln() 计算与整批 tf.clone()。
+    // 预计算 IDF 表，直接消耗 `df` 避免整词表克隆，并同步复用于 BM25 与稀疏向量检索。
     let idf_map: HashMap<String, f64> = df
-        .iter()
-        .map(|(word, &df_val)| {
+        .into_iter()
+        .map(|(word, df_val)| {
             let idf = ((doc_count - df_val + 0.5) / (df_val + 0.5) + 1.0).ln();
-            (word.clone(), idf)
+            (word, idf)
         })
         .collect();
 
@@ -595,7 +582,7 @@ pub fn rag_search(
     bm25_ranking.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
     // Sparse TF-IDF vector ranking
-    let query_tf = term_frequency(&query_tokens);
+    let query_tf = term_frequency(query_tokens);
     let query_weights = sparse_tfidf_weights(&query_tf, &idf_map);
     let query_norm = query_weights.values().map(|w| w * w).sum::<f64>().sqrt();
 
@@ -609,18 +596,49 @@ pub fn rag_search(
         .collect();
     vector_ranking.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
 
-    // RRF fusion
+    // RRF fusion，先截断 Top-K 再按 ID 批量回查展示字段。
     let rankings = vec![bm25_ranking, vector_ranking];
-    let fused = reciprocal_rank_fusion(&rankings, 60.0);
-
-    // Map back to results（通过 remove 转移字段所有权，避免末段整串克隆）
-    let mut chunk_map: HashMap<String, (String, String, String)> = docs
+    let top_items: Vec<(String, f64)> = reciprocal_rank_fusion(&rankings, 60.0)
         .into_iter()
-        .map(|doc| (doc.id, (doc.collection_id, doc.content, doc.heading)))
+        .take(limit as usize)
         .collect();
+    if top_items.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    let mut results = Vec::with_capacity(limit as usize);
-    for (id, score) in fused.into_iter().take(limit as usize) {
+    let mut chunk_map: HashMap<String, (String, String, String)> = {
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let placeholders: Vec<String> = (1..=top_items.len()).map(|i| format!("?{i}")).collect();
+        let sql = format!(
+            "SELECT id, collection_id, content, heading FROM rag_chunks WHERE id IN ({})",
+            placeholders.join(",")
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(top_items.iter().map(|(id, _)| id.as_str())),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        (
+                            row.get::<_, String>(1)?,
+                            row.get::<_, String>(2)?,
+                            row.get::<_, String>(3)?,
+                        ),
+                    ))
+                },
+            )
+            .map_err(|e| e.to_string())?;
+        let mut map = HashMap::with_capacity(top_items.len());
+        for row in rows {
+            let (id, payload) = row.map_err(|e| e.to_string())?;
+            map.insert(id, payload);
+        }
+        map
+    };
+
+    let mut results = Vec::with_capacity(top_items.len());
+    for (id, score) in top_items {
         if let Some((cid, content, heading)) = chunk_map.remove(&id) {
             results.push(SearchResult {
                 chunk_id: id,
@@ -663,14 +681,14 @@ mod tests {
             tokenize("systemd service status"),
             tokenize("nginx error log"),
         ];
-        let tfs: Vec<HashMap<String, f64>> = docs.iter().map(|d| term_frequency(d)).collect();
-        let df = document_frequency(&tfs);
         let n = docs.len() as f64;
+        let tfs: Vec<HashMap<String, f64>> = docs.into_iter().map(term_frequency).collect();
+        let df = document_frequency(&tfs);
         let idf: HashMap<String, f64> = df
             .iter()
             .map(|(w, &d)| (w.clone(), ((n - d + 0.5) / (d + 0.5) + 1.0).ln()))
             .collect();
-        let q_tf = term_frequency(&tokenize("nginx config"));
+        let q_tf = term_frequency(tokenize("nginx config"));
         let q_w = sparse_tfidf_weights(&q_tf, &idf);
         let q_norm = q_w.values().map(|x| x * x).sum::<f64>().sqrt();
 

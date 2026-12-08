@@ -78,9 +78,14 @@ pub(super) fn build_frame_message(
 pub(super) fn build_region_frame_message(frame: &RdpBitmapFrame) -> Result<Vec<u8>, String> {
     validate_region_frame(frame)?;
 
+    let pixels = if frame.header_prefixed {
+        &frame.rgba[FRAME_HEADER_LEN..]
+    } else {
+        &frame.rgba
+    };
     let rgba_len =
-        u32::try_from(frame.rgba.len()).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
-    let mut message = Vec::with_capacity(FRAME_HEADER_LEN + frame.rgba.len());
+        u32::try_from(pixels.len()).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
+    let mut message = Vec::with_capacity(FRAME_HEADER_LEN + pixels.len());
 
     let header = encode_frame_header(
         frame.width,
@@ -92,16 +97,32 @@ pub(super) fn build_region_frame_message(frame: &RdpBitmapFrame) -> Result<Vec<u
         rgba_len,
     );
     message.extend_from_slice(&header);
-    message.extend_from_slice(&frame.rgba);
+    message.extend_from_slice(pixels);
 
     Ok(message)
 }
 
-/// 若 `frame.rgba` 已预留 `FRAME_HEADER_LEN` 头部容量（如 EGFX 回调），则在原缓冲区就地写入 16 字节帧头，避免二次整帧分配。
+/// 若 `frame.header_prefixed` 为真则前 16 字节已预置帧头可直接零拷贝返回；若仅预留了容量则就地写入帧头。
 pub(super) fn build_region_frame_message_owned(
     mut frame: RdpBitmapFrame,
 ) -> Result<Vec<u8>, String> {
     validate_region_frame(&frame)?;
+    if frame.header_prefixed {
+        let rgba_len = frame.rgba.len() - FRAME_HEADER_LEN;
+        let rgba_len_u32 =
+            u32::try_from(rgba_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
+        let header = encode_frame_header(
+            frame.width,
+            frame.height,
+            frame.x,
+            frame.y,
+            frame.region_width,
+            frame.region_height,
+            rgba_len_u32,
+        );
+        frame.rgba[..FRAME_HEADER_LEN].copy_from_slice(&header);
+        return Ok(frame.rgba);
+    }
     let rgba_len = frame.rgba.len();
     let rgba_len_u32 =
         u32::try_from(rgba_len).map_err(|_| "RDP framebuffer 更新区域过大".to_string())?;
@@ -152,8 +173,13 @@ fn validate_region_frame(frame: &RdpBitmapFrame) -> Result<(), String> {
     if frame.region_width == 0 || frame.region_height == 0 {
         return Err("RDP framebuffer 更新区域为空".to_string());
     }
-    let expected_len =
+    let expected_pixels =
         usize::from(frame.region_width) * usize::from(frame.region_height) * BYTES_PER_PIXEL;
+    let expected_len = if frame.header_prefixed {
+        FRAME_HEADER_LEN + expected_pixels
+    } else {
+        expected_pixels
+    };
     if frame.rgba.len() != expected_len {
         return Err(format!(
             "RDP framebuffer 区域大小不匹配: expected={}, actual={}",

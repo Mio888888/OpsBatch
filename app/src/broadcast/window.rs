@@ -87,13 +87,17 @@ impl BatchTerminalWindow {
         let c = ctx.clone();
         let wanted = ids.clone();
         let load = cx.spawn(async move |this, cx| {
-            let all = ops_core::rt::run(async move { ops_ssh::hosts::list_hosts(&c.db).await })
-                .await
-                .and_then(|r| r);
+            let subset = ops_core::rt::run(async move {
+                ops_ssh::hosts::list_hosts_by_ids(&c.db, wanted.clone())
+                    .await
+                    .map(|hosts| (wanted, hosts))
+            })
+            .await
+            .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 this.loading = false;
-                match all {
-                    Ok(all) => {
+                match subset {
+                    Ok((wanted, all)) => {
                         // Keep the requested order.
                         let hosts: Vec<Host> = wanted
                             .iter()

@@ -467,33 +467,9 @@ impl NodeForm {
     pub fn case_inputs(&self) -> &[(Entity<InputState>, Entity<InputState>)] {
         &self.case_inputs
     }
-    /// 获取当前云操作配置快照（供视图和集成测试读取）。
-    pub fn cloud_action_config(&self) -> &CloudActionConfig {
-        &self.cloud_action
-    }
     /// 获取云操作类型下拉框实体。
     pub fn cloud_action_select(&self) -> &Entity<ChoiceSelect> {
         &self.cloud_action_select
-    }
-    /// 获取手动云账号输入框实体。
-    pub fn cloud_account_input(&self) -> &Entity<InputState> {
-        &self.cloud_account_id
-    }
-    /// 获取手动区域输入框实体。
-    pub fn cloud_region_input(&self) -> &Entity<InputState> {
-        &self.cloud_region
-    }
-    /// 获取手动实例 ID 输入框实体。
-    pub fn cloud_instance_ids_input(&self) -> &Entity<InputState> {
-        &self.cloud_instance_ids
-    }
-    /// 获取云盘 ID 输入框实体。
-    pub fn cloud_disk_input(&self) -> &Entity<InputState> {
-        &self.cloud_disk_id
-    }
-    /// 获取快照名称模板输入框实体。
-    pub fn cloud_snapshot_name_input(&self) -> &Entity<InputState> {
-        &self.cloud_snapshot_name
     }
 
     fn bind_cloud_input(

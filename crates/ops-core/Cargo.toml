@@ -16,7 +16,6 @@ real-vault = ["dep:keyring", "dep:aes-gcm", "dep:base64", "dep:security-framewor
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
-thiserror.workspace = true
 uuid.workspace = true
 chrono.workspace = true
 flume.workspace = true
@@ -28,10 +27,8 @@ r2d2_sqlite = "0.24"
 dashmap = "6"
 regex = "1"
 sha2 = "0.11"
-hmac = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std"] }
-arboard = { version = "3.6", default-features = false }
-reqwest = { version = "0.13", features = ["json"] }
+reqwest = "0.13"
 keyring = { version = "3", optional = true, features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
 aes-gcm = { version = "0.11", optional = true }
 base64 = { version = "0.23", optional = true }

@@ -61,6 +61,7 @@ fn build_region_frame_message_packs_decoded_bitmap_region() {
         y: 20,
         region_width: 2,
         region_height: 1,
+        header_prefixed: false,
         rgba: vec![1, 2, 3, 255, 4, 5, 6, 255],
     };
 
@@ -209,11 +210,48 @@ fn owned_region_frame_reuses_reserved_header_capacity() {
         y: 20,
         region_width: 2,
         region_height: 1,
+        header_prefixed: false,
         rgba,
     };
     let msg = build_region_frame_message_owned(frame).unwrap();
     assert_eq!(msg.as_ptr(), ptr_before, "应复用预留容量，不触发二次堆分配");
     assert_eq!(&msg[FRAME_HEADER_LEN..], &[1, 2, 3, 255, 4, 5, 6, 255]);
+}
+
+#[test]
+fn prefixed_region_frame_returns_zero_copy_buffer_identical_to_unprefixed() {
+    let pixels = [10, 20, 30, 255, 40, 50, 60, 255];
+    let unprefixed = RdpBitmapFrame {
+        session_id: "rdp-test".to_string(),
+        surface_id: 1,
+        width: 800,
+        height: 600,
+        x: 12,
+        y: 34,
+        region_width: 2,
+        region_height: 1,
+        header_prefixed: false,
+        rgba: pixels.to_vec(),
+    };
+    let expected = build_region_frame_message(&unprefixed).unwrap();
+
+    let mut prefixed_buf = Vec::with_capacity(FRAME_HEADER_LEN + pixels.len());
+    prefixed_buf.resize(FRAME_HEADER_LEN, 0);
+    prefixed_buf.extend_from_slice(&pixels);
+    let ptr_before = prefixed_buf.as_ptr();
+    let prefixed = RdpBitmapFrame {
+        header_prefixed: true,
+        rgba: prefixed_buf,
+        ..unprefixed
+    };
+    assert_eq!(build_region_frame_message(&prefixed).unwrap(), expected);
+    let actual = build_region_frame_message_owned(prefixed).unwrap();
+    assert_eq!(
+        actual.as_ptr(),
+        ptr_before,
+        "header_prefixed=true 应零拷贝直返原缓冲"
+    );
+    assert_eq!(actual, expected);
 }
 
 #[test]

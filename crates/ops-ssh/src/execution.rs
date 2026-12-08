@@ -353,10 +353,11 @@ pub fn execute_command(
             let db = app_db.core.db.clone();
             if let Ok(mut conn) = db.pool.get() {
                 if let Ok(tx) = conn.transaction() {
-                    for outcome in &outcomes {
-                        if let Err(e) = tx.execute(
-                            "INSERT INTO execution_details (history_id, host_id, host_name, status, output, exit_code, duration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                            params![
+                    if let Ok(mut stmt) = tx.prepare(
+                        "INSERT INTO execution_details (history_id, host_id, host_name, status, output, exit_code, duration) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                    ) {
+                        for outcome in &outcomes {
+                            if let Err(e) = stmt.execute(params![
                                 &task_id_db,
                                 &outcome.host_id,
                                 &outcome.host_name,
@@ -364,9 +365,9 @@ pub fn execute_command(
                                 &outcome.output,
                                 outcome.exit_code,
                                 outcome.duration_ms as i64,
-                            ],
-                        ) {
-                            eprintln!("[Exec] DB insert failed host={}: {}", outcome.host_id, e);
+                            ]) {
+                                eprintln!("[Exec] DB insert failed host={}: {}", outcome.host_id, e);
+                            }
                         }
                     }
                     let _ = tx.execute(
@@ -432,10 +433,6 @@ pub fn execute_command(
     });
 
     Ok(task_id)
-}
-
-pub fn get_task_output(_task_id: String) -> Result<Vec<serde_json::Value>, String> {
-    Ok(vec![])
 }
 
 pub async fn cancel_execution(db: &Database, task_id: String) -> Result<(), String> {

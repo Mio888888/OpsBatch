@@ -68,15 +68,16 @@ impl BatchTransferWindow {
         let core = crate::services::core(cx);
         let ids = host_ids.clone();
         let load = cx.spawn(async move |this, cx| {
-            let all = ops_core::rt::run(async move { ops_ssh::hosts::list_hosts(&core.db).await })
+            let all =
+                ops_core::rt::run(
+                    async move { ops_ssh::hosts::list_hosts_by_ids(&core.db, ids).await },
+                )
                 .await
                 .and_then(|r| r);
             let _ = this.update(cx, |this, cx| {
                 this.hosts_loading = false;
                 match all {
-                    Ok(all) => {
-                        this.hosts = all.into_iter().filter(|h| ids.contains(&h.id)).collect()
-                    }
+                    Ok(hosts) => this.hosts = hosts,
                     Err(e) => log::warn!("transfer: could not load hosts: {e}"),
                 }
                 cx.notify();

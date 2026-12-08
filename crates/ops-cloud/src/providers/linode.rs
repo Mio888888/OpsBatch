@@ -2,10 +2,7 @@
 
 use super::{current_synced_at, map_provider_error, pagination_limit_error, MAX_CLOUD_PAGES};
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     normalize_ingress_protocol, normalize_ipv4_cidr, parse_port_range_for_protocol,
     validate_cloud_region, AccountCredential, AccountIdentity, Capabilities, CloudError,
@@ -98,27 +95,22 @@ impl LinodeDriver {
         for (k, v) in extra_headers {
             headers.insert(header_name(k)?, header_value(k, v)?);
         }
+        let body_bytes = if let Some(json_body) = body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Some(json_body.to_string().into_bytes())
+        } else {
+            None
+        };
 
-        let client = shared_blocking_client()?;
-        let mut req = client.request(method, &url).headers(headers);
-        if let Some(json_body) = body {
-            req = req
-                .header(CONTENT_TYPE, "application/json")
-                .body(json_body.to_string());
-        }
-
-        let resp = req
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-        let status = resp.status().as_u16();
-        let req_id = resp
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &url,
+            headers,
+            body_bytes,
+            &secrets,
+            &["x-request-id"],
+        )?;
+        let (status, req_id, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() {
             if status >= 400 {
@@ -183,10 +175,10 @@ impl LinodeDriver {
         for page in 1..=MAX_CLOUD_PAGES {
             let sep = if base_path.contains('?') { '&' } else { '?' };
             let path = format!("{}{}page={}&page_size=100", base_path, sep, page);
-            let (body, _) =
+            let (mut body, _) =
                 self.call_api(Method::GET, &path, extra_headers, None, cred, action_hint)?;
-            if let Some(arr) = body["data"].as_array() {
-                items.extend(arr.iter().cloned());
+            if let Some(arr) = body["data"].as_array_mut() {
+                items.append(arr);
             }
             let cur_page = body["page"].as_usize().unwrap_or(page);
             let total_pages = body["pages"].as_usize().unwrap_or(1);
@@ -269,6 +261,35 @@ impl CloudDriver for LinodeDriver {
             regions.push(Region::new(id, label));
         }
         Ok(regions)
+    }
+
+    fn is_global_instance_list(&self) -> bool {
+        true
+    }
+
+    fn list_instances_for_regions(
+        &self,
+        cred: &AccountCredential,
+        regions: &[String],
+    ) -> Result<HashMap<String, Vec<CloudInstance>>, CloudError> {
+        let mut grouped = HashMap::with_capacity(regions.len());
+        for region in regions {
+            validate_cloud_region(region).map_err(CloudError::Unsupported)?;
+            grouped.entry(region.clone()).or_insert_with(Vec::new);
+        }
+        if grouped.is_empty() {
+            return Ok(grouped);
+        }
+        // Linode /v4/linode/instances 默认返回账号下全区域实例，一次分页拉取并按区域归类。
+        let list = self.fetch_paged_data("/v4/linode/instances", &[], cred, "linodes:read_only")?;
+        let synced_at = current_synced_at();
+        for inst in &list {
+            let inst_region = inst["region"].as_str().unwrap_or("").trim();
+            if let Some(bucket) = grouped.get_mut(inst_region) {
+                bucket.push(parse_linode_instance(inst, cred, inst_region, &synced_at));
+            }
+        }
+        Ok(grouped)
     }
 
     fn list_instances(
@@ -1032,5 +1053,63 @@ mod tests {
 
         let err429 = driver.list_instances(&cred, "ap-northeast").unwrap_err();
         assert!(err429.is_throttled());
+    }
+
+    #[test]
+    fn linode_global_instance_list_distributes_across_regions_in_single_fetch() {
+        let fetch_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&fetch_hits);
+        let mock_url = spawn_linode_mock(move |req_line, _| {
+            if req_line.starts_with("GET /v4/linode/instances") {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    200,
+                    serde_json::json!({
+                        "data": [
+                            {
+                                "id": 101,
+                                "label": "tyo-1",
+                                "region": "ap-northeast",
+                                "type": "g6-standard-1",
+                                "image": "linode/ubuntu22.04",
+                                "status": "running",
+                                "ipv4": ["139.162.1.1"],
+                                "tags": []
+                            },
+                            {
+                                "id": 102,
+                                "label": "ewr-1",
+                                "region": "us-east",
+                                "type": "g6-standard-1",
+                                "image": "linode/ubuntu22.04",
+                                "status": "running",
+                                "ipv4": ["45.33.1.2"],
+                                "tags": []
+                            }
+                        ],
+                        "page": 1,
+                        "pages": 1
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let driver = LinodeDriver::with_endpoint(mock_url);
+        assert!(driver.is_global_instance_list());
+        let grouped = driver
+            .list_instances_for_regions(
+                &test_cred(),
+                &["ap-northeast".into(), "us-east".into(), "eu-central".into()],
+            )
+            .unwrap();
+        assert_eq!(fetch_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(grouped["ap-northeast"].len(), 1);
+        assert_eq!(grouped["ap-northeast"][0].instance_id, "101");
+        assert_eq!(grouped["us-east"].len(), 1);
+        assert_eq!(grouped["us-east"][0].instance_id, "102");
+        assert!(grouped["eu-central"].is_empty());
     }
 }

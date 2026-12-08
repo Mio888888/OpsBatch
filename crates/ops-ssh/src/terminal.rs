@@ -313,10 +313,7 @@ fn encode_powershell_command(command: &str) -> String {
 
 #[cfg(unix)]
 fn shell_quote(value: &str) -> String {
-    if value.is_empty() {
-        return "''".to_string();
-    }
-    format!("'{}'", value.replace('\'', "'\\''"))
+    ops_core::security::shell_quote_unchecked(value)
 }
 
 #[cfg(unix)]
@@ -513,8 +510,7 @@ fn create_terminal_output_emitter(
                             }
                             buffer.push_str(&data);
                             if buffer.len() >= OUTPUT_BATCH_MAX_BYTES {
-                                app_handle.terminals.emit(&session_id, buffer.clone());
-                                buffer.clear();
+                                app_handle.terminals.emit(&session_id, std::mem::take(&mut buffer));
                                 break;
                             }
                         }
@@ -526,8 +522,7 @@ fn create_terminal_output_emitter(
                         if let Some(first) = pending_first.take() {
                             app_handle.terminals.emit(&session_id, first);
                         } else if !buffer.is_empty() {
-                            app_handle.terminals.emit(&session_id, buffer.clone());
-                            buffer.clear();
+                            app_handle.terminals.emit(&session_id, std::mem::take(&mut buffer));
                         }
                         break;
                     }
@@ -554,7 +549,7 @@ fn drain_valid_utf8_prefix(batch: &mut Vec<u8>, flush_all: bool) -> String {
         batch.clear();
         return out;
     }
-    let mut out = String::new();
+    let mut out = String::with_capacity(batch.len());
     let mut pos = 0usize;
     while pos < batch.len() {
         match std::str::from_utf8(&batch[pos..]) {
@@ -1175,17 +1170,6 @@ pub async fn terminal_write(
                     }
                 })?;
         }
-    }
-    Ok(())
-}
-
-pub async fn terminal_batch_write(
-    manager: &TerminalManager,
-    pool: &ssh::SshConnectionRegistry,
-    writes: Vec<(String, String)>,
-) -> Result<(), String> {
-    for (session_id, data) in writes {
-        let _ = terminal_write(manager, pool, session_id, data).await;
     }
     Ok(())
 }

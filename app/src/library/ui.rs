@@ -289,34 +289,3 @@ pub fn page_frame(
 pub fn copy_to_clipboard(text: String, cx: &mut App) {
     cx.write_to_clipboard(ClipboardItem::new_string(text));
 }
-
-/// An action that can be switched off (greyed to 30% and inert).
-pub fn act_button_enabled(
-    id: impl Into<ElementId>,
-    icon: IconName,
-    tooltip: String,
-    enabled: bool,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    act(id, icon, tooltip, false, move |e, w, cx| {
-        if enabled {
-            on_click(e, w, cx)
-        }
-    })
-    .into_any_element()
-    .opacity_if(!enabled)
-}
-
-trait OpacityIf {
-    fn opacity_if(self, dim: bool) -> AnyElement;
-}
-
-impl OpacityIf for AnyElement {
-    fn opacity_if(self, dim: bool) -> AnyElement {
-        if dim {
-            div().opacity(0.3).child(self).into_any_element()
-        } else {
-            self
-        }
-    }
-}

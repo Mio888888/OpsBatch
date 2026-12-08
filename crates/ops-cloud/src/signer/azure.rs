@@ -1,17 +1,13 @@
 //! Azure Service Principal OAuth2 Client Credentials Token 换取与进程内缓存模块。
 
-use super::{hex_sha256, percent_encode};
+use super::{hex_sha256, percent_encode, OAuthTokenCache};
 use crate::http::{post_text, redact_secrets, truncate_utf8_chars};
 use crate::model::{wipe_string, AccountCredential, CloudError};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
 
 /// Azure Resource Manager 默认授权 Scope。
 pub const DEFAULT_AZURE_SCOPE: &str = "https://management.azure.com/.default";
-/// Access Token 提前刷新缓冲窗口（秒）。
-const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 
 /// 解析后的 Azure Service Principal 凭据（Debug 已脱敏且 Drop 时清零密钥）。
 #[derive(Clone, PartialEq, Eq)]
@@ -40,44 +36,11 @@ impl Drop for AzureServicePrincipal {
     }
 }
 
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at_unix: i64,
-}
-
-impl Drop for CachedToken {
-    fn drop(&mut self) {
-        wipe_string(&mut self.access_token);
-    }
-}
-
-static AZURE_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, CachedToken>>> = OnceLock::new();
-static AZURE_REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-
-fn global_cache() -> &'static Mutex<HashMap<String, CachedToken>> {
-    AZURE_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn refresh_lock_for(key: &str) -> Arc<Mutex<()>> {
-    let locks = AZURE_REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
+static AZURE_TOKEN_CACHE: OAuthTokenCache = OAuthTokenCache::new();
 
 /// 清除全局缓存中的全部 Azure OAuth2 Token（用于账号变更/删除或锁库）。
 pub fn clear_token_cache() {
-    if let Some(cache) = AZURE_TOKEN_CACHE.get() {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-    }
-    if let Some(locks) = AZURE_REFRESH_LOCKS.get() {
-        let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
+    AZURE_TOKEN_CACHE.clear();
 }
 
 fn validate_tenant_id(tenant_id: &str) -> Result<(), CloudError> {
@@ -153,11 +116,6 @@ pub fn default_azure_token_endpoint(tenant_id: &str) -> String {
     )
 }
 
-/// 获取 Azure ARM `access_token`（带进程内过期缓存与提前 60 秒刷新）。
-pub fn get_azure_access_token(cred: &AccountCredential) -> Result<String, CloudError> {
-    get_azure_access_token_with_endpoint(cred, None)
-}
-
 /// 获取 Azure ARM `access_token`，支持覆盖 Token 请求端点（用于本地 Mock 测试）。
 pub fn get_azure_access_token_with_endpoint(
     cred: &AccountCredential,
@@ -171,7 +129,13 @@ pub fn get_azure_access_token_with_endpoint(
         .unwrap_or(&default_endpoint);
     let now_unix = chrono::Utc::now().timestamp();
 
-    fetch_access_token_with_cache(global_cache(), &sp, endpoint, DEFAULT_AZURE_SCOPE, now_unix)
+    fetch_access_token_with_cache(
+        &AZURE_TOKEN_CACHE,
+        &sp,
+        endpoint,
+        DEFAULT_AZURE_SCOPE,
+        now_unix,
+    )
 }
 
 fn cache_key_for(endpoint: &str, sp: &AzureServicePrincipal, scope: &str) -> String {
@@ -186,93 +150,63 @@ fn cache_key_for(endpoint: &str, sp: &AzureServicePrincipal, scope: &str) -> Str
 }
 
 fn fetch_access_token_with_cache(
-    cache: &Mutex<HashMap<String, CachedToken>>,
+    cache: &OAuthTokenCache,
     sp: &AzureServicePrincipal,
     endpoint: &str,
     scope: &str,
     now_unix: i64,
 ) -> Result<String, CloudError> {
     let key = cache_key_for(endpoint, sp, scope);
+    cache.get_or_refresh(key, now_unix, || {
+        let secrets = [sp.client_secret.as_str(), sp.client_id.as_str()];
+        let mut form_body = build_azure_token_form_body(sp, scope);
 
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
-            if now_unix.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix {
-                return Ok(entry.access_token.clone());
-            }
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let post_res = post_text(endpoint, headers, form_body.clone(), &secrets);
+        wipe_string(&mut form_body);
+        let (status, text) = post_res?;
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| CloudError::Api {
+            code: format!("HTTP_{}", status),
+            message: format!(
+                "解析 Azure AD OAuth2 响应 JSON 失败 ({}): {}",
+                e,
+                truncate_utf8_chars(&redact_secrets(&text, &secrets), 240)
+            ),
+            request_id: None,
+        })?;
+
+        let has_err = body
+            .get("error")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if status >= 400 || has_err {
+            return Err(map_azure_oauth_error(status, &body, &secrets));
         }
-    }
 
-    // 同键串行刷新，避免多区域并发同步同时击穿触发多次 OAuth2 请求
-    let key_lock = refresh_lock_for(&key);
-    let _refresh_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let access_token = body["access_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CloudError::Auth("Azure AD OAuth2 响应未返回 access_token".into()))?
+            .to_string();
 
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
-            if now_unix.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix {
-                return Ok(entry.access_token.clone());
-            }
-        }
-    }
+        let expires_in = body["expires_in"]
+            .as_i64()
+            .or_else(|| {
+                body["expires_in"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+            })
+            .unwrap_or(3599)
+            .clamp(1, 86_400);
 
-    let secrets = [sp.client_secret.as_str(), sp.client_id.as_str()];
-    let mut form_body = build_azure_token_form_body(sp, scope);
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-
-    let post_res = post_text(endpoint, headers, form_body.clone(), &secrets);
-    wipe_string(&mut form_body);
-    let (status, text) = post_res?;
-    let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| CloudError::Api {
-        code: format!("HTTP_{}", status),
-        message: format!(
-            "解析 Azure AD OAuth2 响应 JSON 失败 ({}): {}",
-            e,
-            truncate_utf8_chars(&redact_secrets(&text, &secrets), 240)
-        ),
-        request_id: None,
-    })?;
-
-    let has_err = body
-        .get("error")
-        .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-    if status >= 400 || has_err {
-        return Err(map_azure_oauth_error(status, &body, &secrets));
-    }
-
-    let access_token = body["access_token"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| CloudError::Auth("Azure AD OAuth2 响应未返回 access_token".into()))?
-        .to_string();
-
-    let expires_in = body["expires_in"]
-        .as_i64()
-        .or_else(|| {
-            body["expires_in"]
-                .as_str()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-        })
-        .unwrap_or(3599)
-        .clamp(1, 86_400);
-
-    let cached = CachedToken {
-        access_token: access_token.clone(),
-        expires_at_unix: now_unix.saturating_add(expires_in),
-    };
-
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|_, entry| now_unix < entry.expires_at_unix);
-    guard.insert(key, cached);
-
-    Ok(access_token)
+        Ok((access_token, expires_in))
+    })
 }
 
 fn map_azure_oauth_error(status: u16, body: &serde_json::Value, secrets: &[&str]) -> CloudError {
@@ -416,7 +350,7 @@ mod tests {
 
         let endpoint = format!("http://{}", addr);
         let sp = parse_azure_service_principal(&test_azure_cred()).unwrap();
-        let cache = Mutex::new(HashMap::new());
+        let cache = OAuthTokenCache::new();
 
         let t1 = fetch_access_token_with_cache(&cache, &sp, &endpoint, DEFAULT_AZURE_SCOPE, 2000)
             .unwrap();

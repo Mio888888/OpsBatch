@@ -17,7 +17,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
-use ops_core::pathnames::{basename_from_path, dirname_from_path, join_path};
+use ops_core::pathnames::{dirname_from_path, join_path};
 use ops_i18n::t;
 use ops_ssh::sftp::FileEntry;
 
@@ -297,15 +297,6 @@ impl SftpPanel {
                 self._audio_tick = None;
             }
         }
-    }
-
-    /// Test seam: is the audio of the preview playing (None = no audio preview, Err = could not start).
-    pub fn audio_state(&self) -> Option<Result<(bool, Duration), String>> {
-        self.audio.as_ref().map(|(_, a)| {
-            a.as_ref()
-                .map(|a| (!a.is_paused() && !a.finished(), a.position()))
-                .map_err(Clone::clone)
-        })
     }
 
     pub fn host_id(&self) -> &str {
@@ -671,11 +662,26 @@ impl SftpPanel {
         selected: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let theme = cx.theme().clone();
+        let (list_active, list_hover, primary, muted_foreground) = {
+            let theme = cx.theme();
+            (
+                theme.list_active,
+                theme.list_hover,
+                theme.primary,
+                theme.muted_foreground,
+            )
+        };
         let weak = cx.entity().downgrade();
-        let click_entry = entry.clone();
-        let drag_entry = entry.clone();
-        let menu_entry = entry.clone();
+        // 单行渲染共享一份 Arc<FileEntry>，仅在点击/拖拽/打开菜单时解引用克隆。
+        let shared_entry = std::sync::Arc::new(entry.clone());
+        let click_entry = std::sync::Arc::clone(&shared_entry);
+        let menu_entry = std::sync::Arc::clone(&shared_entry);
+        let drag_entry = if entry.is_dir {
+            None
+        } else {
+            Some(std::sync::Arc::clone(&shared_entry))
+        };
+        let drag_name = entry.name.clone();
         let id: (&'static str, usize) = (
             if side == Side::Local {
                 "sftp-row-local"
@@ -693,24 +699,23 @@ impl SftpPanel {
             .items_center()
             .text_size(px(12.))
             .cursor_pointer()
-            .when(selected, |d| d.bg(theme.list_active))
-            .hover(|d| d.bg(theme.list_hover))
+            .when(selected, |d| d.bg(list_active))
+            .hover(move |d| d.bg(list_hover))
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
-                let e = click_entry.clone();
+                let e = (*click_entry).clone();
                 this.store
                     .update(cx, |s, cx| s.select(side, Some(e.path.clone()), cx));
                 if ev.click_count() >= 2 {
                     this.open_entry(side, e, cx);
                 }
             }))
-            .when(!drag_entry.is_dir, |d| {
-                let de = drag_entry.clone();
+            .when_some(drag_entry, |d, de| {
                 d.on_drag(
                     DraggedFile {
                         side,
-                        entry: de.clone(),
+                        entry: (*de).clone(),
                     },
-                    move |_, _, _, cx| cx.new(|_| DragPreview(de.name.clone())),
+                    move |_, _, _, cx| cx.new(|_| DragPreview(drag_name.clone())),
                 )
             })
             .child(div().w(px(18.)).child(kinds::file_icon(entry)))
@@ -719,14 +724,14 @@ impl SftpPanel {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when(entry.is_dir, |d| d.text_color(theme.primary))
+                    .when(entry.is_dir, |d| d.text_color(primary))
                     .child(entry.name.clone()),
             )
             .child(
                 div()
                     .w(px(60.))
                     .text_right()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_foreground)
                     .child(if entry.is_dir {
                         String::new()
                     } else {
@@ -737,17 +742,20 @@ impl SftpPanel {
                 div()
                     .w(px(120.))
                     .truncate()
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_foreground)
                     .child(entry.modified.clone().unwrap_or_default()),
             )
             .context_menu(move |menu, _, _| {
-                Self::entry_menu(weak.clone(), side, menu_entry.clone(), menu)
+                Self::entry_menu(weak.clone(), side, (*menu_entry).clone(), menu)
             })
             .into_any_element()
     }
 
     fn pane(&self, side: Side, cx: &mut Context<Self>) -> AnyElement {
-        let theme = cx.theme().clone();
+        let (border, muted, danger) = {
+            let theme = cx.theme();
+            (theme.border, theme.muted_foreground, theme.danger)
+        };
         let (entries, loading, error, path, selected, ready, session) = {
             let s = self.store.read(cx);
             (
@@ -791,12 +799,12 @@ impl SftpPanel {
             .px_2()
             .py_1()
             .border_b_1()
-            .border_color(theme.border)
+            .border_color(border)
             .child(
                 div()
                     .text_size(px(11.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted)
                     .child(label),
             )
             .child(
@@ -856,7 +864,6 @@ impl SftpPanel {
                 )
             });
 
-        let muted = theme.muted_foreground;
         let body: AnyElement = if remote_unready {
             let (text, button) = match session {
                 SessionState::Failed(e) => (
@@ -878,7 +885,7 @@ impl SftpPanel {
                         div()
                             .px_3()
                             .text_size(px(12.))
-                            .text_color(theme.danger)
+                            .text_color(danger)
                             .child(text),
                     )
                 })
@@ -901,7 +908,7 @@ impl SftpPanel {
             div()
                 .p_3()
                 .text_size(px(12.))
-                .text_color(theme.danger)
+                .text_color(danger)
                 .child(e)
                 .into_any_element()
         } else if entries.is_empty() {
@@ -1533,9 +1540,4 @@ impl Render for SftpPanel {
             .when_some(preview, |d, p| d.child(p))
             .bg(theme.background)
     }
-}
-
-#[allow(dead_code)]
-fn _unused() {
-    let _ = basename_from_path;
 }

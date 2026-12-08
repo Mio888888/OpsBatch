@@ -452,10 +452,21 @@ fn egfx_bitmap_update_is_forwarded_as_canvas_frame() {
     assert_eq!(frame.y, 70);
     assert_eq!(frame.region_width, 2);
     assert_eq!(frame.region_height, 1);
-    assert_eq!(frame.rgba, vec![1, 2, 3, 255, 4, 5, 6, 255]);
-    assert!(
-        frame.rgba.capacity() >= super::frame::FRAME_HEADER_LEN + frame.rgba.len(),
-        "EGFX 帧缓冲应预留 16 字节帧头容量"
+    assert!(frame.header_prefixed);
+    assert_eq!(
+        &frame.rgba[super::frame::FRAME_HEADER_LEN..],
+        &[1, 2, 3, 255, 4, 5, 6, 255]
+    );
+    let ptr_before = frame.rgba.as_ptr();
+    let msg = super::frame::build_region_frame_message_owned(frame).unwrap();
+    assert_eq!(
+        msg.as_ptr(),
+        ptr_before,
+        "EGFX 帧头已预置，应零拷贝直返原缓冲"
+    );
+    assert_eq!(
+        &msg[super::frame::FRAME_HEADER_LEN..],
+        &[1, 2, 3, 255, 4, 5, 6, 255]
     );
 }
 

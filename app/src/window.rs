@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 
-use gpui_kit::component::{Root, TitleBar};
+use gpui_kit::component::TitleBar;
 use gpui_kit::{
     px, size, AnyWindowHandle, App, Bounds, Entity, Global, Render, TitlebarOptions, Window,
     WindowBounds, WindowOptions,
@@ -192,9 +192,6 @@ pub fn replace_window<V: 'static + Render>(
     }
     open_or_focus(label, options, cx, build)
 }
-
-#[allow(unused)]
-fn _assert_root_is_used(_: Option<Root>) {}
 
 /// Ask the main window to show the asset sidebar (what the original did with the `open-asset-manager` event).
 pub fn request_open_assets(cx: &mut App) {

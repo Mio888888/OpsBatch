@@ -15,6 +15,9 @@ pub struct LibraryStore {
     pub commands: Vec<CommandEntry>,
     pub scripts: Vec<ScriptEntry>,
     pub actions: Vec<QuickActionEntry>,
+    pub commands_rev: u64,
+    pub scripts_rev: u64,
+    pub actions_rev: u64,
     commands_seq: u64,
     scripts_seq: u64,
     actions_seq: u64,
@@ -51,6 +54,7 @@ impl LibraryStore {
                     return;
                 }
                 this.commands = rows.iter().map(CommandEntry::from_row).collect();
+                this.commands_rev = this.commands_rev.wrapping_add(1);
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
             });
@@ -72,6 +76,7 @@ impl LibraryStore {
                     return;
                 }
                 this.scripts = rows.iter().map(ScriptEntry::from_row).collect();
+                this.scripts_rev = this.scripts_rev.wrapping_add(1);
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
             });
@@ -93,6 +98,7 @@ impl LibraryStore {
                     return;
                 }
                 this.actions = rows.iter().map(QuickActionEntry::from_row).collect();
+                this.actions_rev = this.actions_rev.wrapping_add(1);
                 cx.emit(LibraryEvent::Loaded);
                 cx.notify();
             });

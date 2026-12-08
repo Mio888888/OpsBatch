@@ -246,3 +246,36 @@ async fn check_host_status_reports_reachability() {
         .unwrap();
     assert_ne!(st, "online");
 }
+
+#[tokio::test]
+async fn get_host_and_list_hosts_by_ids_return_expected_subset() {
+    let core = Core::open_temp("host-lookup").unwrap();
+    let h1 = hosts::add_host(&core.db, new_host("alpha", "10.0.1.1"))
+        .await
+        .unwrap();
+    let h2 = hosts::add_host(&core.db, new_host("beta", "10.0.1.2"))
+        .await
+        .unwrap();
+    let _h3 = hosts::add_host(&core.db, new_host("gamma", "10.0.1.3"))
+        .await
+        .unwrap();
+
+    let found = hosts::get_host(&core.db, h1.id.clone()).await.unwrap();
+    assert_eq!(found.as_ref().map(|h| h.name.as_str()), Some("alpha"));
+    assert!(hosts::get_host(&core.db, "nonexistent".into())
+        .await
+        .unwrap()
+        .is_none());
+
+    assert!(hosts::list_hosts_by_ids(&core.db, vec![])
+        .await
+        .unwrap()
+        .is_empty());
+
+    let subset =
+        hosts::list_hosts_by_ids(&core.db, vec![h2.id.clone(), h1.id.clone(), h2.id.clone()])
+            .await
+            .unwrap();
+    let names: Vec<_> = subset.iter().map(|h| h.name.as_str()).collect();
+    assert_eq!(names, vec!["alpha", "beta"]);
+}

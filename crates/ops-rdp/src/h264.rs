@@ -167,6 +167,9 @@ impl DiffState {
             .unwrap_or(top);
         let (mut left, mut right) = (w, 0usize);
         for y in top..=bottom {
+            if left == 0 && right + 1 == w {
+                break;
+            }
             let range = y * stride..(y + 1) * stride;
             let (old, new) = (&self.rgba[range.clone()], &rgba[range]);
             if old == new {
@@ -174,13 +177,18 @@ impl DiffState {
             }
             let (old_px, _) = old.as_chunks::<BPP>();
             let (new_px, _) = new.as_chunks::<BPP>();
-            let first = (0..w).find(|&x| old_px[x] != new_px[x]).unwrap_or(0);
-            let last = (first..w)
-                .rev()
-                .find(|&x| old_px[x] != new_px[x])
-                .unwrap_or(first);
-            left = left.min(first);
-            right = right.max(last);
+            // 仅扫描仍可能扩展 [left, right] 脏矩形的外围前缀与后缀像素。
+            if left > 0 {
+                if let Some(first) = (0..left).find(|&x| old_px[x] != new_px[x]) {
+                    left = first;
+                }
+            }
+            if right + 1 < w {
+                let r_start = if y == top { right } else { right + 1 };
+                if let Some(last) = (r_start..w).rev().find(|&x| old_px[x] != new_px[x]) {
+                    right = last;
+                }
+            }
         }
         let (rw, rh) = (right - left + 1, bottom - top + 1);
         let region_len = rw * rh * BPP;
@@ -231,6 +239,9 @@ impl DiffState {
             .unwrap_or(top);
         let (mut left, mut right) = (w, 0usize);
         for y in top..=bottom {
+            if left == 0 && right + 1 == w {
+                break;
+            }
             let (old, new) = (
                 &self.rgba[row(&self.rgba, y)],
                 &frame.rgba[row(&frame.rgba, y)],
@@ -238,15 +249,19 @@ impl DiffState {
             if old == new {
                 continue;
             }
-            let first = (0..w)
-                .find(|&x| old[x * BPP..(x + 1) * BPP] != new[x * BPP..(x + 1) * BPP])
-                .unwrap_or(0);
-            let last = (first..w)
-                .rev()
-                .find(|&x| old[x * BPP..(x + 1) * BPP] != new[x * BPP..(x + 1) * BPP])
-                .unwrap_or(first);
-            left = left.min(first);
-            right = right.max(last);
+            let (old_px, _) = old.as_chunks::<BPP>();
+            let (new_px, _) = new.as_chunks::<BPP>();
+            if left > 0 {
+                if let Some(first) = (0..left).find(|&x| old_px[x] != new_px[x]) {
+                    left = first;
+                }
+            }
+            if right + 1 < w {
+                let r_start = if y == top { right } else { right + 1 };
+                if let Some(last) = (r_start..w).rev().find(|&x| old_px[x] != new_px[x]) {
+                    right = last;
+                }
+            }
         }
         let (rw, rh) = (right - left + 1, bottom - top + 1);
         let mut region = Vec::with_capacity(FRAME_HEADER_LEN + rw * rh * BPP);
@@ -264,6 +279,7 @@ impl DiffState {
             y: top as u16,
             region_width: rw as u16,
             region_height: rh as u16,
+            header_prefixed: false,
             rgba: region,
         })
     }
@@ -450,6 +466,7 @@ mod tests {
             y: 0,
             region_width: w,
             region_height: h,
+            header_prefixed: false,
             rgba,
         }
     }

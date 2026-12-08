@@ -14,11 +14,6 @@ impl Rgba8 {
         Self { r, g, b, a: 1.0 }
     }
 
-    /// 0xRRGGBB (alpha dropped).
-    pub fn to_u32(self) -> u32 {
-        ((self.r as u32) << 16) | ((self.g as u32) << 8) | self.b as u32
-    }
-
     /// WCAG relative luminance.
     pub fn relative_luminance(self) -> f32 {
         let lin = |c: u8| {

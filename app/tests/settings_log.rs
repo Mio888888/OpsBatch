@@ -110,7 +110,7 @@ fn global_log_streams_filters_localises_caps_and_clears(cx: &mut TestAppContext)
             store
                 .read(cx)
                 .logs
-                .first()
+                .front()
                 .map(|l| l.message == format!("bulk {}", MAX_LOG_ENTRIES + 49))
                 .unwrap_or(false)
         })

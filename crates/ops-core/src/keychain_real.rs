@@ -58,6 +58,8 @@ pub fn system_keychain_service() -> &'static str {
 static VAULT_FILE_LOCK: Mutex<()> = Mutex::new(());
 static VAULT_LIFECYCLE_LOCK: Mutex<()> = Mutex::new(());
 static VAULT_MASTER_KEY: Mutex<Option<[u8; 32]>> = Mutex::new(None);
+/// 进程内仅缓存加密态 VaultFile 索引与密文（通过文件时间戳、长度及 inode 校验失效），绝不扩大明文留存面。
+static VAULT_CACHE: Mutex<Option<CachedVault>> = Mutex::new(None);
 #[cfg(test)]
 static TEST_SYSTEM_KEYRING_VALUE: Mutex<Option<String>> = Mutex::new(None);
 #[cfg(test)]
@@ -120,7 +122,7 @@ impl From<SecretError> for String {
 }
 
 /// On-disk encrypted secret vault format (version 1). Must stay readable by Tauri 0.x builds.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct VaultFile {
     version: u8,
     entries: BTreeMap<String, VaultEntry>,
@@ -138,9 +140,66 @@ impl Default for VaultFile {
     }
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct VaultEntry {
     encrypted: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct VaultFileStamp {
+    modified: Option<std::time::SystemTime>,
+    len: u64,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl VaultFileStamp {
+    fn from_metadata(meta: &fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                modified: meta.modified().ok(),
+                len: meta.len(),
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedVault {
+    path: PathBuf,
+    stamp: Option<VaultFileStamp>,
+    vault: VaultFile,
+}
+
+fn clear_vault_cache() {
+    if let Ok(mut cache) = VAULT_CACHE.lock() {
+        *cache = None;
+    }
+}
+
+enum VaultLookup {
+    Found(String),
+    Deleted,
+    Missing,
+}
+
+enum EntryState {
+    Present,
+    Deleted,
+    Missing,
 }
 
 #[derive(Debug, Clone)]
@@ -179,29 +238,79 @@ impl LocalSecretVault {
         self.write_vault_locked(&vault)
     }
 
+    #[cfg(test)]
     fn get(&self, kind: &str, id: &str) -> Result<String, SecretError> {
+        match self.lookup(kind, id)? {
+            VaultLookup::Found(v) => Ok(v),
+            VaultLookup::Deleted | VaultLookup::Missing => Err(SecretError::Missing),
+        }
+    }
+
+    /// 单次加锁内完成缓存读盘与密文/删除标记查询，消除缺失路径双倍读盘解析开销。
+    fn lookup(&self, kind: &str, id: &str) -> Result<VaultLookup, SecretError> {
         let _guard = VAULT_FILE_LOCK
             .lock()
             .map_err(|_| SecretError::Backend("本地加密存储锁已损坏".to_string()))?;
         let key = Zeroizing::new(self.read_or_create_key()?);
         let account = secret_account(kind, id);
         let vault = self.read_vault_locked()?;
-        let entry = vault.entries.get(&account).ok_or(SecretError::Missing)?;
-        decrypt_with_key(&account, &entry.encrypted, &key)
+        if let Some(entry) = vault.entries.get(&account) {
+            return decrypt_with_key(&account, &entry.encrypted, &key).map(VaultLookup::Found);
+        }
+        if vault.deleted.contains(&account) {
+            return Ok(VaultLookup::Deleted);
+        }
+        Ok(VaultLookup::Missing)
+    }
+
+    /// 仅检查条目在索引中的状态而不触发 AES-GCM 解密。
+    fn entry_state(&self, kind: &str, id: &str) -> Result<EntryState, SecretError> {
+        let _guard = VAULT_FILE_LOCK
+            .lock()
+            .map_err(|_| SecretError::Backend("本地加密存储锁已损坏".to_string()))?;
+        self.read_or_create_key()?;
+        let account = secret_account(kind, id);
+        let vault = self.read_vault_locked()?;
+        if vault.entries.contains_key(&account) {
+            Ok(EntryState::Present)
+        } else if vault.deleted.contains(&account) {
+            Ok(EntryState::Deleted)
+        } else {
+            Ok(EntryState::Missing)
+        }
     }
 
     fn delete(&self, kind: &str, id: &str) -> Result<(), String> {
+        self.delete_batch(&[(kind, id)])
+    }
+
+    /// 单次加锁、单次写盘与单次 fsync 批量删除多个条目。
+    fn delete_batch(&self, items: &[(&str, &str)]) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
         let _guard = VAULT_FILE_LOCK
             .lock()
             .map_err(|_| "本地加密存储锁已损坏".to_string())?;
         self.read_or_create_key().map_err(String::from)?;
-        let account = secret_account(kind, id);
         let mut vault = self.read_vault_locked().map_err(String::from)?;
-        vault.entries.remove(&account);
-        vault.deleted.insert(account);
+        let mut changed = false;
+        for &(kind, id) in items {
+            let account = secret_account(kind, id);
+            if vault.entries.remove(&account).is_some() {
+                changed = true;
+            }
+            if vault.deleted.insert(account) {
+                changed = true;
+            }
+        }
+        if !changed {
+            return Ok(());
+        }
         self.write_vault_locked(&vault)
     }
 
+    #[cfg(test)]
     fn has_delete_marker(&self, kind: &str, id: &str) -> Result<bool, SecretError> {
         let _guard = VAULT_FILE_LOCK
             .lock()
@@ -213,22 +322,74 @@ impl LocalSecretVault {
     }
 
     fn read_vault_locked(&self) -> Result<VaultFile, SecretError> {
-        if !self.path.exists() {
-            return Ok(VaultFile::default());
+        let stamp = match fs::metadata(&self.path) {
+            Ok(meta) => Some(VaultFileStamp::from_metadata(&meta)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(SecretError::Backend(format!(
+                    "本地加密存储元数据读取失败: {}",
+                    err
+                )));
+            }
+        };
+
+        {
+            let cache = VAULT_CACHE
+                .lock()
+                .map_err(|_| SecretError::Backend("本地加密存储缓存锁已损坏".to_string()))?;
+            if let Some(cached) = cache.as_ref() {
+                if cached.path == self.path && cached.stamp == stamp {
+                    return Ok(cached.vault.clone());
+                }
+            }
         }
-        let text = fs::read_to_string(&self.path)
-            .map_err(|e| SecretError::Backend(format!("本地加密存储读取失败: {}", e)))?;
-        if text.trim().is_empty() {
-            return Ok(VaultFile::default());
+
+        let vault = match stamp {
+            None => VaultFile::default(),
+            Some(_) => {
+                let text = fs::read_to_string(&self.path)
+                    .map_err(|e| SecretError::Backend(format!("本地加密存储读取失败: {}", e)))?;
+                if text.trim().is_empty() {
+                    VaultFile::default()
+                } else {
+                    serde_json::from_str(&text)
+                        .map_err(|e| SecretError::Backend(format!("本地加密存储格式无效: {}", e)))?
+                }
+            }
+        };
+
+        if let Ok(mut cache) = VAULT_CACHE.lock() {
+            *cache = Some(CachedVault {
+                path: self.path.clone(),
+                stamp,
+                vault: vault.clone(),
+            });
         }
-        serde_json::from_str(&text)
-            .map_err(|e| SecretError::Backend(format!("本地加密存储格式无效: {}", e)))
+        Ok(vault)
     }
 
     fn write_vault_locked(&self, vault: &VaultFile) -> Result<(), String> {
         let payload = serde_json::to_vec_pretty(vault)
             .map_err(|e| format!("本地加密存储序列化失败: {}", e))?;
-        write_private_file(&self.path, &payload)
+        if let Err(err) = write_private_file(&self.path, &payload) {
+            clear_vault_cache();
+            return Err(err);
+        }
+        let stamp = fs::metadata(&self.path)
+            .ok()
+            .map(|m| VaultFileStamp::from_metadata(&m));
+        if let Ok(mut cache) = VAULT_CACHE.lock() {
+            if stamp.is_some() {
+                *cache = Some(CachedVault {
+                    path: self.path.clone(),
+                    stamp,
+                    vault: vault.clone(),
+                });
+            } else {
+                *cache = None;
+            }
+        }
+        Ok(())
     }
 
     fn encrypt_value(&self, account: &str, value: &str, key: &[u8; 32]) -> Result<String, String> {
@@ -282,6 +443,7 @@ pub(crate) fn init_local_vault_dir(app_data_dir: PathBuf) -> Result<(), String> 
         .unwrap_or_else(|e| e.into_inner());
     let mut dir = LOCAL_VAULT_DIR.lock().unwrap_or_else(|e| e.into_inner());
     *dir = Some(app_data_dir);
+    clear_vault_cache();
     Ok(())
 }
 
@@ -290,6 +452,7 @@ pub fn lock_local_vault() {
         .lock()
         .unwrap_or_else(|e| e.into_inner());
     clear_cached_vault_master_key();
+    clear_vault_cache();
 }
 
 pub fn is_local_vault_unlocked() -> bool {
@@ -418,19 +581,16 @@ fn get_secret_with_backends(
     kind: &str,
     id: &str,
 ) -> Result<String, SecretError> {
-    match vault.get(kind, id) {
-        Ok(value) => Ok(value),
-        Err(SecretError::Missing) => {
-            if vault.has_delete_marker(kind, id)? {
-                return Err(SecretError::Missing);
-            }
+    match vault.lookup(kind, id)? {
+        VaultLookup::Found(value) => Ok(value),
+        VaultLookup::Deleted => Err(SecretError::Missing),
+        VaultLookup::Missing => {
             let legacy_value = legacy.get(kind, id)?;
             vault.store(kind, id, &legacy_value).map_err(|e| {
                 SecretError::Backend(format!("旧凭据迁移到本地加密存储失败: {}", e))
             })?;
             Ok(legacy_value)
         }
-        Err(error) => Err(error),
     }
 }
 
@@ -765,6 +925,7 @@ fn clear_cached_vault_key_for_tests() {
             old.zeroize();
         }
     }
+    clear_vault_cache();
     if let Ok(mut value) = TEST_SYSTEM_KEYRING_VALUE.lock() {
         *value = None;
     }
@@ -777,6 +938,7 @@ fn set_test_vault_dir_for_tests(path: Option<PathBuf>) {
     if let Ok(mut dir) = TEST_VAULT_DIR.lock() {
         *dir = path;
     }
+    clear_vault_cache();
 }
 
 #[cfg(test)]
@@ -895,6 +1057,16 @@ pub fn get_api_key(provider: &str) -> Result<String, SecretError> {
     get_secret(KEY_API_KEY, provider)
 }
 
+/// 检查指定键是否存在于本地加密 Vault（仅检索索引，不触发 AES-GCM 解密；未命中时回退检查旧系统钥匙串）。
+pub fn has_api_key(provider: &str) -> bool {
+    match default_vault().entry_state(KEY_API_KEY, provider) {
+        Ok(EntryState::Present) => true,
+        Ok(EntryState::Deleted) => false,
+        Ok(EntryState::Missing) => get_api_key(provider).is_ok(),
+        Err(_) => false,
+    }
+}
+
 pub fn delete_api_key(provider: &str) -> Result<(), String> {
     delete_secret(KEY_API_KEY, provider)
 }
@@ -977,6 +1149,20 @@ pub fn get_ssh_host_key(host_id: &str) -> Result<String, SecretError> {
 
 pub fn delete_ssh_host_key(host_id: &str) -> Result<(), String> {
     delete_secret(KEY_SSH_HOST_KEY, host_id)
+}
+
+/// 单次写盘与单次 fsync 批量删除指定主机的全部关联密钥条目。
+pub fn delete_host_secrets(host_id: &str, endpoint_host_key: Option<&str>) -> Result<(), String> {
+    let mut items = Vec::with_capacity(6);
+    items.push((KEY_HOST_PASSWORD, host_id));
+    items.push((KEY_HOST_PRIVATE_KEY, host_id));
+    items.push((KEY_HOST_VNC_PASSWORD, host_id));
+    items.push((KEY_HOST_PROXY_PASSWORD, host_id));
+    items.push((KEY_SSH_HOST_KEY, host_id));
+    if let Some(ep_key) = endpoint_host_key {
+        items.push((KEY_SSH_HOST_KEY, ep_key));
+    }
+    default_vault().delete_batch(&items)
 }
 
 #[cfg(test)]
@@ -1116,6 +1302,73 @@ mod tests {
         assert_eq!(0, mock_system_keyring_read_count_for_tests());
 
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn vault_cache_invalidates_when_file_replaced_externally() {
+        let _guard = TEST_GUARD.lock().expect("test guard");
+        clear_cached_vault_key_for_tests();
+        let dir = temp_vault_dir("cache-invalidation");
+        set_test_vault_dir_for_tests(Some(dir.clone()));
+        unlock_local_vault_for_tests([15; 32]);
+
+        let vault = default_vault();
+        vault
+            .store("ai_api_key", "acc-1", "secret-v1")
+            .expect("store v1");
+        assert!(has_api_key("acc-1"));
+        assert!(!has_api_key("acc-missing"));
+
+        // 删除文件模拟外部变更，确认缓存能立即感知失效
+        std::fs::remove_file(dir.join(VAULT_FILE_NAME)).expect("remove vault file");
+        assert_eq!(
+            SecretError::Missing,
+            vault.get("ai_api_key", "acc-1").unwrap_err()
+        );
+        assert!(!has_api_key("acc-1"));
+
+        let _ = std::fs::remove_dir_all(dir);
+        set_test_vault_dir_for_tests(None);
+    }
+
+    #[test]
+    fn delete_host_secrets_removes_all_entries_in_one_batch() {
+        let _guard = TEST_GUARD.lock().expect("test guard");
+        clear_cached_vault_key_for_tests();
+        let dir = temp_vault_dir("delete-batch");
+        set_test_vault_dir_for_tests(Some(dir.clone()));
+        unlock_local_vault_for_tests([17; 32]);
+
+        store_host_password("h1", "pw").expect("pw");
+        store_host_private_key("h1", "key").expect("key");
+        store_host_vnc_password("h1", "vnc").expect("vnc");
+        store_host_proxy_password("h1", "proxy").expect("proxy");
+        store_ssh_host_key("h1", "fp1").expect("fp1");
+        store_ssh_host_key("ep-h1", "fp2").expect("fp2");
+
+        delete_host_secrets("h1", Some("ep-h1")).expect("batch delete");
+
+        assert!(matches!(get_host_password("h1"), Err(SecretError::Missing)));
+        assert!(matches!(
+            get_host_private_key("h1"),
+            Err(SecretError::Missing)
+        ));
+        assert!(matches!(
+            get_host_vnc_password("h1"),
+            Err(SecretError::Missing)
+        ));
+        assert!(matches!(
+            get_host_proxy_password("h1"),
+            Err(SecretError::Missing)
+        ));
+        assert!(matches!(get_ssh_host_key("h1"), Err(SecretError::Missing)));
+        assert!(matches!(
+            get_ssh_host_key("ep-h1"),
+            Err(SecretError::Missing)
+        ));
+
+        let _ = std::fs::remove_dir_all(dir);
+        set_test_vault_dir_for_tests(None);
     }
 
     #[test]

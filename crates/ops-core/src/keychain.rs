@@ -95,6 +95,12 @@ pub fn store_api_key(provider: &str, api_key: &str) -> Result<(), String> {
 pub fn get_api_key(provider: &str) -> Result<String, SecretError> {
     get("api_key", provider)
 }
+pub fn has_api_key(provider: &str) -> bool {
+    store()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .contains_key(&key("api_key", provider))
+}
 pub fn delete_api_key(provider: &str) -> Result<(), String> {
     del("api_key", provider)
 }
@@ -160,4 +166,22 @@ pub fn get_ssh_host_key(host_id: &str) -> Result<String, SecretError> {
 }
 pub fn delete_ssh_host_key(host_id: &str) -> Result<(), String> {
     del("ssh_host_key", host_id)
+}
+
+/// 批量删除指定主机关联的所有密钥条目（保持与 `keychain_real` 签名一致）。
+pub fn delete_host_secrets(host_id: &str, endpoint_host_key: Option<&str>) -> Result<(), String> {
+    let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
+    for kind in [
+        "host_password",
+        "host_private_key",
+        "host_vnc_password",
+        "host_proxy_password",
+        "ssh_host_key",
+    ] {
+        map.remove(&key(kind, host_id));
+    }
+    if let Some(ep_key) = endpoint_host_key {
+        map.remove(&key("ssh_host_key", ep_key));
+    }
+    Ok(())
 }

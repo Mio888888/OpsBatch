@@ -514,6 +514,19 @@ pub fn category_counts<'a>(
 }
 
 fn contains_ci(hay: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.is_ascii() && hay.is_ascii() {
+        let h = hay.as_bytes();
+        let n = needle.as_bytes();
+        return h.len() >= n.len()
+            && h.windows(n.len()).any(|w| {
+                w.iter()
+                    .zip(n.iter())
+                    .all(|(&hc, &nc)| hc.to_ascii_lowercase() == nc)
+            });
+    }
     hay.to_lowercase().contains(needle)
 }
 

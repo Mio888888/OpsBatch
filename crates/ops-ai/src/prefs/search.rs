@@ -292,15 +292,13 @@ pub async fn web_search(
     }
     let max = config.max_results.unwrap_or(DEFAULT_MAX_RESULTS);
     let request = build_request(config, query, max)?;
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
-        .build()
-        .map_err(|e| e.to_string())?;
+    let client = crate::client::shared_async_client(false)?;
     let mut builder = if request.post {
         client.post(&request.url)
     } else {
         client.get(&request.url)
-    };
+    }
+    .timeout(Duration::from_secs(20));
     for (k, v) in &request.headers {
         builder = builder.header(k, v);
     }

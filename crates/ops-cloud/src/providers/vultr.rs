@@ -5,10 +5,7 @@ use super::{
     MAX_CLOUD_PAGES,
 };
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     validate_cloud_region, AccountCredential, AccountIdentity, Capabilities, CloudDisk, CloudError,
     CloudInstance, CloudSnapshot, InstanceAction, InstanceKind, OpResult, ProviderKind, Region,
@@ -16,7 +13,7 @@ use crate::model::{
 use crate::signer::percent_encode;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYPE};
 use reqwest::Method;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Vultr API v2 官方根端点。
 const DEFAULT_VULTR_BASE_URL: &str = "https://api.vultr.com";
@@ -80,27 +77,22 @@ impl VultrDriver {
             .map_err(|e| CloudError::Auth(format!("构造 Vultr Authorization 头失败: {}", e)))?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let body_bytes = if let Some(json_body) = body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Some(json_body.to_string().into_bytes())
+        } else {
+            None
+        };
 
-        let client = shared_blocking_client()?;
-        let mut req = client.request(method, &url).headers(headers);
-        if let Some(json_body) = body {
-            req = req
-                .header(CONTENT_TYPE, "application/json")
-                .body(json_body.to_string());
-        }
-
-        let resp = req
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-        let status = resp.status().as_u16();
-        let req_id = resp
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &url,
+            headers,
+            body_bytes,
+            &secrets,
+            &["x-request-id"],
+        )?;
+        let (status, req_id, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() {
             if status >= 400 {
@@ -163,9 +155,9 @@ impl VultrDriver {
                 }
                 None => base_path.to_string(),
             };
-            let (body, _) = self.call_api(Method::GET, &path, None, cred, action_hint)?;
-            if let Some(arr) = body[array_key].as_array() {
-                items.extend(arr.iter().cloned());
+            let (mut body, _) = self.call_api(Method::GET, &path, None, cred, action_hint)?;
+            if let Some(arr) = body[array_key].as_array_mut() {
+                items.append(arr);
             }
             cursor = body["meta"]["links"]["next"]
                 .as_str()
@@ -240,6 +232,40 @@ impl CloudDriver for VultrDriver {
             regions.push(Region::new(id, display));
         }
         Ok(regions)
+    }
+
+    fn is_global_instance_list(&self) -> bool {
+        true
+    }
+
+    fn list_instances_for_regions(
+        &self,
+        cred: &AccountCredential,
+        regions: &[String],
+    ) -> Result<HashMap<String, Vec<CloudInstance>>, CloudError> {
+        let mut grouped = HashMap::with_capacity(regions.len());
+        for region in regions {
+            validate_cloud_region(region).map_err(CloudError::Unsupported)?;
+            grouped.entry(region.clone()).or_insert_with(Vec::new);
+        }
+        if grouped.is_empty() {
+            return Ok(grouped);
+        }
+        // Vultr `/v2/instances` 在不指定 `region` 时一次返回全账号所有区域实例。
+        let list = self.fetch_cursor_array(
+            "/v2/instances?per_page=500",
+            "instances",
+            cred,
+            "instances:read",
+        )?;
+        let synced_at = current_synced_at();
+        for inst in &list {
+            let inst_region = inst["region"].as_str().unwrap_or("").trim();
+            if let Some(bucket) = grouped.get_mut(inst_region) {
+                bucket.push(parse_vultr_instance(inst, cred, inst_region, &synced_at));
+            }
+        }
+        Ok(grouped)
     }
 
     fn list_instances(
@@ -861,5 +887,59 @@ mod tests {
 
         let err429 = driver.list_instances(&cred, "nrt").unwrap_err();
         assert!(err429.is_throttled());
+    }
+
+    #[test]
+    fn vultr_global_instance_list_distributes_across_regions_in_single_fetch() {
+        let fetch_hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = std::sync::Arc::clone(&fetch_hits);
+        let mock_url = spawn_vultr_mock(move |req_line, _| {
+            if req_line.starts_with("GET /v2/instances") {
+                hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                (
+                    200,
+                    serde_json::json!({
+                        "instances": [
+                            {
+                                "id": "v-1",
+                                "label": "tyo-v1",
+                                "region": "nrt",
+                                "main_ip": "149.28.1.1",
+                                "internal_ip": "10.0.0.1",
+                                "os": "Ubuntu",
+                                "power_status": "running",
+                                "plan": "vc2-1c-1gb"
+                            },
+                            {
+                                "id": "v-2",
+                                "label": "sgp-v2",
+                                "region": "sgp",
+                                "main_ip": "149.28.2.2",
+                                "internal_ip": "10.0.0.2",
+                                "os": "Ubuntu",
+                                "power_status": "stopped",
+                                "plan": "vc2-1c-1gb"
+                            }
+                        ],
+                        "meta": {"links": {"next": ""}}
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let driver = VultrDriver::with_endpoint(mock_url);
+        assert!(driver.is_global_instance_list());
+        let grouped = driver
+            .list_instances_for_regions(&test_cred(), &["nrt".into(), "sgp".into(), "fra".into()])
+            .unwrap();
+        assert_eq!(fetch_hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(grouped["nrt"].len(), 1);
+        assert_eq!(grouped["nrt"][0].instance_id, "v-1");
+        assert_eq!(grouped["sgp"].len(), 1);
+        assert_eq!(grouped["sgp"][0].instance_id, "v-2");
+        assert!(grouped["fra"].is_empty());
     }
 }

@@ -828,13 +828,8 @@ impl SftpStore {
                         .await?
                     }
                     Side::Local => {
-                        use base64::Engine as _;
-                        let b64 =
-                            ops_ssh::local_fs::local_read_file(&ctx.local_fs, path, Some(max))
-                                .await?;
-                        base64::engine::general_purpose::STANDARD
-                            .decode(b64)
-                            .map_err(|e| e.to_string())?
+                        ops_ssh::local_fs::local_read_file_bytes(&ctx.local_fs, path, Some(max))
+                            .await?
                     }
                 };
                 if kind == super::kinds::PreviewKind::Audio {

@@ -40,7 +40,7 @@ pub enum Tab {
 }
 
 struct CachedAnsi {
-    raw_output: String,
+    output_rev: u64,
     text: SharedString,
     runs: Vec<(Range<usize>, HighlightStyle)>,
 }
@@ -218,16 +218,15 @@ impl BatchCommandsWindow {
     fn load_rules(&mut self, cx: &mut Context<Self>) {
         let ctx = crate::services::ctx(cx);
         self._tasks.push(cx.spawn(async move |this, cx| {
-            let rules =
-                ops_core::rt::run(
-                    async move { ops_core::settings::list_danger_rules(&ctx.db).await },
-                )
-                .await
-                .and_then(|r| r);
-            if let Ok(rules) = rules {
-                let _ = this.update(cx, |this, _| {
-                    this.danger_rules = compile_danger_rules(&rules)
-                });
+            let compiled = ops_core::rt::run(async move {
+                ops_core::settings::list_danger_rules(&ctx.db)
+                    .await
+                    .map(|rules| compile_danger_rules(&rules))
+            })
+            .await
+            .and_then(|r| r);
+            if let Ok(compiled) = compiled {
+                let _ = this.update(cx, |this, _| this.danger_rules = compiled);
             }
         }));
     }
@@ -509,13 +508,13 @@ impl BatchCommandsWindow {
             let up_to_date = self
                 .ansi_cache
                 .get(&r.host_id)
-                .is_some_and(|c| c.raw_output == r.output);
+                .is_some_and(|c| c.output_rev == r.output_rev);
             if !up_to_date {
                 let (text, runs) = build_ansi_runs(&r.output);
                 self.ansi_cache.insert(
                     r.host_id.clone(),
                     CachedAnsi {
-                        raw_output: r.output.clone(),
+                        output_rev: r.output_rev,
                         text,
                         runs,
                     },
@@ -524,11 +523,7 @@ impl BatchCommandsWindow {
         }
     }
 
-    fn output_text(
-        r: &HostRun,
-        cached: Option<&CachedAnsi>,
-        theme: &gpui_kit::component::Theme,
-    ) -> AnyElement {
+    fn output_text(r: &HostRun, cached: Option<&CachedAnsi>, muted_foreground: Hsla) -> AnyElement {
         if r.output.is_empty() {
             let msg = match r.status {
                 Status::Pending => t!("commands.waitingExecute"),
@@ -536,7 +531,7 @@ impl BatchCommandsWindow {
                 _ => t!("common.noOutput"),
             };
             return div()
-                .text_color(theme.muted_foreground)
+                .text_color(muted_foreground)
                 .child(msg)
                 .into_any_element();
         }
@@ -553,7 +548,18 @@ impl BatchCommandsWindow {
 
     fn execute_tab(&mut self, cx: &mut Context<Self>) -> AnyElement {
         self.refresh_ansi_cache();
-        let theme = cx.theme().clone();
+        let (border, muted_foreground, muted, success, danger, warning, primary) = {
+            let theme = cx.theme();
+            (
+                theme.border,
+                theme.muted_foreground,
+                theme.muted,
+                theme.success,
+                theme.danger,
+                theme.warning,
+                theme.primary,
+            )
+        };
         let (total, ok, failed, running) = stats(&self.runs);
         let selected = self.selected(cx);
         let names: Vec<String> = {
@@ -577,11 +583,11 @@ impl BatchCommandsWindow {
                 .p_2()
                 .rounded(px(6.))
                 .border_1()
-                .border_color(theme.border)
+                .border_color(border)
                 .child(
                     div()
                         .text_size(px(11.))
-                        .text_color(theme.muted_foreground)
+                        .text_color(muted_foreground)
                         .child(label),
                 )
                 .child(
@@ -598,17 +604,17 @@ impl BatchCommandsWindow {
             .enumerate()
             .map(|(ix, r)| {
                 let (color, label) = match r.status {
-                    Status::Success => (theme.success, t!(r.status.label_key())),
-                    Status::Failed => (theme.danger, t!(r.status.label_key())),
-                    Status::Timeout => (theme.warning, t!(r.status.label_key())),
-                    Status::Running => (theme.primary, t!(r.status.label_key())),
-                    Status::Pending => (theme.muted_foreground, t!(r.status.label_key())),
+                    Status::Success => (success, t!(r.status.label_key())),
+                    Status::Failed => (danger, t!(r.status.label_key())),
+                    Status::Timeout => (warning, t!(r.status.label_key())),
+                    Status::Running => (primary, t!(r.status.label_key())),
+                    Status::Pending => (muted_foreground, t!(r.status.label_key())),
                 };
                 v_flex()
                     .id(("bx-result", ix))
                     .test_support()
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(
                         h_flex()
                             .gap_3()
@@ -632,14 +638,11 @@ impl BatchCommandsWindow {
                             )
                             .child(div().flex_1())
                             .child(
-                                div()
-                                    .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
-                                    .child(
-                                        r.duration
-                                            .map(|d| format!("{d}ms"))
-                                            .unwrap_or_else(|| "-".into()),
-                                    ),
+                                div().text_size(px(11.)).text_color(muted_foreground).child(
+                                    r.duration
+                                        .map(|d| format!("{d}ms"))
+                                        .unwrap_or_else(|| "-".into()),
+                                ),
                             ),
                     )
                     .child(
@@ -651,13 +654,13 @@ impl BatchCommandsWindow {
                             .mb_2()
                             .p_2()
                             .rounded(px(6.))
-                            .bg(theme.muted)
+                            .bg(muted)
                             .font_family(crate::theme::mono_font())
                             .text_size(px(12.))
                             .child(Self::output_text(
                                 r,
                                 self.ansi_cache.get(&r.host_id),
-                                &theme,
+                                muted_foreground,
                             )),
                     )
                     .into_any_element()
@@ -679,11 +682,9 @@ impl BatchCommandsWindow {
                             .child(Textarea::new(&self.command))
                             .when_some(self.risk.clone(), |d, a| {
                                 let color = match a.risk_level {
-                                    AiActionRiskLevel::Low => theme.success,
-                                    AiActionRiskLevel::Medium => theme.warning,
-                                    AiActionRiskLevel::High | AiActionRiskLevel::Critical => {
-                                        theme.danger
-                                    }
+                                    AiActionRiskLevel::Low => success,
+                                    AiActionRiskLevel::Medium => warning,
+                                    AiActionRiskLevel::High | AiActionRiskLevel::Critical => danger,
                                 };
                                 d.child(
                                     h_flex()
@@ -708,11 +709,7 @@ impl BatchCommandsWindow {
                                                     ))
                                                 )),
                                         )
-                                        .child(
-                                            div()
-                                                .text_color(theme.muted_foreground)
-                                                .child(a.reason),
-                                        ),
+                                        .child(div().text_color(muted_foreground).child(a.reason)),
                                 )
                             }),
                     )
@@ -726,7 +723,7 @@ impl BatchCommandsWindow {
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(muted_foreground)
                                             .child(t!("commands.concurrency")),
                                     )
                                     .child(div().w(px(70.)).child(crate::widgets::form::spin(
@@ -745,7 +742,7 @@ impl BatchCommandsWindow {
                                     .child(
                                         div()
                                             .text_size(px(12.))
-                                            .text_color(theme.muted_foreground)
+                                            .text_color(muted_foreground)
                                             .child(t!("commands.timeout")),
                                     )
                                     .child(div().w(px(70.)).child(crate::widgets::form::spin(
@@ -804,7 +801,7 @@ impl BatchCommandsWindow {
                 d.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
+                        .text_color(muted_foreground)
                         .child(t!("commands.targetHosts", hosts = names.join(", "))),
                 )
             })
@@ -815,9 +812,9 @@ impl BatchCommandsWindow {
                         .test_support()
                         .gap_3()
                         .child(stat(t!("commands.total"), total, None))
-                        .child(stat(t!("commands.success"), ok, Some(theme.success)))
-                        .child(stat(t!("commands.failed"), failed, Some(theme.danger)))
-                        .child(stat(t!("commands.running"), running, Some(theme.primary))),
+                        .child(stat(t!("commands.success"), ok, Some(success)))
+                        .child(stat(t!("commands.failed"), failed, Some(danger)))
+                        .child(stat(t!("commands.running"), running, Some(primary))),
                 )
             })
             .child(
@@ -826,14 +823,14 @@ impl BatchCommandsWindow {
                     .min_h_0()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(
                         h_flex()
                             .px_3()
                             .py_1p5()
                             .justify_between()
                             .border_b_1()
-                            .border_color(theme.border)
+                            .border_color(border)
                             .child(
                                 div()
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -868,7 +865,7 @@ impl BatchCommandsWindow {
                             .p_6()
                             .flex()
                             .justify_center()
-                            .text_color(theme.muted_foreground)
+                            .text_color(muted_foreground)
                             .child(t!("commands.viewResultsAfterExecute"))
                             .into_any_element()
                     } else {

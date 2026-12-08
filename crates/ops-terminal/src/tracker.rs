@@ -186,7 +186,11 @@ impl TrackedCommandOutputCleaner {
                 .len()
                 .min(FRESH_LINE_MARKER.len().max(TRACKER_STATUS_TOKEN.len()));
             let tail = &data.as_bytes()[data.len() - tail_len..];
-            if !tail.contains(&b'\x1b')
+            // 仅当末尾可能被截断为 OSC 标记（`\x1b]` 或末尾孤立 `\x1b`）或下划线前缀时退出快路径，
+            // 让常规含 CSI 颜色转义（`\x1b[...`）的大块日志保持零拷贝直通。
+            let may_split_osc =
+                data.as_bytes().ends_with(b"\x1b") || tail.windows(2).any(|w| w == b"\x1b]");
+            if !may_split_osc
                 && !tail.contains(&b'_')
                 && !data.contains("__ops")
                 && !data.contains("__OPS")
@@ -329,7 +333,11 @@ impl TrackedCommandOutputCleaner {
             self.pending.drain(..boundary);
         }
 
-        strip_tracked_command_output_artifacts(&output)
+        if output.contains("__ops") || output.contains("__OPS") {
+            strip_tracked_command_output_artifacts(&output)
+        } else {
+            output
+        }
     }
 }
 
@@ -499,5 +507,19 @@ mod tests {
                 "split at {split}"
             );
         }
+    }
+
+    #[test]
+    fn csi_color_sequences_pass_through_and_split_osc_is_handled() {
+        let mut c = TrackedCommandOutputCleaner::new();
+        let colored = "\x1b[32mok\x1b[0m\r\n";
+        assert_eq!(c.clean(colored), colored);
+
+        let split_osc_first = "line\x1b";
+        let split_osc_second = "]7777;opsbatch-fresh-line\x07__OPSBATCH_AI_DONE_abc123__:0__\r\n";
+        assert_eq!(
+            run_cleaner(&[split_osc_first, split_osc_second]),
+            "line\r\n"
+        );
     }
 }

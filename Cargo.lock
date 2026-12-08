@@ -7022,8 +7022,6 @@ dependencies = [
  "fancy-regex 0.20.2",
  "flume 0.11.1",
  "futures",
- "futures-util",
- "log",
  "ops-core",
  "regex",
  "reqwest 0.13.5",
@@ -7040,7 +7038,6 @@ version = "1.1.1"
 dependencies = [
  "base64 0.23.1",
  "chrono",
- "hmac 0.13.0",
  "log",
  "ops-core",
  "ops-i18n",
@@ -7049,7 +7046,6 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
- "sha2 0.11.3",
  "thiserror 1.0.69",
  "uuid",
 ]
@@ -7059,12 +7055,10 @@ name = "ops-core"
 version = "1.1.1"
 dependencies = [
  "aes-gcm",
- "arboard",
  "base64 0.23.1",
  "chrono",
  "dashmap",
  "flume 0.11.1",
- "hmac 0.13.0",
  "keyring",
  "libc",
  "log",
@@ -7081,7 +7075,6 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.3",
- "thiserror 1.0.69",
  "tokio",
  "uuid",
  "zeroize",
@@ -7099,14 +7092,9 @@ dependencies = [
 name = "ops-library"
 version = "1.1.1"
 dependencies = [
- "base64 0.23.1",
- "chrono",
  "git2",
- "hmac 0.13.0",
  "ops-core",
  "ops-i18n",
- "r2d2",
- "r2d2_sqlite",
  "regex",
  "reqwest 0.13.5",
  "rusqlite",
@@ -7131,13 +7119,11 @@ dependencies = [
  "ironrdp-egfx",
  "ironrdp-tls",
  "ironrdp-tokio",
- "objc",
  "openh264",
  "ops-core",
  "ops-ssh",
  "rodio",
  "rusqlite",
- "rustls",
  "serde",
  "serde_json",
  "socket2",
@@ -7154,21 +7140,15 @@ dependencies = [
  "chrono",
  "dashmap",
  "flume 0.11.1",
- "futures",
- "futures-util",
  "log",
  "ops-core",
- "parking_lot 0.13.0",
  "portable-pty",
  "regex",
- "reqwest 0.13.5",
  "rusqlite",
  "russh",
  "russh-sftp",
  "serde",
  "serde_json",
- "sha2 0.11.3",
- "thiserror 1.0.69",
  "tokio",
  "uuid",
 ]
@@ -7179,7 +7159,6 @@ version = "1.1.1"
 dependencies = [
  "ops-core",
  "regex",
- "serde",
 ]
 
 [[package]]

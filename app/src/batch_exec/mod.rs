@@ -48,6 +48,8 @@ pub struct HostRun {
     pub host_ip: String,
     pub status: Status,
     pub output: String,
+    /// 输出内容版本号：每次 `output` 变化时递增，供视图 `CachedAnsi` O(1) 判重。
+    pub output_rev: u64,
     pub exit_code: Option<i64>,
     pub duration: Option<i64>,
 }
@@ -60,6 +62,7 @@ impl HostRun {
             host_ip: ip.into(),
             status: Status::Pending,
             output: String::new(),
+            output_rev: 0,
             exit_code: None,
             duration: None,
         }
@@ -119,6 +122,7 @@ pub fn apply_output(runs: &mut Vec<HostRun>, e: &OutputEvent) {
             }
             r.status = status;
             r.output = e.output.clone();
+            r.output_rev = r.output_rev.wrapping_add(1);
             r.exit_code = e.exit_code;
             r.duration = e.duration;
         }
@@ -128,6 +132,7 @@ pub fn apply_output(runs: &mut Vec<HostRun>, e: &OutputEvent) {
             host_ip: String::new(),
             status,
             output: e.output.clone(),
+            output_rev: 1,
             exit_code: e.exit_code,
             duration: e.duration,
         }),
@@ -149,6 +154,7 @@ pub fn mark_cancelled(runs: &mut [HostRun], note: &str) {
     for r in runs.iter_mut().filter(|r| r.status.is_active()) {
         r.status = Status::Failed;
         r.output = format!("{}\n{}", r.output, note);
+        r.output_rev = r.output_rev.wrapping_add(1);
     }
 }
 
@@ -156,6 +162,7 @@ pub fn reset_for_retry(runs: &mut [HostRun], host_ids: &[String]) {
     for r in runs.iter_mut().filter(|r| host_ids.contains(&r.host_id)) {
         r.status = Status::Pending;
         r.output.clear();
+        r.output_rev = r.output_rev.wrapping_add(1);
         r.exit_code = None;
         r.duration = None;
     }

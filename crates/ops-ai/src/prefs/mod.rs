@@ -159,10 +159,6 @@ impl AiPrefs {
         self.providers.iter_mut().find(|p| p.id == id)
     }
 
-    pub fn agent_mut(&mut self, id: &str) -> Option<&mut ExternalAgentConfig> {
-        self.external_agents.iter_mut().find(|a| a.id == id)
-    }
-
     /// `removeProvider` of `useAISettingsState`: drops the provider and every reference to it.
     pub fn remove_provider(&mut self, id: &str) {
         self.providers.retain(|p| p.id != id);

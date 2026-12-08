@@ -853,23 +853,30 @@ impl Meta {
 
 /// The entries of a directory that match `pattern`, `.` and `..` first (a root has neither), the rest by name.
 fn list_directory(dir: &Path, is_root: bool, pattern: &str) -> io::Result<VecDeque<DirEntry>> {
+    let compiled_pattern = compile_wildcard_pattern(pattern);
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let item = item?;
         let name = item.file_name().to_string_lossy().into_owned();
-        if !wildcard_matches(pattern, &name) {
-            continue;
+        if let Some(ref pat_chars) = compiled_pattern {
+            if !wildcard_matches_chars(pat_chars, &name) {
+                continue;
+            }
         }
         // an entry that cannot be read (a dangling link, removed meanwhile) is left out
         if let Ok(meta) = Meta::read(&item.path(), &name) {
             entries.push(DirEntry { name, meta });
         }
     }
-    entries.sort_by_key(|e| e.name.to_lowercase());
+    entries.sort_by_cached_key(|e| e.name.to_lowercase());
     let mut list = VecDeque::new();
     if !is_root {
         for dots in [".", ".."] {
-            if wildcard_matches(pattern, dots) {
+            let matched = match compiled_pattern {
+                None => true,
+                Some(ref pat_chars) => wildcard_matches_chars(pat_chars, dots),
+            };
+            if matched {
                 if let Ok(meta) = Meta::read(dir, dots) {
                     list.push_back(DirEntry {
                         name: dots.to_string(),
@@ -917,20 +924,25 @@ fn directory_class(level: &FileInformationClassLevel, entry: DirEntry) -> FileIn
     }
 }
 
-/// DOS-style wildcard match, case-insensitive: `*` any run, `?` any one character (`*.*` is "everything", as on Windows).
-fn wildcard_matches(pattern: &str, name: &str) -> bool {
-    if pattern == "*.*" {
-        return true;
+/// 预编译通配符模式；若为全匹配（`*` 或 `*.*`）返回 `None`。
+fn compile_wildcard_pattern(pattern: &str) -> Option<Vec<char>> {
+    if pattern == "*" || pattern == "*.*" {
+        return None;
     }
-    let p: Vec<char> = pattern
-        .to_lowercase()
-        .chars()
-        .map(|c| match c {
-            '<' => '*',
-            '>' | '"' => '?',
-            c => c,
-        })
-        .collect();
+    Some(
+        pattern
+            .to_lowercase()
+            .chars()
+            .map(|c| match c {
+                '<' => '*',
+                '>' | '"' => '?',
+                c => c,
+            })
+            .collect(),
+    )
+}
+
+fn wildcard_matches_chars(p: &[char], name: &str) -> bool {
     let n: Vec<char> = name.to_lowercase().chars().collect();
     let (mut pi, mut ni) = (0usize, 0usize);
     let (mut star, mut mark) = (None::<usize>, 0usize);
@@ -951,6 +963,15 @@ fn wildcard_matches(pattern: &str, name: &str) -> bool {
         }
     }
     p[pi..].iter().all(|c| *c == '*')
+}
+
+/// DOS-style wildcard match, case-insensitive: `*` any run, `?` any one character (`*.*` is "everything", as on Windows).
+#[cfg(test)]
+fn wildcard_matches(pattern: &str, name: &str) -> bool {
+    match compile_wildcard_pattern(pattern) {
+        None => true,
+        Some(p) => wildcard_matches_chars(&p, name),
+    }
 }
 
 #[cfg(test)]

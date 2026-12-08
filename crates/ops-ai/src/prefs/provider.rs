@@ -370,18 +370,19 @@ pub fn models_url(base_url: &str, style: &str) -> String {
     format!("{base}{path}")
 }
 
-fn http_client(p: &ProviderConfig, timeout: Duration) -> Result<reqwest::Client, String> {
-    reqwest::Client::builder()
-        .timeout(timeout)
-        .danger_accept_invalid_certs(p.skip_tls_verify)
-        .build()
-        .map_err(|e| format!("初始化请求失败: {e}"))
+fn http_client(p: &ProviderConfig) -> Result<&'static reqwest::Client, String> {
+    crate::client::shared_async_client(p.skip_tls_verify)
 }
 
-fn discovery_request(p: &ProviderConfig, client: &reqwest::Client) -> reqwest::RequestBuilder {
+fn discovery_request(
+    p: &ProviderConfig,
+    client: &reqwest::Client,
+    timeout: Duration,
+) -> reqwest::RequestBuilder {
     let style = resolve_style(p);
     let mut req = client
         .get(models_url(&effective_base_url(p), style))
+        .timeout(timeout)
         .header("Content-Type", "application/json");
     let key = p.api_key.as_deref().map(str::trim).unwrap_or("");
     if !key.is_empty() {
@@ -467,8 +468,8 @@ pub async fn discover_models(p: &ProviderConfig) -> Result<DiscoveredModels, Str
         ProbeInputIssue::MissingBaseUrl => "请先填写 API 地址".to_string(),
         ProbeInputIssue::MissingApiKey => "请先填写 API Key".to_string(),
     })?;
-    let client = http_client(p, Duration::from_secs(15))?;
-    let resp = discovery_request(p, &client)
+    let client = http_client(p)?;
+    let resp = discovery_request(p, client, Duration::from_secs(15))
         .send()
         .await
         .map_err(|e| format!("请求失败: {e}"))?;
@@ -498,11 +499,14 @@ pub async fn probe(p: &ProviderConfig) -> ProbeResult {
         model_count: None,
         error: Some(error),
     };
-    let client = match http_client(p, Duration::from_secs(15)) {
+    let client = match http_client(p) {
         Ok(c) => c,
         Err(e) => return failed(0, e),
     };
-    let resp = match discovery_request(p, &client).send().await {
+    let resp = match discovery_request(p, client, Duration::from_secs(15))
+        .send()
+        .await
+    {
         Ok(r) => r,
         Err(e) => return failed(0, e.to_string()),
     };

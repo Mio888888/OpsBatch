@@ -492,13 +492,14 @@ pub fn interval_seconds(rule: &str) -> i64 {
     }
 }
 
-fn is_task_due(task: &ScheduledTask, now: NaiveDateTime) -> bool {
+/// 判定定时任务在 `now` 是否到期；若到期则同时基于同一解析规则计算下一次计划触发时间，避免重复解析。
+fn due_next_run_time(task: &ScheduledTask, now: NaiveDateTime) -> Option<Option<NaiveDateTime>> {
     if !task.enabled {
-        return false;
+        return None;
     }
     let rule = parse_schedule_rule(&task.cron);
     if matches!(rule, ScheduleRule::Never) {
-        return false;
+        return None;
     }
     if let Some(next) = task
         .next_run_at
@@ -506,24 +507,39 @@ fn is_task_due(task: &ScheduledTask, now: NaiveDateTime) -> bool {
         .and_then(|nr| NaiveDateTime::parse_from_str(nr, TS_FORMAT).ok())
     {
         if next > now {
-            return false;
+            return None;
         }
     }
     let parsed_last = task
         .last_run_at
         .as_deref()
         .map(|lr| NaiveDateTime::parse_from_str(lr, TS_FORMAT));
-    match rule {
+    let due = match &rule {
         ScheduleRule::Never => false,
         ScheduleRule::Interval(interval) => match parsed_last {
             None | Some(Err(_)) => true,
-            Some(Ok(last)) => now.signed_duration_since(last).num_seconds() >= interval,
+            Some(Ok(last)) => now.signed_duration_since(last).num_seconds() >= *interval,
         },
         ScheduleRule::Cron(cron) => match parsed_last {
             None | Some(Err(_)) => cron.next_after(now).is_some(),
             Some(Ok(last)) => cron.next_after(last).is_some_and(|next| next <= now),
         },
+    };
+    if !due {
+        return None;
     }
+    let next_run = match rule {
+        ScheduleRule::Interval(secs) => {
+            Duration::try_seconds(secs).and_then(|d| now.checked_add_signed(d))
+        }
+        ScheduleRule::Cron(cron) => cron.next_after(now),
+        ScheduleRule::Never => None,
+    };
+    Some(next_run)
+}
+
+fn is_task_due(task: &ScheduledTask, now: NaiveDateTime) -> bool {
+    due_next_run_time(task, now).is_some()
 }
 
 /// Enabled tasks that are due at `now`.
@@ -548,13 +564,30 @@ pub fn claim_due_scheduled_tasks_at(
     db: &Database,
     now: NaiveDateTime,
 ) -> Result<Vec<ScheduledTask>, String> {
+    let now_str = format_timestamp(now);
+    // 前置只读快检（命中 idx_scheduled_tasks_enabled_next 索引），无候选任务时免开 IMMEDIATE 写锁。
+    {
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let mut probe = conn
+            .prepare_cached(
+                "SELECT 1 FROM scheduled_tasks WHERE enabled=1 AND (next_run_at IS NULL OR next_run_at = '' OR next_run_at <= ?1) LIMIT 1",
+            )
+            .map_err(|e| e.to_string())?;
+        let has_candidate = probe
+            .query_row(params![&now_str], |_| Ok(true))
+            .unwrap_or(false);
+        if !has_candidate {
+            return Ok(Vec::new());
+        }
+    }
+
     let mut conn = db.pool.get().map_err(|e| e.to_string())?;
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
     let tasks = {
         let mut stmt = tx
-            .prepare("SELECT id, name, cron, workflow_id, enabled, last_run_at, next_run_at, created_at FROM scheduled_tasks WHERE enabled=1 ORDER BY name")
+            .prepare_cached("SELECT id, name, cron, workflow_id, enabled, last_run_at, next_run_at, created_at FROM scheduled_tasks WHERE enabled=1 ORDER BY name")
             .map_err(|e| e.to_string())?;
         let rows = stmt
             .query_map([], |row| {
@@ -575,23 +608,26 @@ pub fn claim_due_scheduled_tasks_at(
         rows
     };
 
-    let now_str = format_timestamp(now);
     let mut claimed = Vec::new();
-    for mut task in tasks {
-        if !is_task_due(&task, now) {
-            continue;
-        }
-        let next_run = next_run_time(&task.cron, now).map(format_timestamp);
-        let updated = tx
-            .execute(
+    {
+        let mut update_stmt = tx
+            .prepare_cached(
                 "UPDATE scheduled_tasks SET last_run_at=?1, next_run_at=?2 WHERE id=?3 AND enabled=1 AND last_run_at IS ?4",
-                params![now_str, next_run, task.id, task.last_run_at],
             )
             .map_err(|e| e.to_string())?;
-        if updated == 1 {
-            task.last_run_at = Some(now_str.clone());
-            task.next_run_at = next_run;
-            claimed.push(task);
+        for mut task in tasks {
+            let Some(next_dt) = due_next_run_time(&task, now) else {
+                continue;
+            };
+            let next_run = next_dt.map(format_timestamp);
+            let updated = update_stmt
+                .execute(params![now_str, next_run, task.id, task.last_run_at])
+                .map_err(|e| e.to_string())?;
+            if updated == 1 {
+                task.last_run_at = Some(now_str.clone());
+                task.next_run_at = next_run;
+                claimed.push(task);
+            }
         }
     }
     tx.commit().map_err(|e| e.to_string())?;

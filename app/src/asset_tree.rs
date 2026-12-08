@@ -41,21 +41,78 @@ fn rdp_protocol_is_vnc(rdp_settings: &str) -> bool {
         == Some("vnc")
 }
 
-/// Case-insensitive match on name / ip / username / remark (same fields as the Tauri sidebar).
-pub fn host_matches(host: &Host, query: &str) -> bool {
-    let q = query.trim().to_lowercase();
-    if q.is_empty() {
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
         return true;
     }
-    [
-        host.name.as_str(),
-        host.ip.as_str(),
-        host.username.as_str(),
-        host.remark.as_str(),
-    ]
-    .join(" ")
-    .to_lowercase()
-    .contains(&q)
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&hc, &nc)| hc.to_ascii_lowercase() == nc)
+    })
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_ascii && haystack.is_ascii() {
+        return contains_ascii_ci(haystack, needle_lower);
+    }
+    haystack.to_lowercase().contains(needle_lower)
+}
+
+struct NormalizedQuery {
+    lower: String,
+    is_ascii: bool,
+    has_space: bool,
+}
+
+impl NormalizedQuery {
+    fn new(query: &str) -> Self {
+        let lower = query.trim().to_lowercase();
+        let is_ascii = lower.is_ascii();
+        let has_space = lower.contains(' ');
+        Self {
+            lower,
+            is_ascii,
+            has_space,
+        }
+    }
+
+    fn matches(&self, host: &Host) -> bool {
+        if self.lower.is_empty() {
+            return true;
+        }
+        if !self.has_space {
+            return contains_ci(&host.name, &self.lower, self.is_ascii)
+                || contains_ci(&host.ip, &self.lower, self.is_ascii)
+                || contains_ci(&host.username, &self.lower, self.is_ascii)
+                || contains_ci(&host.remark, &self.lower, self.is_ascii);
+        }
+        // 含空格查询可能跨字段匹配，保持与拼接格式等价的语义。
+        let combined = format!(
+            "{} {} {} {}",
+            host.name, host.ip, host.username, host.remark
+        );
+        contains_ci(&combined, &self.lower, self.is_ascii)
+    }
+}
+
+/// Case-insensitive match on name / ip / username / remark (same fields as the Tauri sidebar).
+pub fn host_matches(host: &Host, query: &str) -> bool {
+    NormalizedQuery::new(query).matches(host)
+}
+
+/// 统计满足搜索词的主机数量；查询词仅规范化一次，空查询时 O(1) 返回总数。
+pub fn visible_host_count(hosts: &[Host], query: &str) -> usize {
+    let q = NormalizedQuery::new(query);
+    if q.lower.is_empty() {
+        return hosts.len();
+    }
+    hosts.iter().filter(|h| q.matches(h)).count()
 }
 
 /// Expansion state: groups holding hosts open automatically; the user can still collapse/expand any group.
@@ -137,15 +194,17 @@ pub fn build_rows(
     expand: &ExpandState,
     selected: &BTreeSet<String>,
 ) -> Vec<TreeRow> {
-    let filtered: Vec<&Host> = hosts.iter().filter(|h| host_matches(h, query)).collect();
+    let q = NormalizedQuery::new(query);
     let auto = auto_expanded_groups(hosts, groups);
 
     let mut hosts_by_group: HashMap<&str, Vec<&Host>> = HashMap::new();
-    for h in &filtered {
-        hosts_by_group
-            .entry(h.group_id.as_deref().unwrap_or(DEFAULT_GROUP_ID))
-            .or_default()
-            .push(h);
+    for h in hosts {
+        if q.matches(h) {
+            hosts_by_group
+                .entry(h.group_id.as_deref().unwrap_or(DEFAULT_GROUP_ID))
+                .or_default()
+                .push(h);
+        }
     }
     let mut groups_by_parent: HashMap<&str, Vec<&HostGroup>> = HashMap::new();
     for g in groups {
@@ -155,24 +214,73 @@ pub fn build_rows(
             .push(g);
     }
 
-    fn descendant_hosts<'a>(
-        id: &str,
-        hosts_by_group: &HashMap<&str, Vec<&'a Host>>,
-        groups_by_parent: &HashMap<&str, Vec<&HostGroup>>,
-        out: &mut Vec<&'a Host>,
+    // 单趟后序统计各分组子树总主机数与已选主机数，消除每个分组重复 DFS。
+    fn calc_counts<'a>(
+        id: &'a str,
         depth: usize,
-    ) {
+        hosts_by_group: &HashMap<&str, Vec<&Host>>,
+        groups_by_parent: &HashMap<&str, Vec<&'a HostGroup>>,
+        selected: &BTreeSet<String>,
+        counts: &mut HashMap<&'a str, (usize, usize)>,
+        visiting: &mut HashSet<&'a str>,
+    ) -> (usize, usize) {
         if depth > 64 {
-            return;
+            return (0, 0);
         }
+        if let Some(&cached) = counts.get(id) {
+            return cached;
+        }
+        if !visiting.insert(id) {
+            return (0, 0);
+        }
+        let mut total = 0usize;
+        let mut picked = 0usize;
         if let Some(hs) = hosts_by_group.get(id) {
-            out.extend(hs.iter().copied());
+            total += hs.len();
+            picked += hs.iter().filter(|h| selected.contains(&h.id)).count();
         }
         if let Some(children) = groups_by_parent.get(id) {
             for c in children {
-                descendant_hosts(&c.id, hosts_by_group, groups_by_parent, out, depth + 1);
+                let (ct, cp) = calc_counts(
+                    &c.id,
+                    depth + 1,
+                    hosts_by_group,
+                    groups_by_parent,
+                    selected,
+                    counts,
+                    visiting,
+                );
+                total += ct;
+                picked += cp;
             }
         }
+        visiting.remove(id);
+        counts.insert(id, (total, picked));
+        (total, picked)
+    }
+
+    let mut subtree_counts: HashMap<&str, (usize, usize)> =
+        HashMap::with_capacity(groups.len() + 1);
+    let mut visiting = HashSet::new();
+    calc_counts(
+        DEFAULT_GROUP_ID,
+        0,
+        &hosts_by_group,
+        &groups_by_parent,
+        selected,
+        &mut subtree_counts,
+        &mut visiting,
+    );
+    for g in groups_by_parent.get("").into_iter().flatten() {
+        calc_counts(
+            &g.id,
+            0,
+            &hosts_by_group,
+            &groups_by_parent,
+            selected,
+            &mut subtree_counts,
+            &mut visiting,
+        );
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -182,16 +290,15 @@ pub fn build_rows(
         depth: usize,
         hosts_by_group: &HashMap<&str, Vec<&Host>>,
         groups_by_parent: &HashMap<&str, Vec<&HostGroup>>,
+        subtree_counts: &HashMap<&str, (usize, usize)>,
         auto: &HashSet<String>,
         expand: &ExpandState,
         selected: &BTreeSet<String>,
         rows: &mut Vec<TreeRow>,
     ) {
         let direct = hosts_by_group.get(id).map(Vec::len).unwrap_or(0);
-        let mut all = Vec::new();
-        descendant_hosts(id, hosts_by_group, groups_by_parent, &mut all, 0);
-        let picked = all.iter().filter(|h| selected.contains(&h.id)).count();
-        let check = match (picked, all.len()) {
+        let (total, picked) = subtree_counts.get(id).copied().unwrap_or((0, 0));
+        let check = match (picked, total) {
             (0, _) => CheckState::None,
             (p, t) if p == t => CheckState::All,
             _ => CheckState::Some,
@@ -216,6 +323,7 @@ pub fn build_rows(
                     depth + 1,
                     hosts_by_group,
                     groups_by_parent,
+                    subtree_counts,
                     auto,
                     expand,
                     selected,
@@ -241,6 +349,7 @@ pub fn build_rows(
         0,
         &hosts_by_group,
         &groups_by_parent,
+        &subtree_counts,
         &auto,
         expand,
         selected,
@@ -253,6 +362,7 @@ pub fn build_rows(
             0,
             &hosts_by_group,
             &groups_by_parent,
+            &subtree_counts,
             &auto,
             expand,
             selected,
@@ -269,24 +379,37 @@ pub fn group_host_ids(
     group_id: &str,
     query: &str,
 ) -> Vec<String> {
-    let filtered: Vec<&Host> = hosts.iter().filter(|h| host_matches(h, query)).collect();
+    let q = NormalizedQuery::new(query);
+    let mut hosts_by_group: HashMap<&str, Vec<&str>> = HashMap::new();
+    for h in hosts {
+        if q.matches(h) {
+            hosts_by_group
+                .entry(h.group_id.as_deref().unwrap_or(DEFAULT_GROUP_ID))
+                .or_default()
+                .push(h.id.as_str());
+        }
+    }
+    let mut groups_by_parent: HashMap<&str, Vec<&str>> = HashMap::new();
+    for g in groups {
+        if let Some(parent) = g.parent_id.as_deref() {
+            groups_by_parent
+                .entry(parent)
+                .or_default()
+                .push(g.id.as_str());
+        }
+    }
     let mut ids = Vec::new();
-    let mut stack = vec![group_id.to_string()];
+    let mut stack = vec![group_id];
     let mut seen = HashSet::new();
     while let Some(gid) = stack.pop() {
-        if !seen.insert(gid.clone()) {
+        if !seen.insert(gid) {
             continue;
         }
-        for h in &filtered {
-            if h.group_id.as_deref().unwrap_or(DEFAULT_GROUP_ID) == gid {
-                ids.push(h.id.clone());
-            }
+        if let Some(hs) = hosts_by_group.get(gid) {
+            ids.extend(hs.iter().map(|id| (*id).to_string()));
         }
-        for g in groups
-            .iter()
-            .filter(|g| g.parent_id.as_deref() == Some(gid.as_str()))
-        {
-            stack.push(g.id.clone());
+        if let Some(children) = groups_by_parent.get(gid) {
+            stack.extend(children.iter().copied());
         }
     }
     ids

@@ -182,13 +182,13 @@ impl RdpevorDataChannel {
         }
     }
 
-    fn emit_sample(&mut self, sample: VideoDataPacket, bytes: Vec<u8>) {
+    fn emit_sample(&mut self, meta: VideoPacketMeta, bytes: Vec<u8>) {
         let _ = self.encoded_tx.try_send(RdpEncodedVideoFrame {
             session_id: self.session_id.clone(),
             codec: RdpEncodedVideoCodec::H264AnnexB,
-            frame_id: sample.sample_number,
-            timestamp_ms: sample.timestamp_ms,
-            is_keyframe: sample.is_keyframe(),
+            frame_id: meta.sample_number,
+            timestamp_ms: meta.timestamp_ms,
+            is_keyframe: meta.is_keyframe(),
             bytes,
         });
     }
@@ -242,12 +242,12 @@ impl DvcProcessor for RdpevorDataChannel {
             }
         };
 
-        if packet.packets_in_sample <= 1 {
-            self.emit_sample(packet.clone(), packet.sample);
+        if packet.meta.packets_in_sample <= 1 {
+            self.emit_sample(packet.meta, packet.sample);
             return Ok(Vec::new());
         }
 
-        let key = (packet.presentation_id, packet.sample_number);
+        let key = (packet.meta.presentation_id, packet.meta.sample_number);
         let incoming_len = packet.sample.len();
         if !self.partial_samples.contains_key(&key) {
             while self.partial_samples.len() >= MAX_PARTIAL_SAMPLES {
@@ -268,16 +268,17 @@ impl DvcProcessor for RdpevorDataChannel {
             self.next_generation = self.next_generation.wrapping_add(1);
             self.partial_order.push_back((key, gen));
             self.partial_samples
-                .insert(key, PartialVideoSample::new(&packet, gen));
+                .insert(key, PartialVideoSample::new(packet.meta, gen));
         }
 
         let mut completed = None;
         let mut drop_oversized = false;
         if let Some(entry) = self.partial_samples.get_mut(&key) {
-            if entry.packets_in_sample != packet.packets_in_sample {
+            if entry.packets_in_sample != packet.meta.packets_in_sample {
                 drop_oversized = true;
             } else {
-                let delta = entry.insert_packet(&packet);
+                let meta = packet.meta;
+                let delta = entry.insert_packet(meta.current_packet_index, packet.sample);
                 // 先同步把 delta 记入总配额，保证后续移除时 partial_total_bytes 严格守恒绝不下溢
                 self.partial_total_bytes = self.partial_total_bytes.saturating_add_signed(delta);
                 if entry.total_bytes > MAX_VIDEO_SAMPLE_BYTES {
@@ -286,13 +287,7 @@ impl DvcProcessor for RdpevorDataChannel {
                     if let Some(sample) = self.partial_samples.remove(&key) {
                         self.partial_total_bytes =
                             self.partial_total_bytes.saturating_sub(sample.total_bytes);
-                        completed = Some((
-                            VideoDataPacket {
-                                sample: Vec::new(),
-                                ..packet.clone()
-                            },
-                            sample.join_packets(),
-                        ));
+                        completed = Some((meta, sample.join_packets()));
                     }
                 }
             }
@@ -319,21 +314,25 @@ impl DvcProcessor for RdpevorDataChannel {
     }
 }
 
-#[derive(Clone)]
-struct VideoDataPacket {
+#[derive(Clone, Copy)]
+struct VideoPacketMeta {
     presentation_id: u8,
     flags: u8,
     timestamp_ms: u64,
     sample_number: u32,
     current_packet_index: u16,
     packets_in_sample: u16,
-    sample: Vec<u8>,
 }
 
-impl VideoDataPacket {
+impl VideoPacketMeta {
     fn is_keyframe(&self) -> bool {
         self.flags & VIDEO_DATA_FLAG_KEYFRAME != 0
     }
+}
+
+struct VideoDataPacket {
+    meta: VideoPacketMeta,
+    sample: Vec<u8>,
 }
 
 struct PartialVideoSample {
@@ -344,20 +343,20 @@ struct PartialVideoSample {
 }
 
 impl PartialVideoSample {
-    fn new(packet: &VideoDataPacket, generation: u64) -> Self {
+    fn new(meta: VideoPacketMeta, generation: u64) -> Self {
         Self {
             generation,
-            packets_in_sample: packet.packets_in_sample,
+            packets_in_sample: meta.packets_in_sample,
             packets: BTreeMap::new(),
             total_bytes: 0,
         }
     }
 
-    fn insert_packet(&mut self, packet: &VideoDataPacket) -> isize {
-        let new_len = packet.sample.len();
+    fn insert_packet(&mut self, packet_index: u16, sample: Vec<u8>) -> isize {
+        let new_len = sample.len();
         let old_len = self
             .packets
-            .insert(packet.current_packet_index, packet.sample.clone())
+            .insert(packet_index, sample)
             .map(|prev| prev.len())
             .unwrap_or(0);
         self.total_bytes = self
@@ -550,12 +549,14 @@ fn parse_video_data(payload: &[u8]) -> Result<VideoDataPacket, String> {
     let sample = cursor.read_slice(cb_sample).to_vec();
 
     Ok(VideoDataPacket {
-        presentation_id,
-        flags,
-        timestamp_ms,
-        sample_number,
-        current_packet_index,
-        packets_in_sample,
+        meta: VideoPacketMeta {
+            presentation_id,
+            flags,
+            timestamp_ms,
+            sample_number,
+            current_packet_index,
+            packets_in_sample,
+        },
         sample,
     })
 }

@@ -1337,11 +1337,6 @@ impl CloudError {
     pub fn is_throttled(&self) -> bool {
         matches!(self, Self::Throttled(_))
     }
-
-    /// 是否属于无权限或未支持错误（用于轻量产品优雅降级）。
-    pub fn is_permission_or_unsupported(&self) -> bool {
-        matches!(self, Self::Permission { .. } | Self::Unsupported(_))
-    }
 }
 
 impl From<CloudError> for String {

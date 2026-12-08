@@ -9,7 +9,30 @@ use ops_cloud::{
     InstanceFilter, InstanceMetrics, ProviderKind, SecurityGroup, SyncSummary, TempSecurityRule,
 };
 
-use super::{is_expiring_within_7_days, is_prod_env, is_running_status, is_stopped_status};
+use super::{is_expiring_within_7_days_from, is_prod_env, is_running_status, is_stopped_status};
+
+fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
+    let h = haystack.as_bytes();
+    let n = needle_lower.as_bytes();
+    if n.is_empty() {
+        return true;
+    }
+    if h.len() < n.len() {
+        return false;
+    }
+    h.windows(n.len()).any(|w| {
+        w.iter()
+            .zip(n.iter())
+            .all(|(&hc, &nc)| hc.to_ascii_lowercase() == nc)
+    })
+}
+
+fn contains_ci(haystack: &str, needle_lower: &str, needle_ascii: bool) -> bool {
+    if needle_ascii && haystack.is_ascii() {
+        return contains_ascii_ci(haystack, needle_lower);
+    }
+    haystack.to_ascii_lowercase().contains(needle_lower)
+}
 
 /// 右侧工作区顶部页签。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -795,11 +818,6 @@ impl CloudStore {
         self.export_dir_override.as_ref()
     }
 
-    pub fn set_provider_filter(&mut self, provider: Option<ProviderKind>, cx: &mut Context<Self>) {
-        self.provider_filter = provider;
-        cx.notify();
-    }
-
     pub fn set_region_filter(&mut self, region: Option<String>, cx: &mut Context<Self>) {
         self.region_filter = region.filter(|s| !s.trim().is_empty());
         cx.notify();
@@ -842,14 +860,6 @@ impl CloudStore {
         cx.notify();
     }
 
-    /// 切换单个实例的勾选状态。
-    pub fn toggle_select(&mut self, key: InstanceKey, cx: &mut Context<Self>) {
-        if !self.selected.remove(&key) {
-            self.selected.insert(key);
-        }
-        cx.notify();
-    }
-
     /// 对当前可见列表执行全选或取消全选。
     pub fn select_all_filtered(
         &mut self,
@@ -879,61 +889,175 @@ impl CloudStore {
         }
     }
 
+    fn matches_instance_filter(
+        &self,
+        inst: &CloudInstance,
+        group: InstanceGroup,
+        needle_lower: &str,
+        needle_ascii: bool,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> bool {
+        let group_ok = match group {
+            InstanceGroup::All => true,
+            InstanceGroup::Vm => !inst.kind.is_lightweight(),
+            InstanceGroup::Lightweight => inst.kind.is_lightweight(),
+        };
+        if !group_ok {
+            return false;
+        }
+        if !self
+            .selected_account_id
+            .as_ref()
+            .is_none_or(|aid| &inst.account_id == aid)
+        {
+            return false;
+        }
+        if !self.provider_filter.is_none_or(|p| inst.provider == p) {
+            return false;
+        }
+        if !self
+            .region_filter
+            .as_ref()
+            .is_none_or(|r| &inst.region == r)
+        {
+            return false;
+        }
+        let status_ok = match self.status_filter.as_deref() {
+            None => true,
+            Some("running") => !inst.gone && is_running_status(&inst.status),
+            Some("stopped") => !inst.gone && is_stopped_status(&inst.status),
+            Some("gone") => inst.gone,
+            Some(other) => !inst.gone && inst.status.eq_ignore_ascii_case(other),
+        };
+        if !status_ok {
+            return false;
+        }
+        if !self
+            .env_filter
+            .as_ref()
+            .is_none_or(|e| inst.env.eq_ignore_ascii_case(e))
+        {
+            return false;
+        }
+        let enrolled_ok = match self.enrolled_filter {
+            EnrolledFilter::All => true,
+            EnrolledFilter::Enrolled => inst.linked_host_id.is_some(),
+            EnrolledFilter::Unenrolled => inst.linked_host_id.is_none(),
+        };
+        if !enrolled_ok {
+            return false;
+        }
+        if self.expiring_only
+            && (inst.gone || !is_expiring_within_7_days_from(&inst.expire_at, now))
+        {
+            return false;
+        }
+        if needle_lower.is_empty() {
+            return true;
+        }
+        contains_ci(&inst.name, needle_lower, needle_ascii)
+            || contains_ci(&inst.instance_id, needle_lower, needle_ascii)
+            || contains_ci(&inst.public_ip, needle_lower, needle_ascii)
+            || contains_ci(&inst.private_ip, needle_lower, needle_ascii)
+            || contains_ci(&inst.region, needle_lower, needle_ascii)
+            || contains_ci(&inst.account_name, needle_lower, needle_ascii)
+            || contains_ci(&inst.os, needle_lower, needle_ascii)
+            || contains_ci(&inst.instance_type, needle_lower, needle_ascii)
+    }
+
     /// 按产品线分组与当前所有筛选条件返回匹配的实例引用列表。
     pub fn filtered_instances(&self, group: InstanceGroup) -> Vec<&CloudInstance> {
-        let needle = self.query.trim().to_ascii_lowercase();
+        let needle_lower = self.query.trim().to_ascii_lowercase();
+        let needle_ascii = needle_lower.is_ascii();
+        let now = chrono::Utc::now();
         self.instances
             .iter()
-            .filter(|inst| match group {
-                InstanceGroup::All => true,
-                InstanceGroup::Vm => !inst.kind.is_lightweight(),
-                InstanceGroup::Lightweight => inst.kind.is_lightweight(),
-            })
             .filter(|inst| {
-                self.selected_account_id
-                    .as_ref()
-                    .is_none_or(|aid| &inst.account_id == aid)
-            })
-            .filter(|inst| self.provider_filter.is_none_or(|p| inst.provider == p))
-            .filter(|inst| {
-                self.region_filter
-                    .as_ref()
-                    .is_none_or(|r| &inst.region == r)
-            })
-            .filter(|inst| match self.status_filter.as_deref() {
-                None => true,
-                Some("running") => !inst.gone && is_running_status(&inst.status),
-                Some("stopped") => !inst.gone && is_stopped_status(&inst.status),
-                Some("gone") => inst.gone,
-                Some(other) => !inst.gone && inst.status.eq_ignore_ascii_case(other),
-            })
-            .filter(|inst| {
-                self.env_filter
-                    .as_ref()
-                    .is_none_or(|e| inst.env.eq_ignore_ascii_case(e))
-            })
-            .filter(|inst| match self.enrolled_filter {
-                EnrolledFilter::All => true,
-                EnrolledFilter::Enrolled => inst.linked_host_id.is_some(),
-                EnrolledFilter::Unenrolled => inst.linked_host_id.is_none(),
-            })
-            .filter(|inst| {
-                !self.expiring_only || (!inst.gone && is_expiring_within_7_days(&inst.expire_at))
-            })
-            .filter(|inst| {
-                if needle.is_empty() {
-                    return true;
-                }
-                inst.name.to_ascii_lowercase().contains(&needle)
-                    || inst.instance_id.to_ascii_lowercase().contains(&needle)
-                    || inst.public_ip.to_ascii_lowercase().contains(&needle)
-                    || inst.private_ip.to_ascii_lowercase().contains(&needle)
-                    || inst.region.to_ascii_lowercase().contains(&needle)
-                    || inst.account_name.to_ascii_lowercase().contains(&needle)
-                    || inst.os.to_ascii_lowercase().contains(&needle)
-                    || inst.instance_type.to_ascii_lowercase().contains(&needle)
+                self.matches_instance_filter(inst, group, &needle_lower, needle_ascii, now)
             })
             .collect()
+    }
+
+    /// 统计满足当前筛选条件和产品线分组的实例数量（零 `Vec` 分配）。
+    pub fn filtered_instance_count(&self, group: InstanceGroup) -> usize {
+        let needle_lower = self.query.trim().to_ascii_lowercase();
+        let needle_ascii = needle_lower.is_ascii();
+        let now = chrono::Utc::now();
+        self.instances
+            .iter()
+            .filter(|inst| {
+                self.matches_instance_filter(inst, group, &needle_lower, needle_ascii, now)
+            })
+            .count()
+    }
+
+    /// 单趟统计侧边栏所需的 `(标准云主机数量, 轻量应用服务器数量)`。
+    pub fn visible_group_counts(&self) -> (usize, usize) {
+        let needle_lower = self.query.trim().to_ascii_lowercase();
+        let needle_ascii = needle_lower.is_ascii();
+        let now = chrono::Utc::now();
+        let mut vm = 0usize;
+        let mut lightweight = 0usize;
+        for inst in &self.instances {
+            if self.matches_instance_filter(
+                inst,
+                InstanceGroup::All,
+                &needle_lower,
+                needle_ascii,
+                now,
+            ) {
+                if inst.kind.is_lightweight() {
+                    lightweight += 1;
+                } else {
+                    vm += 1;
+                }
+            }
+        }
+        (vm, lightweight)
+    }
+
+    /// 计算当前页签可见的非失联已选实例摘要：`(数量, 是否全部为只读账号, 不支持批量操作的厂商列表)`。
+    pub fn selected_visible_active_summary(
+        &self,
+        group: InstanceGroup,
+    ) -> (usize, bool, Vec<ProviderKind>) {
+        if self.selected.is_empty() {
+            return (0, false, Vec::new());
+        }
+        let needle_lower = self.query.trim().to_ascii_lowercase();
+        let needle_ascii = needle_lower.is_ascii();
+        let now = chrono::Utc::now();
+        let mut count = 0usize;
+        let mut all_ro = true;
+        let mut non_batch = Vec::new();
+        for inst in &self.instances {
+            if inst.gone
+                || !self.selected.contains(&Self::instance_key(inst))
+                || !self.matches_instance_filter(inst, group, &needle_lower, needle_ascii, now)
+            {
+                continue;
+            }
+            count += 1;
+            if all_ro && !self.is_account_read_only(&inst.account_id) {
+                all_ro = false;
+            }
+            if !inst.provider.capabilities().batch_action && !non_batch.contains(&inst.provider) {
+                non_batch.push(inst.provider);
+            }
+        }
+        if count == 0 {
+            all_ro = false;
+        }
+        let ordered_non_batch = if count > 1 && !non_batch.is_empty() {
+            ProviderKind::ALL
+                .iter()
+                .copied()
+                .filter(|p| non_batch.contains(p))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        (count, all_ro, ordered_non_batch)
     }
 
     /// 返回当前已选中的实例列表（保留稳定展示顺序）。
@@ -966,32 +1090,22 @@ impl CloudStore {
 
     /// 当选中的非失联实例非空，且它们关联的账号**全部**为只读时返回 `true`（忽略 `gone == true` 的已失联实例）。
     pub fn all_selected_read_only(&self) -> bool {
-        let selected_active: Vec<CloudInstance> = self
-            .selected_instances()
-            .into_iter()
-            .filter(|inst| !inst.gone)
-            .collect();
-        if selected_active.is_empty() {
-            return false;
+        let mut any = false;
+        for inst in &self.instances {
+            if !inst.gone && self.selected.contains(&Self::instance_key(inst)) {
+                any = true;
+                if !self.is_account_read_only(&inst.account_id) {
+                    return false;
+                }
+            }
         }
-        selected_active
-            .iter()
-            .all(|inst| self.is_account_read_only(&inst.account_id))
+        any
     }
 
     /// 当当前页签可见的非失联已选实例非空且关联账号**全部**为只读时返回 `true`。
     pub fn all_selected_visible_read_only(&self, group: InstanceGroup) -> bool {
-        let selected_active: Vec<CloudInstance> = self
-            .selected_visible_instances(group)
-            .into_iter()
-            .filter(|inst| !inst.gone)
-            .collect();
-        if selected_active.is_empty() {
-            return false;
-        }
-        selected_active
-            .iter()
-            .all(|inst| self.is_account_read_only(&inst.account_id))
+        let (count, all_ro, _) = self.selected_visible_active_summary(group);
+        count > 0 && all_ro
     }
 
     /// 判断给定实例集合中是否存在生产环境账号（`env` 含 `prod` 或 `生产`）。
@@ -1005,34 +1119,15 @@ impl CloudStore {
         })
     }
 
-    /// 判断给定实例集合在某动作下是否处于生产强确认范围。
-    pub fn needs_prod_confirm(&self, instances: &[CloudInstance]) -> bool {
-        self.has_any_prod_account(instances)
-    }
-
     /// 汇总概览页所需的 7 项核心统计数字（按当前选中账号或全局统计）。
     pub fn overview_stats(&self) -> CloudOverviewStats {
-        let scope_instances: Vec<&CloudInstance> = self
-            .instances
-            .iter()
-            .filter(|inst| {
-                self.selected_account_id
-                    .as_ref()
-                    .is_none_or(|aid| &inst.account_id == aid)
-            })
-            .collect();
-        let scope_accounts: Vec<&CloudAccount> = self
-            .accounts
-            .iter()
-            .filter(|acc| {
-                self.selected_account_id
-                    .as_ref()
-                    .is_none_or(|aid| &acc.id == aid)
-            })
-            .collect();
-
+        let now = chrono::Utc::now();
         let mut stats = CloudOverviewStats::default();
-        for inst in scope_instances {
+        for inst in self.instances.iter().filter(|inst| {
+            self.selected_account_id
+                .as_ref()
+                .is_none_or(|aid| &inst.account_id == aid)
+        }) {
             if inst.gone {
                 stats.gone_instances += 1;
                 continue;
@@ -1043,19 +1138,24 @@ impl CloudStore {
             } else if is_stopped_status(&inst.status) {
                 stats.stopped_instances += 1;
             }
-            if is_expiring_within_7_days(&inst.expire_at) {
+            if is_expiring_within_7_days_from(&inst.expire_at, now) {
                 stats.expiring_soon_instances += 1;
             }
             if inst.linked_host_id.is_none() {
                 stats.unenrolled_instances += 1;
             }
         }
-        stats.error_accounts = scope_accounts
-            .into_iter()
-            .filter(|a| {
-                a.last_sync_error
-                    .as_deref()
-                    .is_some_and(|e| !e.trim().is_empty())
+        stats.error_accounts = self
+            .accounts
+            .iter()
+            .filter(|acc| {
+                self.selected_account_id
+                    .as_ref()
+                    .is_none_or(|aid| &acc.id == aid)
+                    && acc
+                        .last_sync_error
+                        .as_deref()
+                        .is_some_and(|e| !e.trim().is_empty())
             })
             .count();
         stats
@@ -1063,6 +1163,7 @@ impl CloudStore {
 
     /// 返回 7 天内到期的非失联实例列表（供概览快捷区展示）。
     pub fn expiring_instances(&self) -> Vec<&CloudInstance> {
+        let now = chrono::Utc::now();
         self.instances
             .iter()
             .filter(|inst| {
@@ -1071,7 +1172,7 @@ impl CloudStore {
                         .selected_account_id
                         .as_ref()
                         .is_none_or(|aid| &inst.account_id == aid)
-                    && is_expiring_within_7_days(&inst.expire_at)
+                    && is_expiring_within_7_days_from(&inst.expire_at, now)
             })
             .collect()
     }
@@ -1215,22 +1316,6 @@ impl CloudStore {
         cx.notify();
     }
 
-    /// 无头测试辅助：直接注入云操作审计记录。
-    pub fn set_operations_for_test(
-        &mut self,
-        operations: Vec<CloudOperation>,
-        cx: &mut Context<Self>,
-    ) {
-        self.operations = operations;
-        cx.notify();
-    }
-
-    /// 无头测试辅助：直接切换激活页签。
-    pub fn set_active_tab_for_test(&mut self, tab: CloudTab, cx: &mut Context<Self>) {
-        self.active_tab = tab;
-        cx.notify();
-    }
-
     /// 无头测试辅助：直接设置当前选中的账号 ID。
     pub fn set_selected_account_for_test(
         &mut self,
@@ -1238,12 +1323,6 @@ impl CloudStore {
         cx: &mut Context<Self>,
     ) {
         self.selected_account_id = account_id;
-        cx.notify();
-    }
-
-    /// 无头测试辅助：直接设置勾选的实例键集合。
-    pub fn set_selected_for_test(&mut self, keys: BTreeSet<InstanceKey>, cx: &mut Context<Self>) {
-        self.selected = keys;
         cx.notify();
     }
 

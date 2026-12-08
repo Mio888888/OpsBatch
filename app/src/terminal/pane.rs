@@ -16,11 +16,13 @@ use gpui_kit::*;
 use ops_i18n::t;
 use ops_ssh::Ctx;
 use ops_terminal::keys::{self, KeyModes, Mods, MouseAction, MouseButton as TermButton};
-use ops_terminal::search::{find_terminal_search_matches, next_search_index, SearchLine};
+use ops_terminal::search::{
+    find_terminal_search_matches, next_search_index, SearchLine, SearchMatch,
+};
 use ops_terminal::tracker::TrackedCommandOutputCleaner;
 
 use super::element::{pick_font_family, platform_fallback_font, Layout, TerminalElement};
-use super::engine::{Engine, TerminalColors};
+use super::engine::{Engine, SearchRow, TerminalColors};
 use super::executions::{
     ExecStatus, ExecutionResult, ExecutionTracker, Started, DEFAULT_COMMAND_TIMEOUT,
 };
@@ -49,6 +51,13 @@ pub struct SearchResult {
 enum PtyCmd {
     Write(String),
     Resize(u16, u16),
+}
+
+struct SearchCache {
+    query: String,
+    rev: u64,
+    rows: Vec<SearchRow>,
+    matches: Vec<SearchMatch>,
 }
 
 pub struct TerminalPane {
@@ -82,6 +91,7 @@ pub struct TerminalPane {
     mouse_down: Option<TermButton>,
     last_mouse_cell: Option<(usize, usize)>,
     backend_size: (u16, u16),
+    search_cache: Option<SearchCache>,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -206,6 +216,7 @@ impl TerminalPane {
             mouse_down: None,
             last_mouse_cell: None,
             backend_size: (80, 24),
+            search_cache: None,
             _tasks: tasks,
             _subs: subs,
         };
@@ -240,15 +251,15 @@ impl TerminalPane {
     fn load_danger_rules(&mut self, cx: &mut Context<Self>) {
         let ctx = self.ctx.clone();
         cx.spawn(async move |this, cx| {
-            let rules =
-                ops_core::rt::run(
-                    async move { ops_core::settings::list_danger_rules(&ctx.db).await },
-                )
-                .await
-                .and_then(|r| r);
-            match rules {
-                Ok(rules) => {
-                    let compiled = ops_terminal::danger::compile_danger_rules(&rules);
+            let compiled = ops_core::rt::run(async move {
+                ops_core::settings::list_danger_rules(&ctx.db)
+                    .await
+                    .map(|rules| ops_terminal::danger::compile_danger_rules(&rules))
+            })
+            .await
+            .and_then(|r| r);
+            match compiled {
+                Ok(compiled) => {
                     let _ = this.update(cx, |this, _| this.guard.set_rules(compiled));
                 }
                 Err(error) => log::warn!("could not load danger rules: {error}"),
@@ -620,32 +631,49 @@ impl TerminalPane {
         from_index: Option<usize>,
     ) -> SearchResult {
         if query.trim().is_empty() {
+            self.search_cache = None;
             self.engine.clear_selection();
             return SearchResult::default();
         }
-        let rows = self.engine.search_rows();
-        let lines: Vec<SearchLine<'_>> = rows
-            .iter()
-            .map(|r| SearchLine {
-                row: r.row,
-                text: &r.text,
-            })
-            .collect();
-        let matches = find_terminal_search_matches(&lines, query);
-        let Some(index) = next_search_index(matches.len(), backwards, from_index) else {
+        let rev = self.engine.content_rev();
+        let hit = self
+            .search_cache
+            .as_ref()
+            .is_some_and(|c| c.rev == rev && c.query == query);
+        if !hit {
+            let rows = self.engine.search_rows();
+            let lines: Vec<SearchLine<'_>> = rows
+                .iter()
+                .map(|r| SearchLine {
+                    row: r.row,
+                    text: &r.text,
+                })
+                .collect();
+            let matches = find_terminal_search_matches(&lines, query);
+            self.search_cache = Some(SearchCache {
+                query: query.to_string(),
+                rev,
+                rows,
+                matches,
+            });
+        }
+        let cache = self.search_cache.as_ref().expect("search cache populated");
+        let Some(index) = next_search_index(cache.matches.len(), backwards, from_index) else {
             self.engine.clear_selection();
             return SearchResult::default();
         };
-        let m = matches[index];
-        self.engine.select_match(&rows, m.row, m.column, m.length);
+        let m = cache.matches[index];
+        self.engine
+            .select_match(&cache.rows, m.row, m.column, m.length);
         SearchResult {
             found: true,
-            match_count: matches.len(),
+            match_count: cache.matches.len(),
             match_index: Some(index),
         }
     }
 
     pub fn clear_search(&mut self) {
+        self.search_cache = None;
         self.engine.clear_selection();
     }
 

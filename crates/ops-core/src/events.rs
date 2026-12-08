@@ -32,9 +32,9 @@ impl AppEvent {
         Self { topic, payload }
     }
 
-    /// Deserialize the payload.
+    /// Deserialize the payload without cloning the underlying JSON tree.
     pub fn parse<T: serde::de::DeserializeOwned>(&self) -> Option<T> {
-        serde_json::from_value(self.payload.clone()).ok()
+        T::deserialize(&self.payload).ok()
     }
 }
 

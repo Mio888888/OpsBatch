@@ -1,6 +1,6 @@
 //! GCP Service Account RS256 JWT 签发与 OAuth2 Access Token 缓存换取模块。
 
-use super::{hex_sha256, percent_encode};
+use super::{hex_sha256, percent_encode, OAuthTokenCache};
 use crate::http::{post_text, redact_secrets, truncate_utf8_chars};
 use crate::model::{wipe_bytes, wipe_string, AccountCredential, CloudError};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
@@ -9,9 +9,7 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use ring::rand::SystemRandom;
 use ring::signature::{RsaKeyPair, RSA_PKCS1_SHA256};
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, Mutex, OnceLock};
 
 /// GCP OAuth2 默认 Token 换取端点。
 pub const DEFAULT_GCP_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -23,8 +21,6 @@ const ALLOWED_GCP_TOKEN_HOSTS: [&str; 3] = [
 ];
 /// GCP Compute Engine / Cloud Platform 默认授权 Scope。
 pub const DEFAULT_GCP_SCOPE: &str = "https://www.googleapis.com/auth/cloud-platform";
-/// Access Token 提前刷新缓冲窗口（秒）。
-const TOKEN_REFRESH_MARGIN_SECS: i64 = 60;
 
 /// 解析后的 GCP Service Account 凭据结构（Debug 已脱敏且 Drop 时清零私钥）。
 #[derive(Clone, PartialEq, Eq)]
@@ -73,44 +69,11 @@ struct RawServiceAccountJson {
     private_key_id: Option<String>,
 }
 
-#[derive(Clone)]
-struct CachedToken {
-    access_token: String,
-    expires_at_unix: i64,
-}
-
-impl Drop for CachedToken {
-    fn drop(&mut self) {
-        wipe_string(&mut self.access_token);
-    }
-}
-
-static GCP_TOKEN_CACHE: OnceLock<Mutex<HashMap<String, CachedToken>>> = OnceLock::new();
-static GCP_REFRESH_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-
-fn global_cache() -> &'static Mutex<HashMap<String, CachedToken>> {
-    GCP_TOKEN_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn refresh_lock_for(key: &str) -> Arc<Mutex<()>> {
-    let locks = GCP_REFRESH_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(key.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
-}
+static GCP_TOKEN_CACHE: OAuthTokenCache = OAuthTokenCache::new();
 
 /// 清除全局缓存中的全部 GCP OAuth2 Token（用于账号变更/删除或锁库）。
 pub fn clear_token_cache() {
-    if let Some(cache) = GCP_TOKEN_CACHE.get() {
-        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        guard.clear();
-    }
-    if let Some(locks) = GCP_REFRESH_LOCKS.get() {
-        let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-        guard.retain(|_, lock| Arc::strong_count(lock) > 1);
-    }
+    GCP_TOKEN_CACHE.clear();
 }
 
 /// 严格校验 GCP Service Account 中的 `token_uri`，防止 SSRF 与签发 JWT 泄露到不受信任端点。
@@ -296,11 +259,6 @@ pub fn sign_gcp_jwt(
     Ok(format!("{}.{}", signing_input, sig_b64))
 }
 
-/// 获取 GCP OAuth2 `access_token`（带进程内按密钥缓存与提前 60 秒刷新）。
-pub fn get_gcp_access_token(cred: &AccountCredential) -> Result<String, CloudError> {
-    get_gcp_access_token_with_endpoint(cred, None)
-}
-
 /// 获取 GCP OAuth2 `access_token`，支持覆盖 Token 请求端点（用于本地 Mock 测试）。
 pub fn get_gcp_access_token_with_endpoint(
     cred: &AccountCredential,
@@ -319,7 +277,7 @@ pub fn get_gcp_access_token_with_endpoint(
     ];
 
     fetch_access_token_with_cache(
-        global_cache(),
+        &GCP_TOKEN_CACHE,
         &sa,
         endpoint,
         DEFAULT_GCP_SCOPE,
@@ -339,7 +297,7 @@ fn cache_key_for(endpoint: &str, sa: &GcpServiceAccount, scope: &str) -> String 
 }
 
 fn fetch_access_token_with_cache(
-    cache: &Mutex<HashMap<String, CachedToken>>,
+    cache: &OAuthTokenCache,
     sa: &GcpServiceAccount,
     endpoint: &str,
     scope: &str,
@@ -347,97 +305,68 @@ fn fetch_access_token_with_cache(
     secrets: &[&str],
 ) -> Result<String, CloudError> {
     let key = cache_key_for(endpoint, sa, scope);
+    cache.get_or_refresh(key, now_unix, || {
+        let mut jwt = sign_gcp_jwt(sa, scope, now_unix)?;
+        let form_body = format!(
+            "grant_type={}&assertion={}",
+            percent_encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
+            percent_encode(&jwt)
+        );
 
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
-            if now_unix.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix {
-                return Ok(entry.access_token.clone());
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/x-www-form-urlencoded"),
+        );
+        headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+
+        let res = {
+            let mut extended_secrets: Vec<&str> = secrets.to_vec();
+            extended_secrets.push(jwt.as_str());
+
+            let (status, text) = post_text(endpoint, headers, form_body, &extended_secrets)?;
+            let body: serde_json::Value =
+                serde_json::from_str(&text).map_err(|e| CloudError::Api {
+                    code: format!("HTTP_{}", status),
+                    message: format!(
+                        "解析 GCP OAuth2 Token 响应 JSON 失败 ({}): {}",
+                        e,
+                        truncate_utf8_chars(&redact_secrets(&text, &extended_secrets), 240)
+                    ),
+                    request_id: None,
+                })?;
+
+            let has_err = body
+                .get("error")
+                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+            if status >= 400 || has_err {
+                Err(map_gcp_oauth_error(status, &body, &extended_secrets))
+            } else {
+                Ok(body)
             }
-        }
-    }
+        };
+        wipe_string(&mut jwt);
+        let body = res?;
 
-    // 同键串行刷新，避免多区域并发同步同时击穿触发多次 OAuth2 请求
-    let key_lock = refresh_lock_for(&key);
-    let _refresh_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let access_token = body["access_token"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| CloudError::Auth("GCP OAuth2 响应未返回 access_token".into()))?
+            .to_string();
 
-    {
-        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(entry) = guard.get(&key) {
-            if now_unix.saturating_add(TOKEN_REFRESH_MARGIN_SECS) < entry.expires_at_unix {
-                return Ok(entry.access_token.clone());
-            }
-        }
-    }
+        let expires_in = body["expires_in"]
+            .as_i64()
+            .or_else(|| {
+                body["expires_in"]
+                    .as_str()
+                    .and_then(|s| s.trim().parse::<i64>().ok())
+            })
+            .unwrap_or(3600)
+            .clamp(1, 86_400);
 
-    let mut jwt = sign_gcp_jwt(sa, scope, now_unix)?;
-    let form_body = format!(
-        "grant_type={}&assertion={}",
-        percent_encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
-        percent_encode(&jwt)
-    );
-
-    let mut headers = HeaderMap::new();
-    headers.insert(
-        CONTENT_TYPE,
-        HeaderValue::from_static("application/x-www-form-urlencoded"),
-    );
-    headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
-
-    let res = {
-        let mut extended_secrets: Vec<&str> = secrets.to_vec();
-        extended_secrets.push(jwt.as_str());
-
-        let (status, text) = post_text(endpoint, headers, form_body, &extended_secrets)?;
-        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| CloudError::Api {
-            code: format!("HTTP_{}", status),
-            message: format!(
-                "解析 GCP OAuth2 Token 响应 JSON 失败 ({}): {}",
-                e,
-                truncate_utf8_chars(&redact_secrets(&text, &extended_secrets), 240)
-            ),
-            request_id: None,
-        })?;
-
-        let has_err = body
-            .get("error")
-            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-        if status >= 400 || has_err {
-            Err(map_gcp_oauth_error(status, &body, &extended_secrets))
-        } else {
-            Ok(body)
-        }
-    };
-    wipe_string(&mut jwt);
-    let body = res?;
-
-    let access_token = body["access_token"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| CloudError::Auth("GCP OAuth2 响应未返回 access_token".into()))?
-        .to_string();
-
-    let expires_in = body["expires_in"]
-        .as_i64()
-        .or_else(|| {
-            body["expires_in"]
-                .as_str()
-                .and_then(|s| s.trim().parse::<i64>().ok())
-        })
-        .unwrap_or(3600)
-        .clamp(1, 86_400);
-
-    let cached = CachedToken {
-        access_token: access_token.clone(),
-        expires_at_unix: now_unix.saturating_add(expires_in),
-    };
-
-    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-    guard.retain(|_, entry| now_unix < entry.expires_at_unix);
-    guard.insert(key, cached);
-
-    Ok(access_token)
+        Ok((access_token, expires_in))
+    })
 }
 
 fn map_gcp_oauth_error(status: u16, body: &serde_json::Value, secrets: &[&str]) -> CloudError {
@@ -633,7 +562,7 @@ R3ar7+fjqNexvaMOua8FuuIu\n\
 
         let endpoint = format!("http://{}", addr);
         let sa = parse_service_account_json(&build_test_sa_json(DEFAULT_GCP_TOKEN_URI)).unwrap();
-        let cache = Mutex::new(HashMap::new());
+        let cache = OAuthTokenCache::new();
 
         // t=1000 首次获取，expires_at = 4600
         let t1 =

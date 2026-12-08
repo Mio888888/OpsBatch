@@ -295,8 +295,21 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
         {
             return;
         }
-        // 预留 16 字节帧头容量，后续 build_region_frame_message_owned 就地填头，避免二次整帧拷贝分配。
+        let Ok(rgba_len_u32) = u32::try_from(update.data.len()) else {
+            return;
+        };
+        let header = super::frame::encode_frame_header(
+            width,
+            height,
+            x,
+            y,
+            update.width,
+            update.height,
+            rgba_len_u32,
+        );
+        // 直接在缓冲区前 16 字节写入帧头并紧密拼接像素，后续 build_region_frame_message_owned 零拷贝返回。
         let mut rgba = Vec::with_capacity(FRAME_HEADER_LEN + update.data.len());
+        rgba.extend_from_slice(&header);
         rgba.extend_from_slice(&update.data);
         let _ = self.bitmap_tx.try_send(RdpBitmapFrame {
             session_id: self.session_id.clone(),
@@ -307,6 +320,7 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
             y,
             region_width: update.width,
             region_height: update.height,
+            header_prefixed: true,
             rgba,
         });
     }

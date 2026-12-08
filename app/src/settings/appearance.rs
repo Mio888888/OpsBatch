@@ -357,14 +357,8 @@ impl AppearanceSection {
         self.font_total
     }
 
-    pub fn stack_input(&self) -> &Entity<InputState> {
-        &self.stack
-    }
     pub fn size_input(&self) -> &Entity<InputState> {
         &self.size
-    }
-    pub fn scrollback_input(&self) -> &Entity<InputState> {
-        &self.scrollback
     }
 }
 

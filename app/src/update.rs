@@ -323,24 +323,42 @@ impl UpdateStore {
             let _ = done_tx.send_async(r).await;
         });
         cx.spawn(async move |this, cx| {
+            const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_millis(60);
             let mut last_sample_at = Instant::now();
             let mut last_sample_bytes = 0u64;
-            while let Ok((downloaded, total)) = progress_rx.recv_async().await {
+            let mut last_ui_notify: Option<Instant> = None;
+            let mut latest_speed: Option<u64> = None;
+            let mut deferred_progress: Option<(u64, Option<u64>, Option<u64>)> = None;
+            while let Ok((mut downloaded, mut total)) = progress_rx.recv_async().await {
                 if cancel.load(Ordering::Relaxed) {
                     return;
                 }
+                while let Ok((next_downloaded, next_total)) = progress_rx.try_recv() {
+                    downloaded = next_downloaded;
+                    total = next_total;
+                }
                 let now = Instant::now();
                 let elapsed = now.duration_since(last_sample_at);
-                let mut next_speed: Option<u64> = None;
                 if elapsed >= Duration::from_millis(200) && downloaded >= last_sample_bytes {
                     let secs = elapsed.as_secs_f64();
                     if secs > 0.0 {
-                        next_speed =
+                        latest_speed =
                             Some(((downloaded - last_sample_bytes) as f64 / secs).round() as u64);
                     }
                     last_sample_at = now;
                     last_sample_bytes = downloaded;
                 }
+                let is_complete = total.is_some_and(|t| t > 0 && downloaded >= t);
+                let should_notify = is_complete
+                    || last_ui_notify
+                        .is_none_or(|prev| now.duration_since(prev) >= PROGRESS_NOTIFY_INTERVAL);
+                if !should_notify {
+                    deferred_progress = Some((downloaded, total, latest_speed));
+                    continue;
+                }
+                deferred_progress = None;
+                last_ui_notify = Some(now);
+                let speed_to_apply = latest_speed.take();
                 if this
                     .update(cx, |this, cx| {
                         if !this
@@ -353,12 +371,36 @@ impl UpdateStore {
                         this.phase = Phase::Downloading;
                         this.downloaded = downloaded;
                         this.total = total;
-                        if let Some(bps) = next_speed {
+                        if let Some(bps) = speed_to_apply {
                             this.speed_bps = Some(bps);
                         }
                         cx.notify();
                     })
                     .is_err()
+                {
+                    return;
+                }
+            }
+            if let Some((downloaded, total, speed_to_apply)) = deferred_progress {
+                if !cancel.load(Ordering::Relaxed)
+                    && this
+                        .update(cx, |this, cx| {
+                            if !this
+                                .cancel_flag
+                                .as_ref()
+                                .is_some_and(|c| Arc::ptr_eq(c, &cancel))
+                            {
+                                return;
+                            }
+                            this.phase = Phase::Downloading;
+                            this.downloaded = downloaded;
+                            this.total = total;
+                            if let Some(bps) = speed_to_apply {
+                                this.speed_bps = Some(bps);
+                            }
+                            cx.notify();
+                        })
+                        .is_err()
                 {
                     return;
                 }

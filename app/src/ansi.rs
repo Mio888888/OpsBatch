@@ -99,9 +99,13 @@ pub fn parse(input: &str) -> Ansi {
                 i += 1;
             }
             _ => {
-                let ch_len = input[i..].chars().next().map(char::len_utf8).unwrap_or(1);
-                text.push_str(&input[i..i + ch_len]);
-                i += ch_len;
+                // 连续扫描普通 ASCII / UTF-8 字符直至下一个控制符，一次性追加避免逐字符切分。
+                let start = i;
+                i += 1;
+                while i < b.len() && b[i] != 0x1b && b[i] != b'\r' {
+                    i += 1;
+                }
+                text.push_str(&input[start..i]);
             }
         }
     }

@@ -5,10 +5,7 @@ use super::{
     MAX_CLOUD_PAGES,
 };
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     normalize_ingress_protocol, normalize_ipv4_cidr, parse_port_range_for_protocol,
     validate_cloud_region, AccountCredential, AccountIdentity, Capabilities, CloudDisk, CloudError,
@@ -18,7 +15,17 @@ use crate::model::{
 use crate::signer::huawei::build_huawei_signed_request;
 use reqwest::Method;
 use std::collections::{BTreeMap, HashMap};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+
+static HUAWEI_PROJECT_CACHE: OnceLock<Mutex<HashMap<(String, String), String>>> = OnceLock::new();
+
+/// 清理进程级华为云 IAM `project_id` 缓存（用于账号变更/删除或锁库）。
+pub(crate) fn clear_project_cache() {
+    if let Some(cache) = HUAWEI_PROJECT_CACHE.get() {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clear();
+    }
+}
 
 /// 华为云多云驱动。
 #[derive(Debug, Default)]
@@ -90,6 +97,15 @@ impl HuaweiDriver {
         (url, host)
     }
 
+    fn active_project_cache(&self) -> &Mutex<HashMap<(String, String), String>> {
+        // 生产环境复用进程级共享 project_id 缓存，测试覆盖自定义 IAM 端点时走实例私有缓存防串扰。
+        if self.iam_endpoint_override.is_some() {
+            &self.project_cache
+        } else {
+            HUAWEI_PROJECT_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn call_huawei_json(
         &self,
@@ -125,23 +141,15 @@ impl HuaweiDriver {
             &cred.access_key_secret,
         )?;
 
-        let client = shared_blocking_client()?;
-        let mut req_builder = client.request(method, &signed.url).headers(signed.headers);
-        if !body_bytes.is_empty() {
-            req_builder = req_builder.body(body_bytes);
-        }
-        let resp = req_builder
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-
-        let status = resp.status().as_u16();
-        let header_req_id = resp
-            .headers()
-            .get("x-request-id")
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &signed.url,
+            signed.headers,
+            (!body_bytes.is_empty()).then_some(body_bytes),
+            &secrets,
+            &["x-request-id"],
+        )?;
+        let (status, header_req_id, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() && (200..300).contains(&status) {
             return Ok((serde_json::Value::Object(Default::default()), header_req_id));
@@ -206,7 +214,10 @@ impl HuaweiDriver {
             }
         }
         {
-            let mut guard = self.project_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let mut guard = self
+                .active_project_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             for p in &projects {
                 if p.enabled {
                     guard.insert((cred.access_key_id.clone(), p.name.clone()), p.id.clone());
@@ -226,7 +237,10 @@ impl HuaweiDriver {
             return Ok(pid.to_string());
         }
         {
-            let guard = self.project_cache.lock().unwrap_or_else(|e| e.into_inner());
+            let guard = self
+                .active_project_cache()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             if let Some(pid) = guard.get(&(cred.access_key_id.clone(), region.to_string())) {
                 return Ok(pid.clone());
             }

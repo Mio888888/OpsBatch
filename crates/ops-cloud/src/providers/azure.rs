@@ -5,10 +5,7 @@ use super::{
     MAX_CLOUD_PAGES,
 };
 use crate::driver::CloudDriver;
-use crate::http::{
-    read_response_text_limited, redact_secrets, shared_blocking_client, truncate_utf8_chars,
-    MAX_CLOUD_API_RESPONSE_BYTES,
-};
+use crate::http::{redact_secrets, send_text_with_request_id, truncate_utf8_chars};
 use crate::model::{
     normalize_ingress_protocol, normalize_ipv4_cidr, parse_port_range_for_protocol,
     validate_cloud_region, AccountCredential, AccountIdentity, Capabilities, CloudDisk, CloudError,
@@ -116,28 +113,22 @@ impl AzureDriver {
             .map_err(|e| CloudError::Auth(format!("构造 Azure Authorization 头失败: {}", e)))?;
         headers.insert(AUTHORIZATION, auth_val);
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
+        let body_bytes = if let Some(json_body) = body {
+            headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+            Some(json_body.to_string().into_bytes())
+        } else {
+            None
+        };
 
-        let client = shared_blocking_client()?;
-        let mut req = client.request(method, &url).headers(headers);
-        if let Some(json_body) = body {
-            req = req
-                .header(CONTENT_TYPE, "application/json")
-                .body(json_body.to_string());
-        }
-
-        let resp = req
-            .send()
-            .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), &secrets)))?;
-        let status = resp.status().as_u16();
-        let req_id_hdr = resp
-            .headers()
-            .get("x-ms-request-id")
-            .or_else(|| resp.headers().get("x-ms-correlation-request-id"))
-            .and_then(|v| v.to_str().ok())
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
-
-        let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, &secrets)?;
+        let raw = send_text_with_request_id(
+            method,
+            &url,
+            headers,
+            body_bytes,
+            &secrets,
+            &["x-ms-request-id", "x-ms-correlation-request-id"],
+        )?;
+        let (status, req_id_hdr, text) = (raw.status, raw.request_id, raw.body);
 
         if text.trim().is_empty() {
             if status >= 400 {
@@ -193,9 +184,9 @@ impl AzureDriver {
             let Some(ref target) = next_url else {
                 break;
             };
-            let (body, _) = self.call_arm(Method::GET, target, None, cred, action_hint)?;
-            if let Some(arr) = body["value"].as_array() {
-                items.extend(arr.iter().cloned());
+            let (mut body, _) = self.call_arm(Method::GET, target, None, cred, action_hint)?;
+            if let Some(arr) = body["value"].as_array_mut() {
+                items.append(arr);
             }
             next_url = body["nextLink"]
                 .as_str()
@@ -216,14 +207,35 @@ impl AzureDriver {
         sub: &str,
         cred: &AccountCredential,
     ) -> Result<AzureNetworkMaps, CloudError> {
-        let mut nic_map = HashMap::new();
-        let mut pip_map = HashMap::new();
-
         let nics_path = format!(
             "/subscriptions/{}/providers/Microsoft.Network/networkInterfaces?api-version={}",
             sub, AZURE_NETWORK_API_VERSION
         );
-        match self.fetch_arm_list(&nics_path, cred, "Microsoft.Network/networkInterfaces/read") {
+        let pips_path = format!(
+            "/subscriptions/{}/providers/Microsoft.Network/publicIPAddresses?api-version={}",
+            sub, AZURE_NETWORK_API_VERSION
+        );
+
+        // 并行拉取网卡与公网 IP 映射列表（二者的 OAuth2 刷新由 TokenCache 内置互斥锁保护）。
+        let (nics_res, pips_res) = std::thread::scope(|s| {
+            let nics_h = s.spawn(|| {
+                self.fetch_arm_list(&nics_path, cred, "Microsoft.Network/networkInterfaces/read")
+            });
+            let pips_h = s.spawn(|| {
+                self.fetch_arm_list(&pips_path, cred, "Microsoft.Network/publicIPAddresses/read")
+            });
+            (
+                nics_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure NIC 线程异常".into()))),
+                pips_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure PIP 线程异常".into()))),
+            )
+        });
+
+        let mut nic_map = HashMap::new();
+        match nics_res {
             Ok(nics) => {
                 for nic in nics {
                     if let Some(id) = nic["id"].as_str().map(|s| s.trim().to_ascii_lowercase()) {
@@ -260,11 +272,8 @@ impl AzureDriver {
             Err(err) => return Err(err),
         }
 
-        let pips_path = format!(
-            "/subscriptions/{}/providers/Microsoft.Network/publicIPAddresses?api-version={}",
-            sub, AZURE_NETWORK_API_VERSION
-        );
-        match self.fetch_arm_list(&pips_path, cred, "Microsoft.Network/publicIPAddresses/read") {
+        let mut pip_map = HashMap::new();
+        match pips_res {
             Ok(pips) => {
                 for pip in pips {
                     if let Some(id) = pip["id"].as_str().map(|s| s.trim().to_ascii_lowercase()) {
@@ -472,8 +481,22 @@ impl CloudDriver for AzureDriver {
             "/subscriptions/{}/providers/Microsoft.Compute/virtualMachines?api-version={}&statusOnly=true",
             sub, AZURE_COMPUTE_API_VERSION
         );
-        let vms = self.fetch_arm_list(&vm_path, cred, "Microsoft.Compute/virtualMachines/read")?;
-        let (nic_map, pip_map) = self.fetch_network_maps(&sub, cred)?;
+        let (vms_res, net_res) = std::thread::scope(|s| {
+            let vms_h = s.spawn(|| {
+                self.fetch_arm_list(&vm_path, cred, "Microsoft.Compute/virtualMachines/read")
+            });
+            let net_h = s.spawn(|| self.fetch_network_maps(&sub, cred));
+            (
+                vms_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure VM 线程异常".into()))),
+                net_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure 网络映射线程异常".into()))),
+            )
+        });
+        let vms = vms_res?;
+        let (nic_map, pip_map) = net_res?;
 
         for vm in &vms {
             let loc = normalize_azure_location(vm["location"].as_str().unwrap_or(""));
@@ -506,9 +529,22 @@ impl CloudDriver for AzureDriver {
             "/subscriptions/{}/providers/Microsoft.Compute/virtualMachines?api-version={}&statusOnly=true",
             sub, AZURE_COMPUTE_API_VERSION
         );
-        let vms = self.fetch_arm_list(&vm_path, cred, "Microsoft.Compute/virtualMachines/read")?;
-
-        let (nic_map, pip_map) = self.fetch_network_maps(&sub, cred)?;
+        let (vms_res, net_res) = std::thread::scope(|s| {
+            let vms_h = s.spawn(|| {
+                self.fetch_arm_list(&vm_path, cred, "Microsoft.Compute/virtualMachines/read")
+            });
+            let net_h = s.spawn(|| self.fetch_network_maps(&sub, cred));
+            (
+                vms_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure VM 线程异常".into()))),
+                net_h
+                    .join()
+                    .unwrap_or_else(|_| Err(CloudError::Network("Azure 网络映射线程异常".into()))),
+            )
+        });
+        let vms = vms_res?;
+        let (nic_map, pip_map) = net_res?;
         let mut instances = Vec::new();
 
         for vm in &vms {

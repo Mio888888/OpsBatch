@@ -19,7 +19,7 @@ use super::page::{CloudPage, CloudPageEvent};
 use super::store::{CloudStore, CloudTab, EnrolledFilter, InstanceGroup};
 use super::ui::{self, Tone};
 use super::{
-    charge_type_label, format_expire_short, is_expiring_within_7_days, is_running_status,
+    charge_type_label, format_expire_short, is_expiring_within_7_days_from, is_running_status,
     is_stopped_status, kind_label, provider_label, status_label,
 };
 
@@ -123,11 +123,8 @@ impl CloudPage {
         let ui = crate::theme::ui(cx);
         let palette = ui::palette(cx);
         let store = self.store.read(cx);
-        let selected_instances = store.selected_visible_instances(group);
-        let selected_active: Vec<CloudInstance> =
-            selected_instances.into_iter().filter(|i| !i.gone).collect();
-        let selected_count = selected_active.len();
-        let all_ro = store.all_selected_visible_read_only(group);
+        let (selected_count, all_ro, non_batch_kind_list) =
+            store.selected_visible_active_summary(group);
         let busy_action = store.busy_action;
         let has_filters = !store.query.trim().is_empty()
             || store.region_filter.is_some()
@@ -135,23 +132,14 @@ impl CloudPage {
             || store.env_filter.is_some()
             || store.enrolled_filter != EnrolledFilter::All
             || store.expiring_only;
-        let visible_count = store.filtered_instances(group).len();
+        let visible_count = store.filtered_instance_count(group);
 
         let action_disabled = selected_count == 0 || all_ro || busy_action;
         let ro_tip = all_ro.then(|| t!("cloud.action.readOnlyDisabledTip"));
-        let non_batch_providers: Vec<String> = if selected_count > 1 {
-            ProviderKind::ALL
-                .iter()
-                .copied()
-                .filter(|p| {
-                    !p.capabilities().batch_action
-                        && selected_active.iter().any(|inst| inst.provider == *p)
-                })
-                .map(provider_label)
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let non_batch_providers: Vec<String> = non_batch_kind_list
+            .into_iter()
+            .map(provider_label)
+            .collect();
 
         // 选中实例时叠加柔和主题底色与边框，增强上下文操作提示
         let batch_bg = if selected_count > 0 {
@@ -283,12 +271,16 @@ impl CloudPage {
                                         t!("cloud.action.enrollToAssets")
                                     })
                                     .disabled(selected_count == 0)
-                                    .on_click({
-                                        let targets = selected_active.clone();
-                                        cx.listener(move |this, _, window, cx| {
-                                            this.open_enroll_dialog(targets.clone(), window, cx);
-                                        })
-                                    }),
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let targets: Vec<CloudInstance> = this
+                                            .store
+                                            .read(cx)
+                                            .selected_visible_instances(group)
+                                            .into_iter()
+                                            .filter(|i| !i.gone)
+                                            .collect();
+                                        this.open_enroll_dialog(targets, window, cx);
+                                    })),
                             )
                             .child(vertical_divider(palette.border_strong, 18.))
                             .child(
@@ -302,17 +294,21 @@ impl CloudPage {
                                             .label(t!("cloud.action.start"))
                                             .disabled(action_disabled)
                                             .when_some(ro_tip.clone(), |b, tip| b.tooltip(tip))
-                                            .on_click({
-                                                let targets = selected_active.clone();
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.request_instance_action(
-                                                        targets.clone(),
-                                                        InstanceAction::Start,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                            }),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let targets: Vec<CloudInstance> = this
+                                                    .store
+                                                    .read(cx)
+                                                    .selected_visible_instances(group)
+                                                    .into_iter()
+                                                    .filter(|i| !i.gone)
+                                                    .collect();
+                                                this.request_instance_action(
+                                                    targets,
+                                                    InstanceAction::Start,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                     .child(
                                         Button::new("cloud-batch-stop")
@@ -321,17 +317,21 @@ impl CloudPage {
                                             .label(t!("cloud.action.stop"))
                                             .disabled(action_disabled)
                                             .when_some(ro_tip.clone(), |b, tip| b.tooltip(tip))
-                                            .on_click({
-                                                let targets = selected_active.clone();
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.request_instance_action(
-                                                        targets.clone(),
-                                                        InstanceAction::Stop,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                            }),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let targets: Vec<CloudInstance> = this
+                                                    .store
+                                                    .read(cx)
+                                                    .selected_visible_instances(group)
+                                                    .into_iter()
+                                                    .filter(|i| !i.gone)
+                                                    .collect();
+                                                this.request_instance_action(
+                                                    targets,
+                                                    InstanceAction::Stop,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     )
                                     .child(
                                         Button::new("cloud-batch-reboot")
@@ -340,17 +340,21 @@ impl CloudPage {
                                             .label(t!("cloud.action.reboot"))
                                             .disabled(action_disabled)
                                             .when_some(ro_tip, |b, tip| b.tooltip(tip))
-                                            .on_click({
-                                                let targets = selected_active.clone();
-                                                cx.listener(move |this, _, window, cx| {
-                                                    this.request_instance_action(
-                                                        targets.clone(),
-                                                        InstanceAction::Reboot,
-                                                        window,
-                                                        cx,
-                                                    );
-                                                })
-                                            }),
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                let targets: Vec<CloudInstance> = this
+                                                    .store
+                                                    .read(cx)
+                                                    .selected_visible_instances(group)
+                                                    .into_iter()
+                                                    .filter(|i| !i.gone)
+                                                    .collect();
+                                                this.request_instance_action(
+                                                    targets,
+                                                    InstanceAction::Reboot,
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
                                     ),
                             )
                             .child(vertical_divider(palette.border_strong, 18.))
@@ -469,21 +473,23 @@ impl CloudPage {
     }
 
     /// 渲染单条云实例（或轻量服务器）数据行。
+    #[allow(clippy::too_many_arguments)]
     fn render_instance_row(
         &self,
         idx: usize,
-        inst: &CloudInstance,
+        inst: std::sync::Arc<CloudInstance>,
         checked: bool,
         is_ro: bool,
         busy_action: bool,
+        now: chrono::DateTime<chrono::Utc>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let ui = crate::theme::ui(cx);
         let palette = ui::palette(cx);
-        let key = CloudStore::instance_key(inst);
+        let key = CloudStore::instance_key(&inst);
         let running = !inst.gone && is_running_status(&inst.status);
         let stopped = !inst.gone && is_stopped_status(&inst.status);
-        let expiring_soon = !inst.gone && is_expiring_within_7_days(&inst.expire_at);
+        let expiring_soon = !inst.gone && is_expiring_within_7_days_from(&inst.expire_at, now);
         let display_name = if inst.name.trim().is_empty() {
             inst.instance_id.clone()
         } else {
@@ -503,12 +509,12 @@ impl CloudPage {
         let linked_host = inst.linked_host_id.clone();
 
         let inst_for_connect = linked_host.clone();
-        let inst_for_enroll = inst.clone();
-        let inst_for_metrics = inst.clone();
-        let inst_for_start = inst.clone();
-        let inst_for_stop = inst.clone();
-        let inst_for_reboot = inst.clone();
-        let inst_for_copy = inst.clone();
+        let inst_for_enroll = std::sync::Arc::clone(&inst);
+        let inst_for_metrics = std::sync::Arc::clone(&inst);
+        let inst_for_start = std::sync::Arc::clone(&inst);
+        let inst_for_stop = std::sync::Arc::clone(&inst);
+        let inst_for_reboot = std::sync::Arc::clone(&inst);
+        let inst_for_copy = std::sync::Arc::clone(&inst);
         let supports_metrics = inst.provider.capabilities().metrics;
         let key_toggle = key.clone();
         let ro_tip = is_ro.then(|| t!("cloud.action.readOnlyDisabledTip"));
@@ -782,7 +788,7 @@ impl CloudPage {
                                 .disabled(inst.gone)
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     this.open_enroll_dialog(
-                                        vec![inst_for_enroll.clone()],
+                                        vec![(*inst_for_enroll).clone()],
                                         window,
                                         cx,
                                     );
@@ -804,7 +810,7 @@ impl CloudPage {
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     MetricsDialog::open(
                                         this.store.clone(),
-                                        inst_for_metrics.clone(),
+                                        (*inst_for_metrics).clone(),
                                         window,
                                         cx,
                                     );
@@ -821,7 +827,7 @@ impl CloudPage {
                             .disabled(is_ro || inst.gone || running || busy_action)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_instance_action(
-                                    vec![inst_for_start.clone()],
+                                    vec![(*inst_for_start).clone()],
                                     InstanceAction::Start,
                                     window,
                                     cx,
@@ -837,7 +843,7 @@ impl CloudPage {
                             .disabled(is_ro || inst.gone || stopped || busy_action)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_instance_action(
-                                    vec![inst_for_stop.clone()],
+                                    vec![(*inst_for_stop).clone()],
                                     InstanceAction::Stop,
                                     window,
                                     cx,
@@ -853,7 +859,7 @@ impl CloudPage {
                             .disabled(is_ro || inst.gone || busy_action)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.request_instance_action(
-                                    vec![inst_for_reboot.clone()],
+                                    vec![(*inst_for_reboot).clone()],
                                     InstanceAction::Reboot,
                                     window,
                                     cx,
@@ -894,10 +900,10 @@ impl CloudPage {
             lw_unsupported_providers,
         ) = {
             let store = self.store.read(cx);
-            let visible: Vec<CloudInstance> = store
+            let visible: Vec<std::sync::Arc<CloudInstance>> = store
                 .filtered_instances(group)
                 .into_iter()
-                .cloned()
+                .map(|inst| std::sync::Arc::new(inst.clone()))
                 .collect();
             let all_selected = !visible.is_empty()
                 && visible
@@ -949,14 +955,15 @@ impl CloudPage {
             )
         };
 
+        let now = chrono::Utc::now();
         let rows: Vec<AnyElement> = visible
-            .iter()
+            .into_iter()
             .enumerate()
             .map(|(idx, inst)| {
-                let key = CloudStore::instance_key(inst);
+                let key = CloudStore::instance_key(&inst);
                 let checked = selected_keys.contains(&key);
                 let is_ro = ro_account_ids.contains(&inst.account_id);
-                self.render_instance_row(idx, inst, checked, is_ro, busy_action, cx)
+                self.render_instance_row(idx, inst, checked, is_ro, busy_action, now, cx)
             })
             .collect();
 

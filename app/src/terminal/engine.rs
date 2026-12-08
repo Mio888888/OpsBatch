@@ -1,8 +1,6 @@
 //! Terminal emulation without any UI dependency: an alacritty `Term` plus the byte parser, with the extras the
 //! views need (selection, search lines, full-buffer text, colour answers for programs that query the palette).
 
-use std::sync::Arc;
-
 use alacritty_terminal::event::{Event as TermEvent, EventListener, WindowSize};
 use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Line, Point, Side};
@@ -173,6 +171,8 @@ pub struct Engine {
     cols: usize,
     lines: usize,
     cell_px: (u16, u16),
+    /// 内容修订号：每次输出写入、尺寸变化或滚动上限调整时递增，供搜索命中缓存复用。
+    content_rev: u64,
 }
 
 impl Engine {
@@ -192,7 +192,12 @@ impl Engine {
             cols,
             lines,
             cell_px: (8, 16),
+            content_rev: 0,
         }
+    }
+
+    pub fn content_rev(&self) -> u64 {
+        self.content_rev
     }
 
     pub fn term(&self) -> &Term<Listener> {
@@ -220,11 +225,16 @@ impl Engine {
             scrolling_history: scrollback,
             ..Config::default()
         });
+        self.content_rev = self.content_rev.wrapping_add(1);
     }
 
     /// Feed PTY output and collect what the emulator wants to send back.
     pub fn feed(&mut self, bytes: &[u8]) -> EngineOutput {
+        if bytes.is_empty() {
+            return EngineOutput::default();
+        }
         self.parser.advance(&mut self.term, bytes);
+        self.content_rev = self.content_rev.wrapping_add(1);
         self.drain()
     }
 
@@ -268,6 +278,7 @@ impl Engine {
         self.cols = cols;
         self.lines = lines;
         self.term.resize(Size { cols, lines });
+        self.content_rev = self.content_rev.wrapping_add(1);
         true
     }
 
@@ -487,7 +498,17 @@ impl Engine {
 
     /// Select `len` characters starting at character `char_col` of absolute row `row` and scroll them into view.
     pub fn select_match(&mut self, rows: &[SearchRow], row: usize, char_col: usize, len: usize) {
-        let Some(r) = rows.iter().find(|r| r.row == row) else {
+        // `search_rows` 按 `row` 严格递增生成，优先 O(1) 偏移定位并在缺口场景回退二分查找。
+        let r = rows
+            .first()
+            .and_then(|first| row.checked_sub(first.row).and_then(|ix| rows.get(ix)))
+            .filter(|cand| cand.row == row)
+            .or_else(|| {
+                rows.binary_search_by_key(&row, |r| r.row)
+                    .ok()
+                    .map(|ix| &rows[ix])
+            });
+        let Some(r) = r else {
             return;
         };
         let (Some(&first), Some(&last)) = (
@@ -519,9 +540,6 @@ impl Engine {
         self.term.scroll_display(Scroll::Delta(wanted - offset));
     }
 }
-
-/// Shared handle type used when an engine is read from painting code.
-pub type SharedColors = Arc<TerminalColors>;
 
 #[cfg(test)]
 mod tests {

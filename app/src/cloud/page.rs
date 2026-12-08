@@ -28,8 +28,6 @@ use super::store::{
 };
 use super::{env_label, provider_label, CLOUD_ACCOUNTS_CHANGED_TOPIC, CLOUD_LINKS_CHANGED_TOPIC};
 
-pub use super::actions::ProdConfirmDialog;
-
 /// `CloudPage` 向 `Workbench` 发射的跨页面协同事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CloudPageEvent {

@@ -262,11 +262,7 @@ impl EditorWindow {
         let (ctx, host, p) = (crate::services::ctx(cx), self.host_id.clone(), path.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                use base64::Engine as _;
-                let b64 = ops_ssh::sftp::sftp_read_file(ctx, host, p, Some(MAX_FILE_BYTES)).await?;
-                base64::engine::general_purpose::STANDARD
-                    .decode(b64)
-                    .map_err(|e| e.to_string())
+                ops_ssh::sftp::sftp_read_file_bytes(ctx, host, p, Some(MAX_FILE_BYTES)).await
             })
             .await
             .and_then(|r| r);
@@ -486,15 +482,15 @@ impl EditorWindow {
         self.expanded.get(path).copied().unwrap_or(depth < 1)
     }
 
-    fn visible_rows(&self) -> Vec<(usize, TreeNode)> {
-        fn walk(
+    fn visible_rows(&self) -> Vec<(usize, &TreeNode)> {
+        fn walk<'a>(
             this: &EditorWindow,
-            node: &TreeNode,
+            node: &'a TreeNode,
             depth: usize,
-            out: &mut Vec<(usize, TreeNode)>,
+            out: &mut Vec<(usize, &'a TreeNode)>,
         ) {
             for child in &node.children {
-                out.push((depth, child.clone()));
+                out.push((depth, child));
                 if child.is_dir && this.is_expanded(depth, &child.path) {
                     walk(this, child, depth + 1, out);
                 }
@@ -514,7 +510,16 @@ impl EditorWindow {
     }
 
     fn tree_view(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let (border, sidebar, muted_foreground, list_active, list_hover) = {
+            let theme = cx.theme();
+            (
+                theme.border,
+                theme.sidebar,
+                theme.muted_foreground,
+                theme.list_active,
+                theme.list_hover,
+            )
+        };
         let rows = self.visible_rows();
         let title = if self.mode == EditorMode::Dir {
             base_name(&self.path)
@@ -528,8 +533,8 @@ impl EditorWindow {
             .flex_none()
             .h_full()
             .border_r_1()
-            .border_color(theme.border)
-            .bg(theme.sidebar)
+            .border_color(border)
+            .bg(sidebar)
             .child(
                 div()
                     .px_3()
@@ -537,21 +542,21 @@ impl EditorWindow {
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .border_b_1()
-                    .border_color(theme.border)
+                    .border_color(border)
                     .child(title),
             )
             .child(if self.tree_loading {
                 div()
                     .p_3()
                     .text_size(px(12.))
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_foreground)
                     .child(t!("editor.loadingTree"))
                     .into_any_element()
             } else if rows.is_empty() {
                 div()
                     .p_3()
                     .text_size(px(12.))
-                    .text_color(theme.muted_foreground)
+                    .text_color(muted_foreground)
                     .child(t!("editor.emptyDir"))
                     .into_any_element()
             } else {
@@ -575,8 +580,8 @@ impl EditorWindow {
                             .items_center()
                             .text_size(px(12.))
                             .cursor_pointer()
-                            .when(active, |d| d.bg(theme.list_active))
-                            .hover(|d| d.bg(theme.list_hover))
+                            .when(active, |d| d.bg(list_active))
+                            .hover(move |d| d.bg(list_hover))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if is_dir {
                                     this.toggle_dir(depth, &path, cx);
@@ -602,7 +607,17 @@ impl EditorWindow {
 
 impl Render for EditorWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let theme = cx.theme().clone();
+        let (muted_foreground, muted, background, foreground, warning, danger) = {
+            let theme = cx.theme();
+            (
+                theme.muted_foreground,
+                theme.muted,
+                theme.background,
+                theme.foreground,
+                theme.warning,
+                theme.danger,
+            )
+        };
         let dir = self.mode == EditorMode::Dir;
         let file_label = if dir {
             self.current_name.clone().unwrap_or_else(|| {
@@ -642,13 +657,13 @@ impl Render for EditorWindow {
                 .child(
                     div()
                         .text_size(px(12.))
-                        .text_color(theme.muted_foreground)
+                        .text_color(muted_foreground)
                         .child(label),
                 )
                 .children(
                     [px(320.), px(220.), px(400.), px(160.)]
                         .into_iter()
-                        .map(|w| div().h(px(10.)).w(w).rounded(px(3.)).bg(theme.muted)),
+                        .map(|w| div().h(px(10.)).w(w).rounded(px(3.)).bg(muted)),
                 )
                 .into_any_element()
         } else if let Some(editor) = &self.editor {
@@ -667,7 +682,7 @@ impl Render for EditorWindow {
                 .items_center()
                 .justify_center()
                 .text_size(px(13.))
-                .text_color(theme.muted_foreground)
+                .text_color(muted_foreground)
                 .child(t!("editor.selectFile"))
                 .into_any_element()
         } else {
@@ -678,8 +693,8 @@ impl Render for EditorWindow {
             .id("editor-window")
             .test_support()
             .size_full()
-            .bg(theme.background)
-            .text_color(theme.foreground)
+            .bg(background)
+            .text_color(foreground)
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, window, cx| {
                 let m = &ev.keystroke.modifiers;
                 if ev.keystroke.key == "s" && m.secondary() && !m.shift && !m.alt {
@@ -705,7 +720,7 @@ impl Render for EditorWindow {
                                             .test_support()
                                             .size(px(7.))
                                             .rounded_full()
-                                            .bg(theme.warning),
+                                            .bg(warning),
                                     )
                                 })
                                 .child(
@@ -721,14 +736,14 @@ impl Render for EditorWindow {
                                 .min_w_0()
                                 .truncate()
                                 .text_size(px(11.))
-                                .text_color(theme.muted_foreground)
+                                .text_color(muted_foreground)
                                 .child(path_label),
                         )
                         .when(self.saving, |d| {
                             d.child(
                                 div()
                                     .text_size(px(11.))
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(muted_foreground)
                                     .child(t!("editor.saving")),
                             )
                         })
@@ -759,11 +774,8 @@ impl Render for EditorWindow {
                         .px_3()
                         .py_1()
                         .text_size(px(12.))
-                        .bg(Hsla {
-                            a: 0.15,
-                            ..theme.danger
-                        })
-                        .text_color(theme.danger)
+                        .bg(Hsla { a: 0.15, ..danger })
+                        .text_color(danger)
                         .child(e),
                 )
             })

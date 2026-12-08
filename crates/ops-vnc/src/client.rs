@@ -1230,15 +1230,16 @@ impl<R: AsyncRead + Unpin> RfbReader<R> {
                 bail!("ZRLE decompressed payload exceeds limit");
             }
             let step = (max_out + 1 - out_before).min(64 * 1024);
-            self.zrle_out.resize(out_before + step, 0);
-            let before_total_out = self.zrle.total_out();
-            let decomp_res = self.zrle.decompress(
+            let avail = self.zrle_out.capacity() - out_before;
+            if avail < step {
+                self.zrle_out.reserve(step);
+            }
+            let decomp_res = self.zrle.decompress_vec(
                 &self.zrle_comp[consumed..],
-                &mut self.zrle_out[out_before..],
+                &mut self.zrle_out,
                 FlushDecompress::Sync,
             );
-            let written = (self.zrle.total_out() - before_total_out) as usize;
-            self.zrle_out.truncate(out_before + written);
+            let written = self.zrle_out.len() - out_before;
             if let Err(e) = decomp_res {
                 self.zrle_out.clear();
                 bail!("zlib: {e}");

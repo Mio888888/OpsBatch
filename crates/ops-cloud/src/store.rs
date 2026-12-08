@@ -230,10 +230,7 @@ pub(crate) fn validate_auth_fields_for_input(
     Ok(())
 }
 
-fn map_account_row(
-    row: &rusqlite::Row<'_>,
-    vault_unlocked: bool,
-) -> rusqlite::Result<CloudAccount> {
+fn map_account_row(row: &rusqlite::Row<'_>, check_secret: bool) -> rusqlite::Result<CloudAccount> {
     let id: String = row.get(0)?;
     let provider_str: String = row.get(1)?;
     let provider = ProviderKind::parse(&provider_str).unwrap_or(ProviderKind::Aliyun);
@@ -247,7 +244,7 @@ fn map_account_row(
         .unwrap_or_else(|_| serde_json::Value::Object(Default::default()));
     let regions: Vec<String> = serde_json::from_str(&regions_raw).unwrap_or_default();
     let has_secret =
-        vault_unlocked && ops_core::keychain::get_api_key(&cloud_account_secret_key(&id)).is_ok();
+        check_secret && ops_core::keychain::has_api_key(&cloud_account_secret_key(&id));
 
     Ok(CloudAccount {
         id,
@@ -294,22 +291,29 @@ pub fn list_accounts(db: &Database) -> Result<Vec<CloudAccount>, CloudError> {
 
 /// 根据 ID 获取单个云账号信息（不含明文 Secret）。
 pub fn get_account(db: &Database, id: &str) -> Result<CloudAccount, CloudError> {
+    get_account_with_secret_probe(db, id, ops_core::keychain::is_local_vault_unlocked())
+}
+
+fn get_account_with_secret_probe(
+    db: &Database,
+    id: &str,
+    check_secret: bool,
+) -> Result<CloudAccount, CloudError> {
     let conn = db
         .pool
         .get()
         .map_err(|e| CloudError::Storage(e.to_string()))?;
-    let vault_unlocked = ops_core::keychain::is_local_vault_unlocked();
     let sql = format!(
         "SELECT {} FROM cloud_accounts WHERE id = ?1",
         ACCOUNT_SELECT_COLUMNS
     );
-    conn.query_row(&sql, params![id], |row| {
-        map_account_row(row, vault_unlocked)
-    })
-    .map_err(|e| match e {
-        rusqlite::Error::QueryReturnedNoRows => CloudError::Storage(format!("未找到云账号 {}", id)),
-        other => CloudError::Storage(other.to_string()),
-    })
+    conn.query_row(&sql, params![id], |row| map_account_row(row, check_secret))
+        .map_err(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => {
+                CloudError::Storage(format!("未找到云账号 {}", id))
+            }
+            other => CloudError::Storage(other.to_string()),
+        })
 }
 
 /// 解析指定账号的完整驱动凭证（含 Keychain 中的明文 Secret）。
@@ -322,7 +326,8 @@ pub(crate) fn get_account_credential_with_vault(
     id: &str,
     vault_unlocked: bool,
 ) -> Result<AccountCredential, CloudError> {
-    let account = get_account(db, id)?;
+    // 跳过冗余 has_api_key 索引探测，直接读取账号信息并在校验解锁态后单次解密凭证。
+    let account = get_account_with_secret_probe(db, id, false)?;
     ensure_vault_unlocked(vault_unlocked)?;
     let key = cloud_account_secret_key(id);
     let secret = ops_core::keychain::get_api_key(&key).map_err(|err| {
@@ -519,9 +524,17 @@ pub(crate) fn update_account_with_vault(
         );
     }
     drop(conn);
-    crate::signer::gcp::clear_token_cache();
-    crate::signer::azure::clear_token_cache();
+    clear_provider_caches(existing.provider);
     get_account(db, id)
+}
+
+fn clear_provider_caches(provider: ProviderKind) {
+    match provider {
+        ProviderKind::Gcp => crate::signer::gcp::clear_token_cache(),
+        ProviderKind::Azure => crate::signer::azure::clear_token_cache(),
+        ProviderKind::Huawei => crate::providers::huawei::clear_project_cache(),
+        _ => {}
+    }
 }
 
 /// 删除云账号，并同步清理 Keychain 密钥（关联缓存实例与纳管链路通过外键级联删除）。
@@ -535,8 +548,15 @@ pub fn delete_account(db: &Database, id: &str) -> Result<(), CloudError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| CloudError::Storage(e.to_string()))?;
-    tx.execute("DELETE FROM cloud_accounts WHERE id = ?1", params![id])
-        .map_err(|e| CloudError::Storage(e.to_string()))?;
+    let deleted_provider: Option<String> = match tx.query_row(
+        "DELETE FROM cloud_accounts WHERE id = ?1 RETURNING provider",
+        params![id],
+        |row| row.get(0),
+    ) {
+        Ok(provider) => Some(provider),
+        Err(rusqlite::Error::QueryReturnedNoRows) => None,
+        Err(err) => return Err(CloudError::Storage(err.to_string())),
+    };
     if let Err(err) = ops_core::keychain::delete_api_key(&secret_key) {
         return Err(if ops_core::keychain::is_locked_error_message(&err) {
             CloudError::VaultLocked
@@ -546,8 +566,12 @@ pub fn delete_account(db: &Database, id: &str) -> Result<(), CloudError> {
     }
     tx.commit()
         .map_err(|e| CloudError::Storage(e.to_string()))?;
-    crate::signer::gcp::clear_token_cache();
-    crate::signer::azure::clear_token_cache();
+    if let Some(provider) = deleted_provider
+        .as_deref()
+        .and_then(|s| ProviderKind::parse(s).ok())
+    {
+        clear_provider_caches(provider);
+    }
     Ok(())
 }
 
@@ -827,34 +851,36 @@ pub fn upsert_instances_and_reconcile(
         }
     }
 
-    // 对本次成功同步的每一个区域，将其中未再出现的实例标记为 gone = 1
+    // 对本次成功同步的每一个区域，将其中未再出现的实例标记为 gone = 1（循环外预编译语句复用）
     let mut marked_gone = 0usize;
-    for (region, active_ids) in &seen_by_region {
-        let existing_ids: Vec<String> = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT instance_id FROM cloud_instances
-                     WHERE account_id = ?1 AND region = ?2 AND gone = 0",
-                )
-                .map_err(|e| CloudError::Storage(e.to_string()))?;
-            let rows = stmt
+    {
+        let mut select_existing_stmt = tx
+            .prepare(
+                "SELECT instance_id FROM cloud_instances
+                 WHERE account_id = ?1 AND region = ?2 AND gone = 0",
+            )
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        let mut mark_gone_stmt = tx
+            .prepare(
+                "UPDATE cloud_instances SET gone = 1
+                 WHERE account_id = ?1 AND region = ?2 AND instance_id = ?3 AND gone = 0",
+            )
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+
+        for (region, active_ids) in &seen_by_region {
+            let existing_ids: Vec<String> = select_existing_stmt
                 .query_map(params![account_id, *region], |r| r.get(0))
                 .map_err(|e| CloudError::Storage(e.to_string()))?
                 .collect::<Result<Vec<String>, _>>()
                 .map_err(|e| CloudError::Storage(e.to_string()))?;
-            rows
-        };
 
-        for existing_id in existing_ids {
-            if !active_ids.contains(existing_id.as_str()) {
-                let updated = tx
-                    .execute(
-                        "UPDATE cloud_instances SET gone = 1
-                         WHERE account_id = ?1 AND region = ?2 AND instance_id = ?3 AND gone = 0",
-                        params![account_id, *region, existing_id],
-                    )
-                    .map_err(|e| CloudError::Storage(e.to_string()))?;
-                marked_gone += updated;
+            for existing_id in existing_ids {
+                if !active_ids.contains(existing_id.as_str()) {
+                    let updated = mark_gone_stmt
+                        .execute(params![account_id, *region, existing_id])
+                        .map_err(|e| CloudError::Storage(e.to_string()))?;
+                    marked_gone += updated;
+                }
             }
         }
     }
@@ -898,34 +924,39 @@ pub fn upsert_instances_and_reconcile(
     };
 
     let mut updated_host_ips = 0usize;
-    for (host_id, host_ip, public_ip, private_ip, gone_flag, prefer_private, link_region) in
-        links_to_check
     {
-        if gone_flag == "1" || !seen_by_region.contains_key(link_region.as_str()) {
-            continue;
-        }
-        let effective_ip = if prefer_private {
-            if !private_ip.trim().is_empty() {
-                private_ip.trim()
-            } else if !public_ip.trim().is_empty() {
-                public_ip.trim()
-            } else {
-                ""
-            }
-        } else if !public_ip.trim().is_empty() {
-            public_ip.trim()
-        } else if !private_ip.trim().is_empty() {
-            private_ip.trim()
-        } else {
-            ""
-        };
-        if !effective_ip.is_empty() && effective_ip != host_ip.trim() {
-            tx.execute(
+        let mut update_host_ip_stmt = tx
+            .prepare(
                 "UPDATE hosts SET ip = ?1, updated_at = datetime('now','localtime') WHERE id = ?2",
-                params![effective_ip, host_id],
             )
             .map_err(|e| CloudError::Storage(e.to_string()))?;
-            updated_host_ips += 1;
+        for (host_id, host_ip, public_ip, private_ip, gone_flag, prefer_private, link_region) in
+            links_to_check
+        {
+            if gone_flag == "1" || !seen_by_region.contains_key(link_region.as_str()) {
+                continue;
+            }
+            let effective_ip = if prefer_private {
+                if !private_ip.trim().is_empty() {
+                    private_ip.trim()
+                } else if !public_ip.trim().is_empty() {
+                    public_ip.trim()
+                } else {
+                    ""
+                }
+            } else if !public_ip.trim().is_empty() {
+                public_ip.trim()
+            } else if !private_ip.trim().is_empty() {
+                private_ip.trim()
+            } else {
+                ""
+            };
+            if !effective_ip.is_empty() && effective_ip != host_ip.trim() {
+                update_host_ip_stmt
+                    .execute(params![effective_ip, host_id])
+                    .map_err(|e| CloudError::Storage(e.to_string()))?;
+                updated_host_ips += 1;
+            }
         }
     }
 
@@ -933,6 +964,68 @@ pub fn upsert_instances_and_reconcile(
         .map_err(|e| CloudError::Storage(e.to_string()))?;
 
     Ok((marked_gone, updated_host_ips))
+}
+
+const CLOUD_INSTANCE_SELECT_FROM: &str = "SELECT
+    ci.account_id,
+    ca.provider,
+    ca.name,
+    ca.env,
+    ci.region,
+    ci.instance_id,
+    ci.kind,
+    ci.name,
+    ci.public_ip,
+    ci.private_ip,
+    ci.os,
+    ci.status,
+    ci.instance_type,
+    ci.zone,
+    ci.charge_type,
+    ci.expire_at,
+    ci.tags,
+    ci.gone,
+    ci.synced_at,
+    (
+        SELECT l.host_id
+        FROM cloud_host_links l
+        WHERE l.account_id = ci.account_id
+          AND l.region = ci.region
+          AND l.instance_id = ci.instance_id
+        LIMIT 1
+    ) AS linked_host_id
+ FROM cloud_instances ci
+ JOIN cloud_accounts ca ON ca.id = ci.account_id";
+
+fn map_cloud_instance_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CloudInstance> {
+    let provider_str: String = row.get(1)?;
+    let kind_str: String = row.get(6)?;
+    let tags_raw: String = row
+        .get::<_, Option<String>>(16)?
+        .unwrap_or_else(|| "{}".into());
+    let tags: BTreeMap<String, String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+    Ok(CloudInstance {
+        account_id: row.get(0)?,
+        provider: ProviderKind::parse(&provider_str).unwrap_or(ProviderKind::Aliyun),
+        account_name: row.get(2)?,
+        env: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        region: row.get(4)?,
+        instance_id: row.get(5)?,
+        kind: InstanceKind::parse(&kind_str).unwrap_or(InstanceKind::Vm),
+        name: row.get(7)?,
+        public_ip: row.get(8)?,
+        private_ip: row.get(9)?,
+        os: row.get(10)?,
+        status: row.get(11)?,
+        instance_type: row.get(12)?,
+        zone: row.get(13)?,
+        charge_type: row.get(14)?,
+        expire_at: row.get(15)?,
+        tags,
+        gone: row.get::<_, i64>(17)? != 0,
+        synced_at: row.get(18)?,
+        linked_host_id: row.get(19)?,
+    })
 }
 
 /// 按筛选条件查询缓存中的云实例列表（关联账号元数据与已纳管 `linked_host_id`）。
@@ -944,39 +1037,7 @@ pub fn list_cached_instances(
         .pool
         .get()
         .map_err(|e| CloudError::Storage(e.to_string()))?;
-    let mut sql = String::from(
-        "SELECT
-            ci.account_id,
-            ca.provider,
-            ca.name,
-            ca.env,
-            ci.region,
-            ci.instance_id,
-            ci.kind,
-            ci.name,
-            ci.public_ip,
-            ci.private_ip,
-            ci.os,
-            ci.status,
-            ci.instance_type,
-            ci.zone,
-            ci.charge_type,
-            ci.expire_at,
-            ci.tags,
-            ci.gone,
-            ci.synced_at,
-            (
-                SELECT l.host_id
-                FROM cloud_host_links l
-                WHERE l.account_id = ci.account_id
-                  AND l.region = ci.region
-                  AND l.instance_id = ci.instance_id
-                LIMIT 1
-            ) AS linked_host_id
-         FROM cloud_instances ci
-         JOIN cloud_accounts ca ON ca.id = ci.account_id
-         WHERE 1 = 1",
-    );
+    let mut sql = format!("{} WHERE 1 = 1", CLOUD_INSTANCE_SELECT_FROM);
 
     let mut bind_values: Vec<String> = Vec::new();
     if let Some(ref account_id) = filter.account_id {
@@ -1025,37 +1086,10 @@ pub fn list_cached_instances(
         .prepare(&sql)
         .map_err(|e| CloudError::Storage(e.to_string()))?;
     let rows = stmt
-        .query_map(rusqlite::params_from_iter(bind_values.iter()), |row| {
-            let provider_str: String = row.get(1)?;
-            let kind_str: String = row.get(6)?;
-            let tags_raw: String = row
-                .get::<_, Option<String>>(16)?
-                .unwrap_or_else(|| "{}".into());
-            let tags: BTreeMap<String, String> =
-                serde_json::from_str(&tags_raw).unwrap_or_default();
-            Ok(CloudInstance {
-                account_id: row.get(0)?,
-                provider: ProviderKind::parse(&provider_str).unwrap_or(ProviderKind::Aliyun),
-                account_name: row.get(2)?,
-                env: row.get::<_, Option<String>>(3)?.unwrap_or_default(),
-                region: row.get(4)?,
-                instance_id: row.get(5)?,
-                kind: InstanceKind::parse(&kind_str).unwrap_or(InstanceKind::Vm),
-                name: row.get(7)?,
-                public_ip: row.get(8)?,
-                private_ip: row.get(9)?,
-                os: row.get(10)?,
-                status: row.get(11)?,
-                instance_type: row.get(12)?,
-                zone: row.get(13)?,
-                charge_type: row.get(14)?,
-                expire_at: row.get(15)?,
-                tags,
-                gone: row.get::<_, i64>(17)? != 0,
-                synced_at: row.get(18)?,
-                linked_host_id: row.get(19)?,
-            })
-        })
+        .query_map(
+            rusqlite::params_from_iter(bind_values.iter()),
+            map_cloud_instance_row,
+        )
         .map_err(|e| CloudError::Storage(e.to_string()))?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| CloudError::Storage(e.to_string()))?;
@@ -1902,7 +1936,26 @@ pub(crate) fn list_expiring_instances_at(
     within_days: i64,
     now_utc: chrono::DateTime<chrono::Utc>,
 ) -> Result<Vec<CloudInstance>, CloudError> {
-    let instances = list_cached_instances(db, &InstanceFilter::default())?;
+    // 仅从 SQLite 读取仍活跃且填有到期时间的实例行，避免拉取全量缓存实例后丢弃无到期字段的记录。
+    let instances: Vec<CloudInstance> = {
+        let conn = db
+            .pool
+            .get()
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        let sql = format!(
+            "{} WHERE ci.gone = 0 AND ci.expire_at IS NOT NULL AND TRIM(ci.expire_at) != ''",
+            CLOUD_INSTANCE_SELECT_FROM
+        );
+        let mut stmt = conn
+            .prepare(&sql)
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        let collected = stmt
+            .query_map([], map_cloud_instance_row)
+            .map_err(|e| CloudError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        collected
+    };
     let deadline = now_utc + chrono::Duration::days(within_days);
     let mut matched: Vec<(chrono::DateTime<chrono::Utc>, CloudInstance)> = instances
         .into_iter()

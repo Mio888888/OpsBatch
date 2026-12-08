@@ -55,6 +55,46 @@ pub fn validate_pattern(pattern: &str) -> Result<(), String> {
         .map_err(|e| e.to_string())
 }
 
+const MAX_COMPILED_REGEX_CACHE: usize = 128;
+
+fn cached_fancy_regex(pattern: &str) -> Option<std::sync::Arc<fancy_regex::Regex>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<String, Option<std::sync::Arc<fancy_regex::Regex>>>,
+        >,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.get(pattern) {
+        return hit.clone();
+    }
+    if guard.len() >= MAX_COMPILED_REGEX_CACHE {
+        guard.clear();
+    }
+    let compiled = fancy_regex::Regex::new(pattern)
+        .ok()
+        .map(std::sync::Arc::new);
+    guard.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
+fn cached_std_regex(pattern: &str) -> Option<regex::Regex> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<regex::Regex>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = guard.get(pattern) {
+        return hit.clone();
+    }
+    if guard.len() >= MAX_COMPILED_REGEX_CACHE {
+        guard.clear();
+    }
+    let compiled = regex::Regex::new(pattern).ok();
+    guard.insert(pattern.to_string(), compiled.clone());
+    compiled
+}
+
 /// The first blocklist pattern that matches `command` (case-insensitively: `Remove-Item` and `remove-item` are the
 /// same PowerShell command). Invalid and empty patterns never match.
 pub fn blocklist_match<'a>(patterns: &'a [String], command: &str) -> Option<&'a str> {
@@ -62,8 +102,8 @@ pub fn blocklist_match<'a>(patterns: &'a [String], command: &str) -> Option<&'a 
         .iter()
         .filter(|p| !p.trim().is_empty())
         .find(|p| {
-            fancy_regex::Regex::new(&format!("(?i){p}"))
-                .ok()
+            let compiled = format!("(?i){p}");
+            cached_fancy_regex(&compiled)
                 .and_then(|re| re.is_match(command).ok())
                 .unwrap_or(false)
         })
@@ -237,8 +277,8 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
         if let Some(last) = pattern.rfind('/').filter(|i| *i > 0) {
             let (body, flags) = (&pattern[1..last], &pattern[last + 1..]);
             let prefix = if flags.contains('i') { "(?i)" } else { "" };
-            return fancy_regex::Regex::new(&format!("{prefix}{body}"))
-                .ok()
+            let compiled = format!("{prefix}{body}");
+            return cached_fancy_regex(&compiled)
                 .and_then(|re| re.is_match(value).ok())
                 .unwrap_or(false);
         }
@@ -261,9 +301,8 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     if let Some(head) = escaped.strip_suffix(" .*") {
         escaped = format!("{head}( .*)?");
     }
-    regex::Regex::new(&format!("(?s)^{escaped}$"))
-        .map(|re| re.is_match(value))
-        .unwrap_or(false)
+    let compiled = format!("(?s)^{escaped}$");
+    cached_std_regex(&compiled).is_some_and(|re| re.is_match(value))
 }
 
 /// Splits a shell line on `&&`, `||`, `;`, `|` and newlines outside quotes; `cd`-like segments are dropped

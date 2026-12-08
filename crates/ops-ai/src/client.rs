@@ -1,4 +1,4 @@
-use futures_util::StreamExt;
+use futures::StreamExt;
 use ops_core::db::Database;
 use ops_core::security::SECRET_PLACEHOLDER;
 use rusqlite::params;
@@ -731,10 +731,46 @@ fn contains_bidi_control(text: &str) -> bool {
     })
 }
 
+/// 获取进程级共享异步 HTTP 客户端（按 `skip_tls_verify` 区分连接池，复用 TCP 与 TLS 会话）。
+pub(crate) fn shared_async_client(
+    skip_tls_verify: bool,
+) -> Result<&'static reqwest::Client, String> {
+    static NORMAL: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    static INSECURE: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let slot = if skip_tls_verify { &INSECURE } else { &NORMAL };
+    slot.get_or_init(|| {
+        reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .danger_accept_invalid_certs(skip_tls_verify)
+            .build()
+            .map_err(|e| format!("初始化请求失败: {}", e))
+    })
+    .as_ref()
+    .map_err(|e| e.clone())
+}
+
 fn regex_matches(pattern: &str, command: &str) -> bool {
-    regex::Regex::new(pattern)
-        .map(|re| re.is_match(command))
-        .unwrap_or(false)
+    const MAX_CACHED_REGEX: usize = 128;
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, Option<regex::Regex>>>,
+    > = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let compiled = {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.get(pattern) {
+            cached.clone()
+        } else {
+            if guard.len() >= MAX_CACHED_REGEX {
+                guard.clear();
+            }
+            let re = regex::Regex::new(pattern).ok();
+            guard.insert(pattern.to_string(), re.clone());
+            re
+        }
+    };
+    compiled.is_some_and(|re| re.is_match(command))
 }
 
 fn load_enabled_danger_patterns(db: &Database) -> Result<Vec<String>, String> {
@@ -875,7 +911,7 @@ pub fn ai_validate_command_plan(raw_plan: String) -> Result<ValidatedCommandPlan
 // Internal synchronous chat helper (used by both Tauri command and other commands)
 // ---------------------------------------------------------------------------
 
-fn send_chat_request(
+async fn send_chat_request(
     config: &AiConfig,
     request: &ChatRequest,
     opts: &crate::prefs::RequestOptions,
@@ -899,13 +935,10 @@ fn send_chat_request(
         opts,
     );
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
-        .danger_accept_invalid_certs(opts.skip_tls_verify)
-        .build()
-        .map_err(|e| format!("初始化请求失败: {}", e))?;
+    let client = shared_async_client(opts.skip_tls_verify)?;
     let mut builder = client
         .post(&url)
+        .timeout(std::time::Duration::from_secs(AI_REQUEST_TIMEOUT_SECS))
         .header("Content-Type", "application/json")
         .json(&body);
     if let Some(auth) = auth_header_value(config) {
@@ -914,15 +947,21 @@ fn send_chat_request(
     for (name, value) in &opts.headers {
         builder = builder.header(name.as_str(), value.as_str());
     }
-    let resp = builder.send().map_err(|e| format!("请求失败: {}", e))?;
+    let resp = builder
+        .send()
+        .await
+        .map_err(|e| format!("请求失败: {}", e))?;
 
     if !resp.status().is_success() {
         let status = resp.status();
-        let text = resp.text().unwrap_or_default();
+        let text = resp.text().await.unwrap_or_default();
         return Err(format_api_error(status, text));
     }
 
-    let resp_json: serde_json::Value = resp.json().map_err(|e| format!("解析响应失败: {}", e))?;
+    let resp_json: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("解析响应失败: {}", e))?;
 
     let content = resp_json["choices"][0]["message"]["content"]
         .as_str()
@@ -939,7 +978,7 @@ fn send_chat_request(
 }
 
 // ---------------------------------------------------------------------------
-// Non-blocking Tauri command (runs HTTP on a plain thread to avoid blocking IPC)
+// Async chat command (uses shared reqwest::Client connection pool)
 // ---------------------------------------------------------------------------
 
 pub async fn ai_chat(db: &Database, request: ChatRequest) -> Result<ChatResponse, String> {
@@ -954,9 +993,7 @@ pub async fn ai_chat(db: &Database, request: ChatRequest) -> Result<ChatResponse
         }
     }
     let opts = crate::prefs::request_options(db);
-    let mut response = std::thread::spawn(move || send_chat_request(&config, &request, &opts))
-        .join()
-        .map_err(|e| format!("AI 请求线程异常: {:?}", e))??;
+    let mut response = send_chat_request(&config, &request, &opts).await?;
     if let Some(r) = &redactor {
         response.content = r.restore(&response.content);
     }
@@ -1135,12 +1172,8 @@ pub async fn ai_chat_stream(
 
     let idle_timeout = limits.response_idle_timeout.max(1) as u64;
     let idle_dur = std::time::Duration::from_secs(idle_timeout);
-    // 流式请求不设整请求总超时，而是使用建连超时 + 首包/分片空闲超时，避免长回复被误中断。
-    let client = reqwest::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(idle_timeout.min(30)))
-        .danger_accept_invalid_certs(opts.skip_tls_verify)
-        .build()
-        .map_err(|e| format!("初始化请求失败: {}", e))?;
+    // 流式请求不设整请求总超时，而是复用共享客户端并在外层用首包/分片空闲超时，避免长回复被误中断。
+    let client = shared_async_client(opts.skip_tls_verify)?;
     let mut builder = client
         .post(&url)
         .header("Content-Type", "application/json")
@@ -1558,133 +1591,6 @@ pub async fn ai_delete_conversation(db: &Database, conversation_id: String) -> R
 }
 
 // ---------------------------------------------------------------------------
-// Legacy convenience commands
-// ---------------------------------------------------------------------------
-
-pub fn ai_generate_script(
-    db: &Database,
-    description: String,
-    language: String,
-) -> Result<String, String> {
-    let prompt = format!(
-        "根据以下需求生成一个{}脚本。只输出脚本代码，不要解释。\n\n需求: {}\n\n请生成完整可运行的脚本，包含参数处理和错误处理。",
-        language, description
-    );
-
-    let config = load_ai_config(db)?;
-    let opts = crate::prefs::request_options(db);
-    let result = send_chat_request(
-        &config,
-        &ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: prompt,
-                images: None,
-            }],
-            model: None,
-            temperature: Some(0.7),
-            max_tokens: Some(2048),
-        },
-        &opts,
-    )?;
-
-    Ok(result.content)
-}
-
-pub fn ai_analyze_results(
-    db: &Database,
-    command: String,
-    results_json: String,
-) -> Result<String, String> {
-    let prompt = format!(
-        "分析以下批量执行结果，提炼异常信息和处理建议。\n\n执行的命令: {}\n\n执行结果:\n{}\n\n请给出：\n1. 结果摘要\n2. 异常主机和异常信息\n3. 处理建议",
-        command, results_json
-    );
-
-    let config = load_ai_config(db)?;
-    let opts = crate::prefs::request_options(db);
-    let result = send_chat_request(
-        &config,
-        &ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: prompt,
-                images: None,
-            }],
-            model: None,
-            temperature: Some(0.5),
-            max_tokens: Some(1024),
-        },
-        &opts,
-    )?;
-
-    Ok(result.content)
-}
-
-pub fn ai_diagnose_error(
-    db: &Database,
-    command: String,
-    error_output: String,
-) -> Result<String, String> {
-    let prompt = format!(
-        "诊断以下命令执行失败的原因，并给出排查方向。\n\n命令: {}\n\n错误输出:\n{}\n\n请给出：\n1. 失败原因分析\n2. 排查步骤\n3. 可能的解决方案",
-        command, error_output
-    );
-
-    let config = load_ai_config(db)?;
-    let opts = crate::prefs::request_options(db);
-    let result = send_chat_request(
-        &config,
-        &ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: prompt,
-                images: None,
-            }],
-            model: None,
-            temperature: Some(0.5),
-            max_tokens: Some(1024),
-        },
-        &opts,
-    )?;
-
-    Ok(result.content)
-}
-
-pub fn ai_risk_assessment(db: &Database, command: String) -> Result<String, String> {
-    let prompt = format!(
-        "评估以下命令的风险等级和影响。
-
-命令: {}
-
-请给出：
-1. 风险等级（低/中/高/严重）
-2. 可能的影响
-3. 安全建议",
-        command
-    );
-
-    let config = load_ai_config(db)?;
-    let opts = crate::prefs::request_options(db);
-    let result = send_chat_request(
-        &config,
-        &ChatRequest {
-            messages: vec![ChatMessage {
-                role: "user".into(),
-                content: prompt,
-                images: None,
-            }],
-            model: None,
-            temperature: Some(0.3),
-            max_tokens: Some(512),
-        },
-        &opts,
-    )?;
-
-    Ok(result.content)
-}
-
-// ---------------------------------------------------------------------------
 // Fetch available models from provider
 // ---------------------------------------------------------------------------
 
@@ -1712,13 +1618,12 @@ pub async fn ai_list_models(
     let key = api_key.as_deref().unwrap_or(&config.api_key);
 
     let opts = crate::prefs::request_options(db);
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(15))
-        .danger_accept_invalid_certs(opts.skip_tls_verify)
-        .build()
-        .map_err(|e| format!("初始化请求失败: {}", e))?;
+    let client = shared_async_client(opts.skip_tls_verify)?;
 
-    let mut builder = client.get(&url).header("Content-Type", "application/json");
+    let mut builder = client
+        .get(&url)
+        .timeout(std::time::Duration::from_secs(15))
+        .header("Content-Type", "application/json");
 
     if effective_provider != "ollama" && !key.trim().is_empty() && !key.contains("****") {
         builder = builder.header("Authorization", format!("Bearer {}", key.trim()));

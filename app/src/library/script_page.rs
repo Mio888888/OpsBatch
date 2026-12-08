@@ -40,11 +40,21 @@ fn risk_choices() -> Vec<Choice> {
         .collect()
 }
 
+struct CachedScripts {
+    rev: u64,
+    category: Option<String>,
+    query: String,
+    rows: std::sync::Arc<Vec<ScriptEntry>>,
+    total: usize,
+    counts: std::collections::BTreeMap<String, usize>,
+}
+
 pub struct ScriptLibPage {
     store: Entity<LibraryStore>,
     search: Entity<InputState>,
     category: Option<String>,
     scroll: UniformListScrollHandle,
+    cached: Option<CachedScripts>,
     _subs: Vec<Subscription>,
 }
 
@@ -63,6 +73,7 @@ impl ScriptLibPage {
             search,
             category: None,
             scroll: UniformListScrollHandle::new(),
+            cached: None,
             _subs: subs,
         }
     }
@@ -184,24 +195,39 @@ impl ScriptLibPage {
 impl Render for ScriptLibPage {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let query = self.search.read(cx).value().to_string();
-        let (rows, total, counts): (Vec<ScriptEntry>, usize, _) = {
-            let all = &self.store.read(cx).scripts;
-            (
-                filter_scripts(all, self.category.as_deref(), &query)
+        {
+            let store = self.store.read(cx);
+            let cache_hit = self.cached.as_ref().is_some_and(|c| {
+                c.rev == store.scripts_rev && c.category == self.category && c.query == query
+            });
+            if !cache_hit {
+                let all = &store.scripts;
+                let rows: Vec<ScriptEntry> = filter_scripts(all, self.category.as_deref(), &query)
                     .into_iter()
                     .cloned()
-                    .collect(),
-                all.len(),
-                category_counts(all.iter().map(|s| s.category.as_str())),
-            )
-        };
+                    .collect();
+                let total = all.len();
+                let counts = category_counts(all.iter().map(|s| s.category.as_str()));
+                self.cached = Some(CachedScripts {
+                    rev: store.scripts_rev,
+                    category: self.category.clone(),
+                    query,
+                    rows: std::sync::Arc::new(rows),
+                    total,
+                    counts,
+                });
+            }
+        }
+        let cached = self.cached.as_ref().expect("scripts cache populated");
+        let rows = std::sync::Arc::clone(&cached.rows);
+        let total = cached.total;
+        let counts = cached.counts.clone();
         let rail_weak = cx.entity().downgrade();
         let filtered = rows.len();
 
         let list = if rows.is_empty() {
             empty_state(t!("scriptLib.noScripts"), cx).into_any_element()
         } else {
-            let rows = std::sync::Arc::new(rows);
             v_flex()
                 .id("sl-list")
                 .test_support()
@@ -214,7 +240,10 @@ impl Render for ScriptLibPage {
                         "sl-scroll-list",
                         filtered,
                         cx.processor(move |_this, range: std::ops::Range<usize>, _window, cx| {
-                            let theme = cx.theme().clone();
+                            let (primary, muted_foreground) = {
+                                let theme = cx.theme();
+                                (theme.primary, theme.muted_foreground)
+                            };
                             let ui = crate::theme::ui(cx);
                             let weak = cx.entity().downgrade();
                             range
@@ -228,8 +257,12 @@ impl Render for ScriptLibPage {
                                     };
                                     let (w_view, w_quick, w_edit, w_del) =
                                         (weak.clone(), weak.clone(), weak.clone(), weak.clone());
-                                    let (s_view, s_quick, s_edit, id) =
-                                        (s.clone(), s.clone(), s.clone(), s.id.clone());
+                                    let (r_view, r_quick, r_edit) = (
+                                        std::sync::Arc::clone(&rows),
+                                        std::sync::Arc::clone(&rows),
+                                        std::sync::Arc::clone(&rows),
+                                    );
+                                    let id = s.id.clone();
                                     div().pb(px(2.)).child(
                                         h_flex()
                                             .id(("sl-row", ix))
@@ -262,9 +295,9 @@ impl Render for ScriptLibPage {
                                                                     .rounded(px(3.))
                                                                     .bg(Hsla {
                                                                         a: 0.15,
-                                                                        ..theme.primary
+                                                                        ..primary
                                                                     })
-                                                                    .text_color(theme.primary)
+                                                                    .text_color(primary)
                                                                     .text_size(px(10.))
                                                                     .child(lang_label(&s.language)),
                                                             )
@@ -290,7 +323,7 @@ impl Render for ScriptLibPage {
                                                             .truncate()
                                                             .font_family(crate::theme::mono_font())
                                                             .text_size(px(11.))
-                                                            .text_color(theme.muted_foreground)
+                                                            .text_color(muted_foreground)
                                                             .child(preview),
                                                     ),
                                             )
@@ -319,7 +352,7 @@ impl Render for ScriptLibPage {
                                                         IconName::Eye,
                                                         t!("library.view"),
                                                         move |_, window, cx| {
-                                                            let s = s_view.clone();
+                                                            let s = r_view[ix].clone();
                                                             let _ = w_view.update(cx, |this, cx| {
                                                                 drop(this.open_view(s, window, cx))
                                                             });
@@ -330,9 +363,8 @@ impl Render for ScriptLibPage {
                                                         IconName::Zap,
                                                         t!("library.addToQuickActions"),
                                                         move |_, window, cx| {
-                                                            let s = s_quick.clone();
                                                             let _ = w_quick.update(cx, |this, cx| {
-                                                                this.add_to_quick_actions(&s, window, cx)
+                                                                this.add_to_quick_actions(&r_quick[ix], window, cx)
                                                             });
                                                         },
                                                     ))
@@ -342,7 +374,7 @@ impl Render for ScriptLibPage {
                                                             IconName::SquarePen,
                                                             t!("common.edit"),
                                                             move |_, window, cx| {
-                                                                let s = s_edit.clone();
+                                                                let s = r_edit[ix].clone();
                                                                 let _ = w_edit.update(cx, |this, cx| {
                                                                     drop(this.open_edit(s, window, cx))
                                                                 });

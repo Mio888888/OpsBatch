@@ -44,18 +44,23 @@ pub fn truncate_utf8_chars(text: &str, max_chars: usize) -> String {
 ///
 /// 在写入日志文件、审计表或构造错误提示前均应调用此函数，绝不泄露任何 Secret。
 pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
-    let mut masked = text.to_string();
+    use std::borrow::Cow;
+    let mut masked: Cow<'_, str> = Cow::Borrowed(text);
     for secret in secrets {
         let trimmed = secret.trim();
-        if !trimmed.is_empty() {
-            masked = masked.replace(trimmed, "***");
-            let encoded = crate::signer::percent_encode(trimmed);
-            if !encoded.is_empty() && encoded != trimmed {
-                masked = masked.replace(&encoded, "***");
-            }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if masked.contains(trimmed) {
+            masked = Cow::Owned(masked.replace(trimmed, "***"));
+        }
+        let encoded = crate::signer::percent_encode(trimmed);
+        if !encoded.is_empty() && encoded != trimmed && masked.contains(&encoded) {
+            masked = Cow::Owned(masked.replace(&encoded, "***"));
         }
     }
     // 清理 URL Query / 表单中可能携带的签名、密钥或临时凭据参数（大小写不敏感）
+    let mut lower_cache: Option<String> = None;
     for key in [
         "signature=",
         "signature%3d",
@@ -67,12 +72,52 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
         "client_secret=",
         "assertion=",
     ] {
-        masked = mask_query_param_ci(&masked, key);
+        masked = mask_query_param_ci_cow(masked, key, &mut lower_cache);
     }
     ops_core::log::sanitize_log_message(&masked)
 }
 
-fn mask_query_param_ci(input: &str, param_prefix_lower: &str) -> String {
+fn mask_query_param_ci_cow<'a>(
+    input: std::borrow::Cow<'a, str>,
+    param_prefix_lower: &str,
+    lower_cache: &mut Option<String>,
+) -> std::borrow::Cow<'a, str> {
+    use std::borrow::Cow;
+    if !input.is_ascii() {
+        return Cow::Owned(mask_query_param_ci_unicode(&input, param_prefix_lower));
+    }
+    let lower = lower_cache.get_or_insert_with(|| input.to_ascii_lowercase());
+    let Some(first_rel) = lower.find(param_prefix_lower) else {
+        return input;
+    };
+    let mut out = String::with_capacity(input.len());
+    let mut search_from = 0usize;
+    let mut cur_rel = first_rel;
+    loop {
+        let abs_pos = search_from + cur_rel;
+        let after_prefix = abs_pos + param_prefix_lower.len();
+        out.push_str(&input[search_from..after_prefix]);
+        out.push_str("***");
+        let tail = &input[after_prefix..];
+        let next_delim = tail
+            .find(['&', ' ', '"', '\'', '\n', '\r'])
+            .unwrap_or(tail.len());
+        search_from = after_prefix + next_delim;
+        if search_from >= input.len() {
+            break;
+        }
+        let Some(next_rel) = lower[search_from..].find(param_prefix_lower) else {
+            break;
+        };
+        cur_rel = next_rel;
+    }
+    out.push_str(&input[search_from..]);
+    // 输出长度可能变化，令后续参数按键重新按需生成小写视图。
+    *lower_cache = None;
+    Cow::Owned(out)
+}
+
+fn mask_query_param_ci_unicode(input: &str, param_prefix_lower: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while !rest.is_empty() {
@@ -120,21 +165,71 @@ pub(crate) fn read_response_text_limited(
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
+/// 原始 HTTP 响应状态码、可选请求追踪 ID 与限长响应文本。
+pub(crate) struct RawHttpTextResponse {
+    pub status: u16,
+    pub request_id: Option<String>,
+    pub body: String,
+}
+
+/// 发送脱敏保护的通用 HTTP 请求，可按候选请求追踪头提取 `request_id` 并限制响应体最大字节数。
+pub(crate) fn send_text_with_request_id(
+    method: reqwest::Method,
+    url: &str,
+    headers: HeaderMap,
+    body: Option<Vec<u8>>,
+    secrets: &[&str],
+    request_id_headers: &[&str],
+) -> Result<RawHttpTextResponse, CloudError> {
+    let client = shared_blocking_client()?;
+    let mut req = client.request(method, url).headers(headers);
+    if let Some(payload) = body {
+        req = req.body(payload);
+    }
+    let resp = req
+        .send()
+        .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), secrets)))?;
+    let status = resp.status().as_u16();
+    let request_id = request_id_headers
+        .iter()
+        .find_map(|hdr| resp.headers().get(*hdr))
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let body = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, secrets)?;
+    Ok(RawHttpTextResponse {
+        status,
+        request_id,
+        body,
+    })
+}
+
+/// 执行脱敏保护的通用 HTTP 请求，返回状态码与响应体文本。
+pub fn request_text(
+    method: reqwest::Method,
+    url: &str,
+    headers: HeaderMap,
+    body: Option<String>,
+    secrets: &[&str],
+) -> Result<(u16, String), CloudError> {
+    let res = send_text_with_request_id(
+        method,
+        url,
+        headers,
+        body.map(String::into_bytes),
+        secrets,
+        &[],
+    )?;
+    Ok((res.status, res.body))
+}
+
 /// 执行脱敏保护的 HTTP GET 请求，返回状态码与响应体文本。
 pub fn get_text(
     url: &str,
     headers: HeaderMap,
     secrets: &[&str],
 ) -> Result<(u16, String), CloudError> {
-    let client = shared_blocking_client()?;
-    let resp = client
-        .get(url)
-        .headers(headers)
-        .send()
-        .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), secrets)))?;
-    let status = resp.status().as_u16();
-    let body = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, secrets)?;
-    Ok((status, body))
+    request_text(reqwest::Method::GET, url, headers, None, secrets)
 }
 
 /// 执行脱敏保护的 HTTP POST 请求，发送指定 JSON/文本载荷并返回状态码与响应体文本。
@@ -144,16 +239,7 @@ pub fn post_text(
     body: String,
     secrets: &[&str],
 ) -> Result<(u16, String), CloudError> {
-    let client = shared_blocking_client()?;
-    let resp = client
-        .post(url)
-        .headers(headers)
-        .body(body)
-        .send()
-        .map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), secrets)))?;
-    let status = resp.status().as_u16();
-    let text = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, secrets)?;
-    Ok((status, text))
+    request_text(reqwest::Method::POST, url, headers, Some(body), secrets)
 }
 
 /// 探测本机公网出口 IPv4 地址并返回 `/32` CIDR 可用形式（如 `"203.0.113.10/32"`）。

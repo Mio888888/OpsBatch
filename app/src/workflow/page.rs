@@ -496,8 +496,13 @@ impl WorkflowPage {
                     let executing = running_id.as_deref() == Some(wf.id.as_str());
                     let can_execute = !wf.nodes.is_empty() && !host_ids.is_empty() && !running;
                     let ready = wf.status == WorkflowStatus::Ready;
-                    let (exec_wf, edit_wf, tpl_wf, del_id) =
-                        (wf.clone(), wf.clone(), wf.clone(), wf.id.clone());
+                    let wf = std::sync::Arc::new(wf);
+                    let (exec_wf, edit_wf, tpl_wf, del_id) = (
+                        std::sync::Arc::clone(&wf),
+                        std::sync::Arc::clone(&wf),
+                        std::sync::Arc::clone(&wf),
+                        wf.id.clone(),
+                    );
                     let meta = |n: usize, label: String, accent: bool| {
                         v_flex()
                             .flex_1()
@@ -708,7 +713,7 @@ impl WorkflowPage {
                                             .label(t!("wfList.edit"))
                                             .disabled(running)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.open_editor(edit_wf.clone(), window, cx)
+                                                this.open_editor((*edit_wf).clone(), window, cx)
                                             })),
                                         )
                                         .child(
@@ -720,7 +725,7 @@ impl WorkflowPage {
                                             .label(t!("wfList.saveAsTemplate"))
                                             .disabled(running)
                                             .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.save_as_template(tpl_wf.clone(), window, cx)
+                                                this.save_as_template((*tpl_wf).clone(), window, cx)
                                             })),
                                         )
                                         .child(

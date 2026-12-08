@@ -359,15 +359,19 @@ pub fn import_hosts_csv_with_registry(
         HashSet::new()
     };
 
-    for row in validated {
-        if mode == "incremental" && !existing_endpoints.insert((row.ip.clone(), row.port)) {
-            result.skipped += 1;
-            continue;
-        }
-        let id = uuid::Uuid::new_v4().to_string();
-        match tx.execute(
-            "INSERT INTO hosts (id, name, ip, port, auth_type, os, tags, group_id, remark) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
+    {
+        let mut insert_stmt = tx
+            .prepare(
+                "INSERT INTO hosts (id, name, ip, port, auth_type, os, tags, group_id, remark) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )
+            .map_err(|e| e.to_string())?;
+        for row in validated {
+            if mode == "incremental" && !existing_endpoints.insert((row.ip.clone(), row.port)) {
+                result.skipped += 1;
+                continue;
+            }
+            let id = uuid::Uuid::new_v4().to_string();
+            match insert_stmt.execute(params![
                 id,
                 row.name,
                 row.ip,
@@ -377,12 +381,12 @@ pub fn import_hosts_csv_with_registry(
                 row.tags,
                 row.group_id,
                 row.remark
-            ],
-        ) {
-            Ok(_) => result.imported += 1,
-            Err(e) => {
-                result.errors.push(format!("line {}: {}", row.line_no, e));
-                result.skipped += 1;
+            ]) {
+                Ok(_) => result.imported += 1,
+                Err(e) => {
+                    result.errors.push(format!("line {}: {}", row.line_no, e));
+                    result.skipped += 1;
+                }
             }
         }
     }
@@ -394,15 +398,8 @@ pub fn import_hosts_csv_with_registry(
             reg.remove_connections_for_host(&old_id);
             reg.forget_config(&old_id);
         }
-        let _ = ops_core::keychain::delete_host_password(&old_id);
-        let _ = ops_core::keychain::delete_host_private_key(&old_id);
-        let _ = ops_core::keychain::delete_host_vnc_password(&old_id);
-        let _ = ops_core::keychain::delete_host_proxy_password(&old_id);
-        let _ = ops_core::keychain::delete_ssh_host_key(&old_id);
-        let _ = ops_core::keychain::delete_ssh_host_key(&crate::ssh::endpoint_host_key_id(
-            &old_ip,
-            old_port as u16,
-        ));
+        let ep_key = crate::ssh::endpoint_host_key_id(&old_ip, old_port as u16);
+        let _ = ops_core::keychain::delete_host_secrets(&old_id, Some(&ep_key));
     }
 
     Ok(result)

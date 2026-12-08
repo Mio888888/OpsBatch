@@ -1,5 +1,7 @@
 //! Log entries of the whole app, newest first (port of `stores/log.ts`).
 
+use std::collections::VecDeque;
+
 use gpui_kit::{App, AppContext as _, Context, Entity, Global, Task};
 use ops_core::log::{get_log_history, AppLogEntry, GLOBAL_LOG_TOPIC};
 use ops_i18n::t;
@@ -11,7 +13,9 @@ const HISTORY_LIMIT: u32 = 200;
 
 pub struct LogStore {
     /// Newest first.
-    pub logs: Vec<AppLogEntry>,
+    pub logs: VecDeque<AppLogEntry>,
+    /// 单调递增修订号，供视图判断日志列表是否发生变更以复用过滤/格式化缓存。
+    pub rev: u64,
     pub loading: bool,
     started: bool,
     _tasks: Vec<Task<()>>,
@@ -44,7 +48,8 @@ impl LogStore {
             }
         });
         Self {
-            logs: Vec::new(),
+            logs: VecDeque::new(),
+            rev: 0,
             loading: true,
             started: false,
             _tasks: vec![task],
@@ -52,8 +57,11 @@ impl LogStore {
     }
 
     fn push(&mut self, entry: AppLogEntry, cx: &mut Context<Self>) {
-        self.logs.insert(0, entry);
-        self.logs.truncate(MAX_LOG_ENTRIES);
+        self.logs.push_front(entry);
+        if self.logs.len() > MAX_LOG_ENTRIES {
+            self.logs.pop_back();
+        }
+        self.rev = self.rev.wrapping_add(1);
         cx.notify();
     }
 
@@ -75,6 +83,7 @@ impl LogStore {
                     .chain(history.unwrap_or_default().into_iter().rev())
                     .take(MAX_LOG_ENTRIES)
                     .collect();
+                this.rev = this.rev.wrapping_add(1);
                 this.loading = false;
                 cx.notify();
             });
@@ -91,6 +100,7 @@ impl LogStore {
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         let core = crate::services::core(cx);
         self.logs.clear();
+        self.rev = self.rev.wrapping_add(1);
         cx.notify();
         cx.spawn(async move |_, _| {
             let _ = blocking(move || ops_core::log::clear_log_history(&core)).await;

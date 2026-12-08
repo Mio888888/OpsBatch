@@ -229,10 +229,6 @@ struct ReleaseNotes {
     body: String,
     published_at: Option<String>,
 }
-/// `current_version` is the running app's version (the app crate passes `env!("CARGO_PKG_VERSION")`).
-pub async fn check_app_update(current_version: &str) -> Result<AppUpdateInfo, String> {
-    check_app_update_from(&UpdateSource::from_env(), current_version).await
-}
 
 const MAX_UPDATE_METADATA_BYTES: usize = 1024 * 1024;
 const MAX_INSTALLER_BYTES: u64 = 512 * 1024 * 1024;

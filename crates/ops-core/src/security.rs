@@ -35,6 +35,14 @@ pub fn truncate_output_lossy(output: String) -> String {
     )
 }
 
+/// 对参数进行 POSIX 单引号转义（不做控制字符校验，供调用方已验证或任意文本包装场景使用）。
+pub fn shell_quote_unchecked(value: &str) -> String {
+    if value.is_empty() {
+        return "''".to_string();
+    }
+    format!("'{}'", value.replace('\'', "'\\''"))
+}
+
 pub fn shell_quote(value: &str) -> Result<String, String> {
     if value.is_empty() {
         return Ok("''".to_string());
@@ -42,7 +50,7 @@ pub fn shell_quote(value: &str) -> Result<String, String> {
     if value.chars().any(|ch| ch == '\0' || ch.is_control()) {
         return Err("路径包含非法控制字符".to_string());
     }
-    Ok(format!("'{}'", value.replace('\'', "'\\''")))
+    Ok(shell_quote_unchecked(value))
 }
 
 pub fn reject_suspicious_local_path(path: &str) -> Result<(), String> {

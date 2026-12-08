@@ -454,14 +454,6 @@ impl Render for McpActivityWindow {
                 let is_error_status = matches!(r.status, Status::Failed | Status::Denied);
                 let w_toggle = weak.clone();
                 let id_toggle = r.id.clone();
-                let w_copy = weak.clone();
-                let id_copy = r.id.clone();
-                let copy_text = match (r.summary.trim().is_empty(), r.detail.trim().is_empty()) {
-                    (false, false) => format!("{}\n{}", r.summary, r.detail),
-                    (false, true) => r.summary.clone(),
-                    (true, false) => r.detail.clone(),
-                    (true, true) => t!(&format!("mcpwin.tool.{}", r.tool)),
-                };
                 v_flex()
                     .id(SharedString::from(format!("mcp-record-{ix}")))
                     .test_support()
@@ -547,6 +539,15 @@ impl Render for McpActivityWindow {
                             ),
                     )
                     .when(expanded, |d| {
+                        let w_copy = weak.clone();
+                        let id_copy = r.id.clone();
+                        let copy_text =
+                            match (r.summary.trim().is_empty(), r.detail.trim().is_empty()) {
+                                (false, false) => format!("{}\n{}", r.summary, r.detail),
+                                (false, true) => r.summary.clone(),
+                                (true, false) => r.detail.clone(),
+                                (true, true) => t!(&format!("mcpwin.tool.{}", r.tool)),
+                            };
                         d.child(
                             v_flex()
                                 .id(SharedString::from(format!("mcp-record-detail-{ix}")))

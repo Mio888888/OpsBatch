@@ -7,15 +7,18 @@ use rusqlite::Connection;
 use crate::security::SECRET_PLACEHOLDER;
 
 const SCHEMA_MIGRATION_ID: &str = "opsbatch_schema";
-const CURRENT_SCHEMA_VERSION: i64 = 5;
+const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// 内置默认仓库：首次启动（github_repos 为空）时自动注入，无需用户手动添加。
 pub const DEFAULT_LIBRARY_REPO_URL: &str = "https://github.com/Mio888888/OpsBatch-Library";
 pub const DEFAULT_LIBRARY_REPO_BRANCH: &str = "main";
 const DEFAULT_LIBRARY_REPO_ID: &str = "opsbatch-default-library-repo";
 
+/// 共享 SQLite 连接池类型别名。
+pub type DbPool = Pool<SqliteConnectionManager>;
+
 pub struct Database {
-    pub pool: Pool<SqliteConnectionManager>,
+    pub pool: DbPool,
 }
 
 #[cfg(test)]
@@ -1208,6 +1211,7 @@ impl Database {
             CREATE INDEX IF NOT EXISTS idx_ai_action_audit_action ON ai_action_audit(action_id, created_at);
             CREATE INDEX IF NOT EXISTS idx_execution_history_started ON execution_history(started_at DESC);
             CREATE INDEX IF NOT EXISTS idx_execution_details_history ON execution_details(history_id, host_name);
+            CREATE INDEX IF NOT EXISTS idx_scheduled_tasks_enabled_next ON scheduled_tasks(enabled, next_run_at);
             ",
         )
         .map_err(|e| e.to_string())?;

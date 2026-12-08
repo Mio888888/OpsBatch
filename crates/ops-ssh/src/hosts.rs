@@ -178,6 +178,7 @@ struct RawHostRow {
     private_key: Option<String>,
     jump_chain: String,
     proxy_settings: Option<String>,
+    os: String,
 }
 
 fn fetch_raw_hosts_by_ids(
@@ -199,7 +200,7 @@ fn fetch_raw_hosts_by_ids(
         .collect::<Vec<_>>()
         .join(",");
     let sql = format!(
-        "SELECT id, name, ip, port, auth_type, username, password, private_key, COALESCE(jump_chain, '[]'), COALESCE(proxy_settings, '{{}}') FROM hosts WHERE id IN ({})",
+        "SELECT id, name, ip, port, auth_type, username, password, private_key, COALESCE(jump_chain, '[]'), COALESCE(proxy_settings, '{{}}'), COALESCE(os, '') FROM hosts WHERE id IN ({})",
         placeholders
     );
     let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
@@ -216,6 +217,7 @@ fn fetch_raw_hosts_by_ids(
                 private_key: row.get(7)?,
                 jump_chain: row.get(8)?,
                 proxy_settings: row.get(9)?,
+                os: row.get(10)?,
             })
         })
         .map_err(|e| e.to_string())?
@@ -303,26 +305,46 @@ pub(crate) fn load_hosts_batch(
     Ok(out)
 }
 
-fn parse_human_size_gb(text: &str) -> f64 {
-    let s = text.trim();
-    if s.is_empty() {
-        return 0.0;
-    }
-    let split = s
-        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
-        .unwrap_or(s.len());
-    let Ok(val) = s[..split].parse::<f64>() else {
-        return 0.0;
+struct ResolvedHostWithOs {
+    os: String,
+    config: ssh::SshConfig,
+    jump_configs: Vec<(String, ssh::SshConfig)>,
+}
+
+/// 单次查询加载指定主机的系统类型、连接配置与跳板机链配置（避免监控快照二次查库）。
+fn load_host_with_os(
+    db: &Database,
+    pool: &SshConnectionRegistry,
+    id: &str,
+) -> Result<ResolvedHostWithOs, String> {
+    let conn = db.pool.get().map_err(|e| e.to_string())?;
+    let mut primary_map = fetch_raw_hosts_by_ids(&conn, &[id.to_string()])?;
+    let row = primary_map
+        .remove(id)
+        .ok_or_else(|| format!("host {} not found", id))?;
+    let chain: Vec<String> = serde_json::from_str(&row.jump_chain).unwrap_or_default();
+    let jump_map = if !chain.is_empty() {
+        crate::proxyjump::validate_jump_chain_acyclic(id, &chain)?;
+        fetch_raw_hosts_by_ids(&conn, &chain)?
+    } else {
+        HashMap::new()
     };
-    let unit = s[split..].trim().to_ascii_uppercase();
-    match unit.as_str() {
-        "T" | "TB" | "TI" | "TIB" => val * 1024.0,
-        "G" | "GB" | "GI" | "GIB" => val,
-        "M" | "MB" | "MI" | "MIB" => val / 1024.0,
-        "K" | "KB" | "KI" | "KIB" => val / (1024.0 * 1024.0),
-        "B" | "" => val / (1024.0 * 1024.0 * 1024.0),
-        _ => 0.0,
+    drop(conn);
+
+    let config = resolve_raw_host_config(pool, &row)?;
+    let mut jump_configs = Vec::with_capacity(chain.len());
+    for jid in chain {
+        let jrow = jump_map
+            .get(&jid)
+            .ok_or_else(|| format!("跳板机 {} 未找到", jid))?;
+        let jcfg = resolve_raw_host_config(pool, jrow)?;
+        jump_configs.push((jid, jcfg));
     }
+    Ok(ResolvedHostWithOs {
+        os: row.os,
+        config,
+        jump_configs,
+    })
 }
 
 pub fn resolve_host_password(
@@ -508,12 +530,18 @@ where
 }
 
 fn mask_json_secret_for_frontend(settings: &str, field: &str) -> String {
-    let Ok(mut value) = parse_settings_json(Some(settings)) else {
+    let trimmed = settings.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return "{}".to_string();
+    }
+    let Ok(mut value) = parse_settings_json(Some(trimmed)) else {
         return "{}".to_string();
     };
-    if let Some(secret) = json_string_field(&value, field) {
-        if !secret.is_empty() {
-            set_json_string_field(&mut value, field, SECRET_PLACEHOLDER);
+    if trimmed.contains(field) {
+        if let Some(secret) = json_string_field(&value, field) {
+            if !secret.is_empty() {
+                set_json_string_field(&mut value, field, SECRET_PLACEHOLDER);
+            }
         }
     }
     serde_json::to_string(&value).unwrap_or_else(|_| "{}".to_string())
@@ -925,75 +953,16 @@ fn empty_monitor_snapshot(
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SystemInfoResult {
-    pub cpu_usage: f64,
-    pub memory_usage: f64,
-    pub memory_total_gb: f64,
-    pub disk_usage: f64,
-    pub disk_total_gb: f64,
-    pub os_name: String,
-    pub kernel: String,
-    pub uptime: String,
-}
-pub async fn get_host_system_info(
-    app: ops_core::Core,
-    pool: Arc<SshConnectionRegistry>,
-    id: String,
-) -> Result<SystemInfoResult, String> {
-    let snapshot =
-        ops_core::rt::run_blocking(move || inner_get_host_monitor_snapshot(&app.db, &pool, &id))
-            .await??;
-    let memory_usage = match (snapshot.memory_used_mb, snapshot.memory_total_mb) {
-        (Some(used), Some(total)) if total > 0 => used as f64 * 100.0 / total as f64,
-        _ => 0.0,
-    };
-    let memory_total_gb = snapshot
-        .memory_total_mb
-        .map(|value| value as f64 / 1024.0)
-        .unwrap_or(0.0);
-    let (disk_usage, disk_total_gb) = snapshot
-        .filesystems
-        .first()
-        .map(|filesystem| {
-            let usage = filesystem
-                .percent
-                .trim_end_matches('%')
-                .parse::<f64>()
-                .unwrap_or(0.0);
-            let total_gb = parse_human_size_gb(&filesystem.total);
-            (usage, total_gb)
-        })
-        .unwrap_or((0.0, 0.0));
-
-    Ok(SystemInfoResult {
-        cpu_usage: snapshot.cpu_percent.unwrap_or(0.0),
-        memory_usage,
-        memory_total_gb,
-        disk_usage,
-        disk_total_gb,
-        os_name: snapshot.os.unwrap_or_default(),
-        kernel: snapshot.kernel.unwrap_or_default(),
-        uptime: snapshot.uptime.unwrap_or_default(),
-    })
-}
-
 fn inner_get_host_monitor_snapshot(
     db: &Database,
     pool: &SshConnectionRegistry,
     id: &str,
 ) -> Result<HostMonitorSnapshot, String> {
-    let os: String = {
-        let conn = db.pool.get().map_err(|e| e.to_string())?;
-        conn.query_row("SELECT os FROM hosts WHERE id=?1", params![id], |r| {
-            r.get(0)
-        })
-        .map_err(|e| format!("host {} not found: {}", id, e))?
-    };
-    let mut batch = load_hosts_batch(db, pool, &[id.to_string()])?;
-    let (_, _, config, jump_configs) = batch
-        .pop()
-        .ok_or_else(|| format!("host {} not found", id))?;
+    let ResolvedHostWithOs {
+        os,
+        config,
+        jump_configs,
+    } = load_host_with_os(db, pool, id)?;
     let timestamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|e| e.to_string())?
@@ -1089,6 +1058,59 @@ pub async fn list_hosts(db: &Database) -> Result<Vec<Host>, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// 按主机 ID 精确查询单台主机详情（不存在时返回 `Ok(None)`）。
+pub async fn get_host(db: &Database, id: String) -> Result<Option<Host>, String> {
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let sql = format!("SELECT {} FROM hosts WHERE id=?1", HOST_SELECT_FIELDS);
+        let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+        match stmt.query_row(params![id], map_host_row) {
+            Ok(host) => Ok(Some(host)),
+            Err(rusqlite::Error::QueryReturnedNoRows) => Ok(None),
+            Err(e) => Err(e.to_string()),
+        }
+    })
+    .await?
+}
+
+/// 按给定主机 ID 列表批量查询主机详情（按名称排序）。
+pub async fn list_hosts_by_ids(db: &Database, ids: Vec<String>) -> Result<Vec<Host>, String> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let pool = db.pool.clone();
+    ops_core::rt::run_blocking(move || {
+        let mut unique: Vec<String> = Vec::with_capacity(ids.len());
+        let mut seen: HashSet<String> = HashSet::with_capacity(ids.len());
+        for id in ids {
+            if seen.insert(id.clone()) {
+                unique.push(id);
+            }
+        }
+        if unique.is_empty() {
+            return Ok(Vec::new());
+        }
+        let conn = pool.get().map_err(|e| e.to_string())?;
+        let placeholders = (1..=unique.len())
+            .map(|i| format!("?{}", i))
+            .collect::<Vec<_>>()
+            .join(",");
+        let sql = format!(
+            "SELECT {} FROM hosts WHERE id IN ({}) ORDER BY name",
+            HOST_SELECT_FIELDS, placeholders
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|e| e.to_string())?;
+        let hosts = stmt
+            .query_map(rusqlite::params_from_iter(unique.iter()), map_host_row)
+            .map_err(|e| e.to_string())?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        Ok(hosts)
+    })
+    .await?
 }
 
 #[derive(Deserialize)]
@@ -1353,38 +1375,54 @@ pub async fn delete_host(
         // 仅当数据库中不再有任何其他主机共享同一密钥作用域时才删除已钉扎 Host Key，防止触发 TOFU 降级
         let still_shared = if let Some(ref scope) = target_scope {
             let mut stmt = tx
-                .prepare("SELECT ip, port, COALESCE(jump_chain, '[]') FROM hosts")
+                .prepare("SELECT id, ip, port, COALESCE(jump_chain, '[]') FROM hosts")
                 .map_err(|e| e.to_string())?;
             let others = stmt
                 .query_map([], |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i32>(1)?,
-                        row.get::<_, String>(2)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i32>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 })
                 .map_err(|e| e.to_string())?
                 .filter_map(|r| r.ok())
                 .collect::<Vec<_>>();
-            others.into_iter().any(|(ip, port, jc)| {
-                compute_host_key_scope_from_db(&tx, &ip, port, &jc).as_deref()
-                    == Some(scope.as_str())
+            // 内存一次性构建 ID -> 端点索引并计算作用域，消除事务内 N+1 SQL 查询。
+            let endpoint_by_id: HashMap<&str, (&str, u16)> = others
+                .iter()
+                .filter_map(|(hid, ip, port, _)| {
+                    u16::try_from(*port)
+                        .ok()
+                        .filter(|&p| p > 0)
+                        .map(|p| (hid.as_str(), (ip.as_str(), p)))
+                })
+                .collect();
+            others.iter().any(|(_, ip, port, jc)| {
+                let Some(port_u16) = u16::try_from(*port).ok().filter(|&p| p > 0) else {
+                    return false;
+                };
+                let chain: Vec<String> = serde_json::from_str(jc).unwrap_or_default();
+                if chain.is_empty() {
+                    return crate::ssh::endpoint_host_key_id(ip, port_u16) == *scope;
+                }
+                let mut jump_endpoints = Vec::with_capacity(chain.len());
+                for jid in &chain {
+                    let Some(&(jip, jport)) = endpoint_by_id.get(jid.as_str()) else {
+                        return false;
+                    };
+                    jump_endpoints.push((jip.to_string(), jport));
+                }
+                crate::ssh::scoped_host_key_id(&jump_endpoints, ip, port_u16) == *scope
             })
         } else {
             false
         };
         tx.commit().map_err(|e| e.to_string())?;
 
-        let _ = ops_core::keychain::delete_host_password(&id);
-        let _ = ops_core::keychain::delete_host_private_key(&id);
-        let _ = ops_core::keychain::delete_host_vnc_password(&id);
-        let _ = ops_core::keychain::delete_host_proxy_password(&id);
-        let _ = ops_core::keychain::delete_ssh_host_key(&id);
-        if !still_shared {
-            if let Some(ep_key) = target_scope {
-                let _ = ops_core::keychain::delete_ssh_host_key(&ep_key);
-            }
-        }
+        let endpoint_key = (!still_shared).then_some(target_scope.as_deref()).flatten();
+        let _ = ops_core::keychain::delete_host_secrets(&id, endpoint_key);
         pool.forget_config(&id);
         pool.remove_connections_for_host(&id);
         Ok(())

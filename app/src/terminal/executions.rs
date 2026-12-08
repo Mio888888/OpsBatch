@@ -64,15 +64,32 @@ pub struct ExecutionTracker {
     plain_input: bool,
 }
 
-/// 将 `extra` 原地追加到 `buf` 并仅保留末尾至多 `max_chars` 个字符，避免每批输出整块二次拷贝。
-fn append_tail_chars(buf: &mut String, extra: &str, max_chars: usize) {
-    buf.push_str(extra);
+/// 将 `buf` 原地截断为至多保留末尾 `max_chars` 个字符。
+fn truncate_tail_chars(buf: &mut String, max_chars: usize) {
     // UTF-8 字节数总不小于字符数；字节数未超上限时无需遍历计数。
     if buf.len() <= max_chars {
         return;
     }
     let char_count = buf.chars().count();
     if char_count <= max_chars {
+        return;
+    }
+    let drop_chars = char_count - max_chars;
+    if let Some((cut, _)) = buf.char_indices().nth(drop_chars) {
+        buf.drain(..cut);
+    }
+}
+
+/// 将 `extra` 原地追加到 `buf`，采用滞后阈值（约 +25%）摊薄频繁 `chars().count()` 与 `drain` 开销。
+fn append_tail_chars(buf: &mut String, extra: &str, max_chars: usize) {
+    buf.push_str(extra);
+    let slack = (max_chars / 4).max(256);
+    let soft_limit = max_chars.saturating_add(slack);
+    if buf.len() <= soft_limit {
+        return;
+    }
+    let char_count = buf.chars().count();
+    if char_count <= soft_limit {
         return;
     }
     let drop_chars = char_count - max_chars;
@@ -148,7 +165,8 @@ impl ExecutionTracker {
     }
 
     fn settle(&mut self, status: ExecStatus, exit_code: Option<i32>) -> Option<Started> {
-        let a = self.active.take()?;
+        let mut a = self.active.take()?;
+        truncate_tail_chars(&mut a.output, MAX_TRACKED_OUTPUT_CHARS);
         let output = strip_tracked_command_output_artifacts(&a.output)
             .trim()
             .to_string();

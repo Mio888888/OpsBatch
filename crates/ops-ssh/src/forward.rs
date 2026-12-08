@@ -264,15 +264,19 @@ async fn relay_pair(
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let _conn_guard = ActiveConnGuard::enter(tracker.clone());
-    let mut buf_up = vec![0u8; FORWARD_BUFFER_SIZE];
+    let mut buf_up = bytes::BytesMut::with_capacity(FORWARD_BUFFER_SIZE);
     let mut sent: u64 = 0;
     let mut received: u64 = 0;
     let mut local_eof = false;
     let mut remote_eof = false;
 
     while !(local_eof && remote_eof) {
+        // 确保存在剩余可写容量，防止容量耗尽时 `read_buf` 返回 Ok(0) 被误判为 EOF。
+        if !local_eof && buf_up.capacity() == buf_up.len() {
+            buf_up.reserve(FORWARD_BUFFER_SIZE);
+        }
         tokio::select! {
-            read_result = tcp_read.read(&mut buf_up), if !local_eof => match read_result {
+            read_result = tcp_read.read_buf(&mut buf_up), if !local_eof => match read_result {
                 Ok(0) => {
                     local_eof = true;
                     let _ = ch_write.eof().await;
@@ -281,7 +285,8 @@ async fn relay_pair(
                 Ok(n) => {
                     tracker.touch();
                     sent += n as u64;
-                    if ch_write.data_bytes(buf_up[..n].to_vec()).await.is_err() {
+                    let payload = buf_up.split_to(n).freeze();
+                    if ch_write.data_bytes(payload).await.is_err() {
                         break;
                     }
                 }

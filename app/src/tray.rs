@@ -11,6 +11,7 @@ enum TraySignal {
 
 struct TrayHolder {
     _tray: TrayIcon,
+    last_tooltip: String,
 }
 
 impl Global for TrayHolder {}
@@ -58,7 +59,10 @@ pub fn init(cx: &mut App, show_main: fn(&mut App)) {
     };
     let show_id: MenuId = show.id().clone();
     let quit_id: MenuId = quit.id().clone();
-    cx.set_global(TrayHolder { _tray: tray });
+    cx.set_global(TrayHolder {
+        _tray: tray,
+        last_tooltip: "OpsBatch".to_string(),
+    });
 
     // 使用事件回调驱动通道通知，彻底消除空闲态定时轮询唤醒主线程
     let (tx, rx) = flume::unbounded::<TraySignal>();
@@ -104,11 +108,18 @@ pub fn init(cx: &mut App, show_main: fn(&mut App)) {
 
 /// 动态更新系统托盘悬停提示文案；无托盘环境（如无头测试或受限桌面）下安全忽略。
 pub fn set_tooltip(text: &str, cx: &mut App) {
-    let Some(holder) = cx.try_global::<TrayHolder>() else {
+    if cx.try_global::<TrayHolder>().is_none() {
         return;
-    };
+    }
+    let holder = cx.global_mut::<TrayHolder>();
+    if holder.last_tooltip == text {
+        return;
+    }
     if let Err(err) = holder._tray.set_tooltip(Some(text)) {
         log::debug!("更新系统托盘 tooltip 失败: {err}");
+    } else {
+        holder.last_tooltip.clear();
+        holder.last_tooltip.push_str(text);
     }
 }
 

@@ -606,12 +606,6 @@ impl RunDialog {
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
     }
-    pub fn source_loaded(&self) -> Option<&str> {
-        match &self.source {
-            Source::Loaded(t) => Some(t),
-            _ => None,
-        }
-    }
 }
 
 fn highlighted(code: &str, theme: &gpui_kit::component::Theme) -> StyledText {

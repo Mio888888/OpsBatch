@@ -22,7 +22,7 @@ struct CachedAnsi {
     load_seq: u64,
     position: usize,
     output_len: usize,
-    text: String,
+    text: SharedString,
     runs: Vec<(std::ops::Range<usize>, HighlightStyle)>,
 }
 
@@ -103,9 +103,6 @@ impl AsciinemaPlayer {
     }
     pub fn event_count(&self) -> usize {
         self.recording.as_ref().map_or(0, |r| r.events.len())
-    }
-    pub fn is_playing(&self) -> bool {
-        self.playing
     }
     pub fn set_speed(&mut self, speed: f32) {
         self.speed = speed;
@@ -283,7 +280,7 @@ impl Render for AsciinemaPlayer {
                 load_seq: self.load_seq,
                 position: self.position,
                 output_len: self.output.len(),
-                text: ansi.text,
+                text: SharedString::from(ansi.text),
                 runs,
             });
         }

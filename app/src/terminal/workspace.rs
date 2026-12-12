@@ -8,6 +8,7 @@ use std::sync::Arc;
 use gpui_kit::{App, AppContext as _, Context, Entity, EventEmitter, Global, Subscription, Task};
 use ops_i18n::t;
 use ops_ssh::hosts::Host;
+use ops_ssh::ssh::{confirm_host_key_change, pending_host_key_change, HostKeyChange};
 use ops_ssh::Ctx;
 use ops_terminal::tabs::{active_key_after_close, terminal_tab_close_targets, TabCloseMode};
 
@@ -51,6 +52,17 @@ pub struct TerminalTab {
 }
 
 impl TerminalTab {
+    pub(super) fn pending_host_key_change(&self) -> Option<HostKeyChange> {
+        if self.kind != TabKind::Remote || self.state != ConnState::Error {
+            return None;
+        }
+        pending_host_key_change(self.host_id.as_deref()?, self.error.as_deref()?)
+    }
+
+    pub(super) fn updating_host_key(&self) -> bool {
+        self.state == ConnState::Error && self.attempt.is_some()
+    }
+
     pub fn session_id(&self, cx: &App) -> Option<String> {
         self.pane.as_ref().map(|p| p.read(cx).session_id.clone())
     }
@@ -246,6 +258,46 @@ impl TerminalWorkspace {
 
     pub fn retry(&mut self, key: &str, cx: &mut Context<Self>) {
         self.start_connect(key, cx);
+    }
+
+    pub(super) fn confirm_host_key_and_retry(
+        &mut self,
+        key: String,
+        change: HostKeyChange,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        // A dialog may outlive the error it was opened for. Never substitute a newer key.
+        let Some(tab) = self.tab_mut(&key).filter(|tab| {
+            !tab.updating_host_key()
+                && tab.pending_host_key_change().is_some_and(|pending| {
+                    pending.endpoint == change.endpoint && pending.fingerprint == change.fingerprint
+                })
+        }) else {
+            return Task::ready(Err(t!("terminal.hostKeyStale")));
+        };
+        let attempt = new_key("host-key");
+        tab.attempt = Some(attempt.clone());
+        self.changed(cx);
+        cx.spawn(async move |this, cx| {
+            let result = ops_core::rt::spawn_blocking(move || confirm_host_key_change(change))
+                .await
+                .map_err(|e| e.to_string())
+                .and_then(|r| r);
+            let _ = this.update(cx, |this, cx| {
+                let Some(tab) = this.tab_mut(&key).filter(|tab| {
+                    tab.state == ConnState::Error && tab.attempt.as_deref() == Some(&attempt)
+                }) else {
+                    return;
+                };
+                tab.attempt = None;
+                if result.is_ok() {
+                    this.retry(&key, cx);
+                } else {
+                    this.changed(cx);
+                }
+            });
+            result
+        })
     }
 
     // ---- connecting ----

@@ -17,7 +17,10 @@ use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 use host_key::HostKeyVerifier;
-pub use host_key::{endpoint_host_key_id, scoped_host_key_id};
+pub use host_key::{
+    confirm_host_key_change, endpoint_host_key_id, pending_host_key_change, scoped_host_key_id,
+    HostKeyChange,
+};
 
 pub(crate) type RemoteForwardTable =
     Arc<DashMap<(String, u32), tokio::sync::mpsc::Sender<Channel<client::Msg>>>>;
@@ -442,16 +445,11 @@ impl client::Handler for ClientHandler {
         let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
         let verifier = self.verifier.clone();
         // 在阻塞线程池中校验与持久化指纹，避免同步全局锁与 Keychain/Vault I/O 阻塞 tokio worker
+        // 初次密钥交换时 russh 会将回调错误传给 connect_stream，不能把本地校验失败当成对端断开。
         tokio::task::spawn_blocking(move || verifier.verify_fingerprint(&fingerprint))
             .await
-            .map_err(|e| {
-                eprintln!("[SSH] Host key verification task failed: {}", e);
-                russh::Error::Disconnect
-            })?
-            .map_err(|e| {
-                eprintln!("[SSH] Host key verification failed: {}", e);
-                russh::Error::Disconnect
-            })
+            .map_err(|_| std::io::Error::other("SSH 主机密钥校验任务异常"))?
+            .map_err(|reason| russh::Error::IO(std::io::Error::other(reason)))
     }
 
     async fn server_channel_open_forwarded_tcpip(
@@ -730,11 +728,10 @@ async fn connect_handle_async(
     let remote_forwards: RemoteForwardTable = Arc::new(DashMap::new());
     let ssh_config = build_ssh_client_config();
     let endpoint_key = endpoint_host_key_id(&config.host, config.port);
-    let handler = ClientHandler::new(
-        endpoint_key,
-        Some(host_id.to_string()),
-        Arc::clone(&remote_forwards),
-    );
+    let handler = ClientHandler {
+        verifier: HostKeyVerifier::direct(endpoint_key, host_id),
+        remote_forwards: Arc::clone(&remote_forwards),
+    };
 
     let timeout_dur = Duration::from_secs(timeout_secs.max(1));
     let handle = tokio::time::timeout(timeout_dur, async {
@@ -1992,6 +1989,89 @@ mod tests {
         registry.remember_config("host-2", &config);
         registry.forget_config("host-2");
         assert!(registry.cached_config("host-2").is_none());
+    }
+
+    #[tokio::test]
+    async fn handshake_rejects_changed_host_key_without_masking_or_replacing_pin() {
+        struct Server;
+        impl russh::server::Handler for Server {
+            type Error = russh::Error;
+        }
+
+        let endpoint = format!("{}.invalid:22", uuid::Uuid::new_v4());
+        let host_id = uuid::Uuid::new_v4().to_string();
+        let pinned = "SHA256:previous";
+        ops_core::keychain::store_ssh_host_key(&endpoint, pinned).unwrap();
+        let (client, server) = tokio::io::duplex(65536);
+        let config = russh::server::Config {
+            preferred: russh::Preferred {
+                kex: std::borrow::Cow::Borrowed(&[
+                    russh::kex::MLKEM768X25519_SHA256,
+                    russh::kex::CURVE25519,
+                ]),
+                cipher: std::borrow::Cow::Borrowed(&[russh::cipher::CHACHA20_POLY1305]),
+                ..Default::default()
+            },
+            keys: vec![super::ssh_key::private::Ed25519Keypair::from_seed(&[7; 32]).into()],
+            ..Default::default()
+        };
+        let (result, _session) = tokio::join!(
+            russh::client::connect_stream(
+                super::build_ssh_client_config().into(),
+                client,
+                super::ClientHandler {
+                    verifier: super::HostKeyVerifier::direct(endpoint.clone(), &host_id),
+                    remote_forwards: Default::default(),
+                },
+            ),
+            russh::server::run_stream(config.into(), server, Server),
+        );
+        let error = result.err().expect("changed key must fail").to_string();
+        assert_eq!(
+            ops_core::keychain::get_ssh_host_key(&endpoint).unwrap(),
+            pinned
+        );
+        assert!(error.contains("主机密钥指纹不匹配"), "{error}");
+        assert!(!error.contains(pinned));
+        let full = format!("连接失败: SSH握手失败: {error}");
+        let change = super::pending_host_key_change(&host_id, &full).unwrap();
+        assert_eq!(change.endpoint, endpoint);
+        assert!(change.fingerprint.starts_with("SHA256:"));
+        assert!(super::pending_host_key_change("other", &full).is_none());
+        let forged = full.replace(&change.fingerprint, "SHA256:forged");
+        assert!(super::pending_host_key_change(&host_id, &forged).is_none());
+        let mut tampered = change.clone();
+        tampered.fingerprint = "SHA256:forged".into();
+        assert!(super::confirm_host_key_change(tampered).is_err());
+        super::confirm_host_key_change(change.clone()).unwrap();
+        assert_eq!(
+            ops_core::keychain::get_ssh_host_key(&endpoint).unwrap(),
+            change.fingerprint
+        );
+        assert!(super::confirm_host_key_change(change).is_err());
+        ops_core::keychain::delete_ssh_host_key(&endpoint).unwrap();
+    }
+
+    #[tokio::test]
+    async fn handshake_distinguishes_remote_disconnect_from_host_key_failure() {
+        use tokio::io::AsyncWriteExt;
+
+        let (client, mut peer) = tokio::io::duplex(65536);
+        peer.write_all(b"SSH-2.0-test\r\n").await.unwrap();
+        // SSH_MSG_DISCONNECT (ByApplication), empty message/language, six padding bytes.
+        peer.write_all(&[
+            0, 0, 0, 20, 6, 1, 0, 0, 0, 11, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ])
+        .await
+        .unwrap();
+        peer.shutdown().await.unwrap();
+        let result = russh::client::connect_stream(
+            super::build_ssh_client_config().into(),
+            client,
+            super::ClientHandler::new("peer.invalid:22", None, Default::default()),
+        )
+        .await;
+        assert!(matches!(result, Err(russh::Error::Disconnect)));
     }
 
     #[test]

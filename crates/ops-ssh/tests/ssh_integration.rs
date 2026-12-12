@@ -76,6 +76,45 @@ async fn terminal_roundtrip_resize_and_close() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn terminal_rejects_changed_host_key_until_confirmed() {
+    use ops_core::keychain::{get_ssh_host_key, store_ssh_host_key};
+    use ops_ssh::ssh;
+
+    let Some(fx) = support::fixture("terminal-host-key-change").await else {
+        return;
+    };
+    let endpoint = ssh::endpoint_host_key_id("127.0.0.1", fx.sshd.port);
+    let old_pin = "SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    store_ssh_host_key(&endpoint, old_pin).expect("seed old pin");
+
+    let connect =
+        || terminal::terminal_connect(fx.ctx.clone(), fx.host_id.clone(), None, None, None);
+    let error = connect().await.expect_err("must reject changed host key");
+    let change = ssh::pending_host_key_change(&fx.host_id, &error)
+        .unwrap_or_else(|| panic!("missing pending host key change: {error}"));
+    assert_eq!(change.endpoint, endpoint);
+    assert_eq!(get_ssh_host_key(&endpoint).unwrap(), old_pin);
+
+    let output = std::process::Command::new("ssh-keygen")
+        .args(["-l", "-E", "sha256", "-f"])
+        .arg(fx.sshd.dir.join("hostkey.pub"))
+        .output()
+        .expect("fingerprint fixture host key");
+    assert!(output.status.success(), "{output:?}");
+    let listing = String::from_utf8(output.stdout).unwrap();
+    let expected = listing.split_whitespace().nth(1).expect("fingerprint");
+    assert_eq!(change.fingerprint, expected);
+
+    ssh::confirm_host_key_change(change).expect("confirm verified host key");
+    assert_eq!(get_ssh_host_key(&endpoint).unwrap(), expected);
+    let sid = connect().await.expect("reconnect with same credentials");
+    terminal::terminal_disconnect(&fx.ctx.terminals_mgr, sid, Some(fx.host_id.clone()))
+        .await
+        .expect("disconnect");
+    assert_eq!(get_ssh_host_key(&endpoint).unwrap(), expected);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn batch_execute_records_history_and_events() {
     let Some(fx) = support::fixture("exec").await else {
         return;

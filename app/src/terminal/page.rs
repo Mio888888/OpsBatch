@@ -9,10 +9,13 @@ use gpui_kit::component::input::{Escape, Input, InputEvent, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, PopupMenu, PopupMenuItem};
 use gpui_kit::component::resizable::{h_resizable, resizable_panel, v_resizable, ResizableState};
 use gpui_kit::component::spinner::Spinner;
-use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{
+    h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _, WindowExt as _,
+};
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_i18n::t;
+use ops_ssh::ssh::HostKeyChange;
 use ops_terminal::auth::is_ssh_authentication_failure;
 use ops_terminal::tabs::TabCloseMode;
 
@@ -27,6 +30,7 @@ use crate::forward::panel::PortForwardPanel;
 use crate::library::inline::{InlineKind, InlinePanel};
 use crate::sftp::panel::{SftpPanel, SftpPanelEvent};
 use crate::theme::css;
+use crate::widgets::toast;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BottomTab {
@@ -750,17 +754,95 @@ impl TerminalPage {
         .into_any_element()
     }
 
-    fn error_view(
+    fn verify_host_key(
         &self,
-        ix: usize,
         key: String,
-        remote: bool,
-        message: Option<String>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+        change: HostKeyChange,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let workspace = self.workspace.clone();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (workspace, key, change) = (workspace.clone(), key.clone(), change.clone());
+            let detail = |label: String, value: String| {
+                v_flex()
+                    .gap_1()
+                    .child(div().text_color(cx.theme().muted_foreground).child(label))
+                    .child(div().font_family(crate::theme::mono_font()).child(value))
+            };
+            dialog
+                .title(t!("terminal.hostKeyTitle"))
+                .w(px(520.))
+                .child(
+                    v_flex()
+                        .gap_3()
+                        .text_size(px(13.))
+                        .child(detail(
+                            t!("terminal.hostKeyEndpoint"),
+                            change.endpoint.clone(),
+                        ))
+                        .child(detail(
+                            t!("terminal.hostKeyFingerprint"),
+                            change.fingerprint.clone(),
+                        ))
+                        .child(t!("terminal.hostKeyWarning")),
+                )
+                // No default submit action: only an explicit verification may update trust.
+                .footer(
+                    h_flex()
+                        .w_full()
+                        .justify_end()
+                        .gap_2()
+                        .child(
+                            Button::new("host-key-cancel")
+                                .primary()
+                                .label(t!("common.cancel"))
+                                .on_click(|_, window, cx| window.close_dialog(cx)),
+                        )
+                        .child(
+                            Button::new("host-key-confirm")
+                                .label(t!("terminal.hostKeyConfirm"))
+                                .on_click(move |_, window, cx| {
+                                    window.close_dialog(cx);
+                                    let task = workspace.update(cx, |w, cx| {
+                                        w.confirm_host_key_and_retry(
+                                            key.clone(),
+                                            change.clone(),
+                                            cx,
+                                        )
+                                    });
+                                    window
+                                        .spawn(cx, async move |cx| {
+                                            if let Err(error) = task.await {
+                                                let _ = cx.update(|window, cx| {
+                                                    toast::error(
+                                                        window,
+                                                        cx,
+                                                        t!("common.operationFailed", error = error),
+                                                    );
+                                                });
+                                            }
+                                        })
+                                        .detach();
+                                }),
+                        )
+                        .into_any_element(),
+                )
+        });
+    }
+
+    fn error_view(&self, ix: usize, key: String, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
-        let can_edit_auth = remote && is_ssh_authentication_failure(message.as_deref());
-        let shown = message
+        let Some(tab) = self.workspace.read(cx).tab(&key) else {
+            return div().into_any_element();
+        };
+        let remote = tab.kind == TabKind::Remote;
+        let change = tab.pending_host_key_change();
+        let updating = tab.updating_host_key();
+        let can_edit_auth = remote && is_ssh_authentication_failure(tab.error.as_deref());
+        let shown = tab
+            .error
+            .clone()
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| t!("terminal.errorFallback"));
         let retry_key = key.clone();
@@ -797,11 +879,27 @@ impl TerminalPage {
                             Button::new("terminal-retry")
                                 .primary()
                                 .label(t!("terminal.retry"))
+                                .disabled(updating)
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let k = retry_key.clone();
                                     this.workspace.update(cx, |w, cx| w.retry(&k, cx));
                                 })),
                         )
+                        .when_some(change, |d, change| {
+                            d.child(
+                                Button::new("terminal-verify-host-key")
+                                    .label(t!("terminal.hostKeyVerify"))
+                                    .loading(updating)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.verify_host_key(
+                                            key.clone(),
+                                            change.clone(),
+                                            window,
+                                            cx,
+                                        );
+                                    })),
+                            )
+                        })
                         .when(can_edit_auth, |d| {
                             d.child(
                                 Button::new("terminal-edit-auth")
@@ -846,10 +944,7 @@ impl TerminalPage {
                 },
                 cx,
             ),
-            ConnState::Error => {
-                let (remote, msg) = (tab.kind == TabKind::Remote, tab.error.clone());
-                self.error_view(ix, key, remote, msg, cx)
-            }
+            ConnState::Error => self.error_view(ix, key, cx),
             ConnState::Connected => {
                 let Some(main) = tab.pane.clone() else {
                     return div().into_any_element();

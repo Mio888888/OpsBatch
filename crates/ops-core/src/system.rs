@@ -9,9 +9,7 @@ pub struct LocalPerformanceSnapshot {
     pub timestamp: u64,
 }
 pub async fn get_local_performance_snapshot() -> Result<LocalPerformanceSnapshot, String> {
-    tokio::task::spawn_blocking(read_process_performance_snapshot)
-        .await
-        .map_err(|e| format!("performance task failed: {}", e))
+    crate::rt::run_blocking(read_process_performance_snapshot).await
 }
 
 fn read_process_performance_snapshot() -> LocalPerformanceSnapshot {

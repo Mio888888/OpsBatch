@@ -1,7 +1,7 @@
 use crate::db::Database;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
@@ -40,8 +40,8 @@ fn builtin_danger_rules() -> &'static [(&'static str, String, &'static str)] {
             ("shutdown", r"\bshutdown\s+".to_string(), r"shutdown\s+"),
             ("reboot", r"\breboot\b".to_string(), r"reboot\b"),
             ("init 0/6", r"\binit\s+[06]\b".to_string(), r"init\s+[06]\b"),
-            ("drop database", r"(?:DROP|drop)\s+(?:DATABASE|database|SCHEMA|schema)".to_string(), r"(?:DROP|drop)\s+(?:DATABASE|database|SCHEMA|schema)"),
-            ("truncate table", r"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w".to_string(), r"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w"),
+            ("drop database", r"(?i)\bdrop\s+(?:database|schema)\b".to_string(), r"(?:DROP|drop)\s+(?:DATABASE|database|SCHEMA|schema)"),
+            ("truncate table", r"(?i)\btruncate\s+(?:table\s+)?\w".to_string(), r"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w"),
             ("systemctl stop critical", r"\bsystemctl\s+(?:stop|disable|mask)\s+(?:--now\s+)?(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b".to_string(), r"systemctl\s+(?:stop|disable|mask)\s+(?:sshd|nginx|docker|firewalld|NetworkManager|systemd)\b"),
             ("iptables flush", r"\b(?:iptables\s+(?:-F|--flush)|nft\s+flush\s+ruleset)".to_string(), r"iptables\s+-F"),
             ("rm -rf var/log", format!(r"(?:^|[\s;|&(])(?:sudo\s+)?(?:/usr/bin/|/bin/)?rm\s+{rm_flags}\s+/var/log"), r"rm\s+-rf\s+/var/log"),
@@ -230,7 +230,7 @@ pub async fn save_general_settings(
     .await?
 }
 pub async fn list_system_font_families() -> Result<Vec<FontFamilyInfo>, String> {
-    tokio::task::spawn_blocking(|| {
+    crate::rt::run_blocking(|| {
         let mut families: HashMap<String, BTreeSet<String>> = HashMap::new();
         collect_platform_font_families(&mut families);
         for dir in font_search_dirs() {
@@ -239,7 +239,6 @@ pub async fn list_system_font_families() -> Result<Vec<FontFamilyInfo>, String> 
         font_family_infos(families)
     })
     .await
-    .map_err(|e| format!("font scan task failed: {e}"))
 }
 
 #[cfg(target_os = "macos")]
@@ -371,7 +370,28 @@ fn font_search_dirs() -> Vec<PathBuf> {
     dirs
 }
 
+const MAX_FONT_SCAN_DEPTH: usize = 8;
+
 fn collect_font_files(dir: &Path, families: &mut HashMap<String, BTreeSet<String>>) {
+    let mut visited = HashSet::new();
+    collect_font_files_inner(dir, families, 0, &mut visited);
+}
+
+fn collect_font_files_inner(
+    dir: &Path,
+    families: &mut HashMap<String, BTreeSet<String>>,
+    depth: usize,
+    visited: &mut HashSet<PathBuf>,
+) {
+    if depth > MAX_FONT_SCAN_DEPTH {
+        return;
+    }
+    let Ok(canonical) = std::fs::canonicalize(dir) else {
+        return;
+    };
+    if !visited.insert(canonical) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -379,7 +399,7 @@ fn collect_font_files(dir: &Path, families: &mut HashMap<String, BTreeSet<String
     for entry in entries.flatten() {
         let path = entry.path();
         if path.is_dir() {
-            collect_font_files(&path, families);
+            collect_font_files_inner(&path, families, depth + 1, visited);
             continue;
         }
         if is_font_file(&path) {
@@ -556,12 +576,48 @@ fn font_style_rank(style: &str) -> u8 {
         _ => 8,
     }
 }
+fn resolve_comparable_path(path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+        let parent_ref = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent_ref) {
+            return canon_parent.join(name);
+        }
+    }
+    path.to_path_buf()
+}
+
+fn is_active_database_target(data_dir: &Path, dest_path: &Path) -> bool {
+    let target = resolve_comparable_path(dest_path);
+    ["opsbatch.db", "opsbatch.db-wal", "opsbatch.db-shm"]
+        .iter()
+        .any(|name| resolve_comparable_path(&data_dir.join(name)) == target)
+}
+
 pub async fn export_database_backup(core: &crate::Core, destination: String) -> Result<(), String> {
     let pool = core.db.pool.clone();
-    tokio::task::spawn_blocking(move || -> Result<(), String> {
+    let data_dir = core.data_dir().to_path_buf();
+    crate::rt::run_blocking(move || -> Result<(), String> {
         let dest_path = PathBuf::from(&destination);
+        if is_active_database_target(&data_dir, &dest_path) {
+            return Err(
+                "禁止覆盖当前正在使用的数据库文件（opsbatch.db / -wal / -shm）".to_string(),
+            );
+        }
         if let Some(parent) = dest_path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        // 创建父目录后再次校验真实路径，防止通过新建软链间接覆盖活跃数据库。
+        if is_active_database_target(&data_dir, &dest_path) {
+            return Err(
+                "禁止覆盖当前正在使用的数据库文件（opsbatch.db / -wal / -shm）".to_string(),
+            );
         }
         let tmp_name = format!(
             ".{}.backup.{}.{}",
@@ -582,14 +638,15 @@ pub async fn export_database_backup(core: &crate::Core, destination: String) -> 
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.to_string());
         }
+        let _ = crate::security::set_private_file_permissions(&tmp_path);
         if let Err(e) = std::fs::rename(&tmp_path, &dest_path) {
             let _ = std::fs::remove_file(&tmp_path);
             return Err(e.to_string());
         }
+        let _ = crate::security::set_private_file_permissions(&dest_path);
         Ok(())
     })
-    .await
-    .map_err(|e| format!("database backup task failed: {e}"))?
+    .await?
 }
 
 pub fn minimize_to_tray_from_map(map: &HashMap<String, String>) -> bool {
@@ -625,5 +682,79 @@ mod tray_setting_tests {
         m.insert("minimizeToTray".to_string(), "true".to_string());
         save_general_settings(&core.db, m).await.unwrap();
         assert!(minimize_to_tray(&core.db));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_font_files_avoids_symlink_cycles_and_respects_depth_limit() {
+        let root =
+            std::env::temp_dir().join(format!("opsbatch-font-cycle-{}", uuid::Uuid::new_v4()));
+        let nested = root.join("sub");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::os::unix::fs::symlink(&root, nested.join("loop")).unwrap();
+        std::fs::write(nested.join("DemoFont-Regular.ttf"), b"").unwrap();
+
+        let mut deep = root.clone();
+        for i in 0..12 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("TooDeep-Regular.ttf"), b"").unwrap();
+
+        let mut families = HashMap::new();
+        collect_font_files(&root, &mut families);
+        assert!(families.contains_key("DemoFont"));
+        assert!(!families.contains_key("TooDeep"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn export_database_backup_refuses_active_db_and_sets_private_mode() {
+        let core = crate::Core::open_temp("backup-guard").unwrap();
+        for target in ["opsbatch.db", "opsbatch.db-wal", "opsbatch.db-shm"] {
+            let path = core.data_dir().join(target);
+            let err = export_database_backup(&core, path.to_string_lossy().into_owned())
+                .await
+                .unwrap_err();
+            assert!(err.contains("禁止覆盖"), "{err}");
+        }
+        let backup = core.data_dir().join("safe-backup.db");
+        export_database_backup(&core, backup.to_string_lossy().into_owned())
+            .await
+            .unwrap();
+        assert!(backup.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&backup).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = std::fs::remove_dir_all(core.data_dir());
+    }
+
+    #[test]
+    fn builtin_sql_danger_rules_use_case_insensitive_word_boundaries() {
+        let rules = builtin_danger_rules();
+        let drop_re = regex::Regex::new(
+            &rules
+                .iter()
+                .find(|(name, _, _)| *name == "drop database")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(drop_re.is_match("Drop Database prod"));
+        assert!(!drop_re.is_match("airdrop database"));
+
+        let trunc_re = regex::Regex::new(
+            &rules
+                .iter()
+                .find(|(name, _, _)| *name == "truncate table")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        assert!(trunc_re.is_match("Truncate Table logs"));
+        assert!(!trunc_re.is_match("mytruncate table logs"));
     }
 }

@@ -241,9 +241,26 @@ pub fn is_update_cancelled_error(err: &str) -> bool {
     err == UPDATE_CANCELLED_ERROR
 }
 
-fn update_http_client() -> &'static reqwest::Client {
-    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
-    CLIENT.get_or_init(|| {
+fn validate_update_source(source: &UpdateSource) -> Result<(), String> {
+    let release_mode = !cfg!(any(debug_assertions, test));
+    for (label, raw) in [
+        ("releases_page_url", source.releases_page_url.as_str()),
+        ("releases_atom_url", source.releases_atom_url.as_str()),
+        ("download_base", source.download_base.as_str()),
+    ] {
+        let parsed =
+            reqwest::Url::parse(raw).map_err(|e| format!("更新源 URL ({label}) 格式无效: {e}"))?;
+        validate_update_url_for_mode(&parsed, release_mode)
+            .map_err(|e| format!("更新源 URL ({label}) 不安全: {e}"))?;
+    }
+    Ok(())
+}
+
+fn update_http_client() -> Result<&'static reqwest::Client, String> {
+    static CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+        std::sync::OnceLock::new();
+    let res = CLIENT.get_or_init(|| {
+        crate::tls::install_default_crypto_provider();
         let policy = reqwest::redirect::Policy::custom(|attempt| {
             if attempt.previous().len() >= 5 {
                 return attempt.error("更新请求重定向次数过多");
@@ -269,8 +286,9 @@ fn update_http_client() -> &'static reqwest::Client {
             .read_timeout(std::time::Duration::from_secs(45))
             .redirect(policy)
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+            .map_err(|e| format!("初始化更新 HTTP 客户端失败: {e}"))
+    });
+    res.as_ref().map_err(Clone::clone)
 }
 
 async fn read_limited_text(
@@ -331,8 +349,10 @@ pub async fn check_app_update_from(
     source: &UpdateSource,
     current_version: &str,
 ) -> Result<AppUpdateInfo, String> {
+    validate_update_source(source)?;
+    let client = update_http_client()?;
     let current_version = current_version.to_string();
-    let response = update_http_client()
+    let response = client
         .get(&source.releases_page_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
         .timeout(METADATA_REQUEST_TIMEOUT)
@@ -370,7 +390,7 @@ pub async fn check_app_update_from(
 }
 
 async fn fetch_release_notes(source: &UpdateSource, tag: &str) -> Result<ReleaseNotes, String> {
-    let resp = update_http_client()
+    let resp = update_http_client()?
         .get(&source.releases_atom_url)
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
         .timeout(METADATA_REQUEST_TIMEOUT)
@@ -391,7 +411,7 @@ async fn fetch_release_notes_from_manifest(
 ) -> Result<ReleaseNotes, String> {
     let valid_tag = validate_release_tag(tag)?;
     let base = source.download_base.trim_end_matches('/');
-    let resp = update_http_client()
+    let resp = update_http_client()?
         .get(format!("{base}/{valid_tag}/latest.json"))
         .header(reqwest::header::USER_AGENT, "OpsBatch update checker")
         .timeout(METADATA_REQUEST_TIMEOUT)
@@ -543,6 +563,7 @@ pub async fn download_update_cancellable(
     if source.pubkey.is_none() {
         return Err("未配置更新校验公钥，已拒绝未签名更新包".to_string());
     }
+    validate_update_source(source)?;
     ensure_not_cancelled(cancel.as_ref())?;
     let tag = validate_release_tag(tag)?;
     if !is_remote_version_newer(tag, current_version) {
@@ -554,7 +575,7 @@ pub async fn download_update_cancellable(
     if candidates.is_empty() {
         return Err(format!("当前平台暂无可安装的更新包 ({os}/{arch})"));
     }
-    let client = update_http_client();
+    let client = update_http_client()?;
     let base = source.download_base.trim_end_matches('/');
     ensure_not_cancelled(cancel.as_ref())?;
     let sums_resp = client
@@ -597,7 +618,7 @@ pub async fn download_update_cancellable(
                     "签名绑定文件名与当前安装包不匹配（签名: {signed_file}，预期: {name}）"
                 ));
             }
-            Some((public, sig))
+            Some((public, sig, sig_b64))
         }
         None => None,
     };
@@ -608,6 +629,7 @@ pub async fn download_update_cancellable(
         .map_err(|e| format!("创建下载目录失败: {e}"))?;
     let part = dest_dir.join(format!("{}.{}.part", name, uuid::Uuid::new_v4()));
     let target = dest_dir.join(&name);
+    let sig_target = dest_dir.join(format!("{name}.sig"));
     let mut part_guard = UpdatePartGuard::new(part.clone());
     let result = async {
         use tokio::io::AsyncWriteExt;
@@ -633,7 +655,7 @@ pub async fn download_update_cancellable(
             .map_err(|e| format!("写入下载文件失败: {e}"))?;
         let mut hasher = Sha256::new();
         let mut verifier = match &signature {
-            Some((public, sig)) => Some(
+            Some((public, sig, _)) => Some(
                 public
                     .verify_stream(sig)
                     .map_err(|e| format!("签名校验失败: {e}"))?,
@@ -691,6 +713,30 @@ pub async fn download_update_cancellable(
             return Err(format!("安装包校验失败 (SHA-256 不匹配): {name}"));
         }
         ensure_not_cancelled(cancel.as_ref())?;
+        // 若启用公钥校验，同步落盘同目录 `<installer>.sig` 供重启提权助手二次验签。
+        if let Some((_, _, sig_b64)) = &signature {
+            let sig_part = dest_dir.join(format!("{name}.sig.{}.part", uuid::Uuid::new_v4()));
+            let mut sig_guard = UpdatePartGuard::new(sig_part.clone());
+            let mut sig_file = tokio::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&sig_part)
+                .await
+                .map_err(|e| format!("写入签名文件失败: {e}"))?;
+            sig_file
+                .write_all(sig_b64.as_bytes())
+                .await
+                .map_err(|e| format!("写入签名文件失败: {e}"))?;
+            sig_file
+                .sync_all()
+                .await
+                .map_err(|e| format!("同步签名文件失败: {e}"))?;
+            drop(sig_file);
+            tokio::fs::rename(&sig_part, &sig_target)
+                .await
+                .map_err(|e| format!("保存签名文件失败: {e}"))?;
+            sig_guard.commit();
+        }
         tokio::fs::rename(&part, &target)
             .await
             .map_err(|e| format!("保存安装包失败: {e}"))?;
@@ -716,7 +762,7 @@ pub fn open_installer(path: &Path) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
         #[cfg(target_os = "macos")]
-        let status = Command::new("open").arg(path).status();
+        let status = Command::new("/usr/bin/open").arg(path).status();
         #[cfg(all(unix, not(target_os = "macos")))]
         let status = {
             use std::os::unix::fs::PermissionsExt;
@@ -733,14 +779,98 @@ pub fn open_installer(path: &Path) -> Result<(), String> {
     }
 }
 
-fn is_remote_version_newer(remote: &str, current: &str) -> bool {
-    let remote_segments = parse_version_segments(remote);
-    let current_segments = parse_version_segments(current);
-    let max_len = remote_segments.len().max(current_segments.len()).max(3);
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ParsedSemVer {
+    core: Vec<u64>,
+    prerelease: Vec<String>,
+}
 
+/// 严格解析 SemVer 版本号：拒绝任何非纯数字主版本段（如 `v1.a.9`）。
+fn parse_semver(value: &str) -> Option<ParsedSemVer> {
+    let trimmed = value.trim();
+    let without_prefix = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let without_build = without_prefix.split('+').next()?;
+    let (core_raw, pre_raw) = match without_build.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (without_build, None),
+    };
+    if core_raw.is_empty() {
+        return None;
+    }
+    let mut core = Vec::new();
+    for seg in core_raw.split('.') {
+        if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        core.push(seg.parse::<u64>().ok()?);
+    }
+    while core.len() < 3 {
+        core.push(0);
+    }
+    let prerelease = match pre_raw {
+        Some(raw) => {
+            if raw.is_empty() {
+                return None;
+            }
+            let mut ids = Vec::new();
+            for id in raw.split('.') {
+                if id.is_empty() || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                    return None;
+                }
+                ids.push(id.to_string());
+            }
+            ids
+        }
+        None => Vec::new(),
+    };
+    Some(ParsedSemVer { core, prerelease })
+}
+
+fn compare_prerelease(a: &[String], b: &[String]) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    // SemVer 2.0.0：无预发布标识的正式版高于同主版本的预发布版。
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return Ordering::Equal,
+        (true, false) => return Ordering::Greater,
+        (false, true) => return Ordering::Less,
+        (false, false) => {}
+    }
+    for (left, right) in a.iter().zip(b.iter()) {
+        let left_num = left
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| left.parse::<u64>().ok())
+            .flatten();
+        let right_num = right
+            .bytes()
+            .all(|c| c.is_ascii_digit())
+            .then(|| right.parse::<u64>().ok())
+            .flatten();
+        let ord = match (left_num, right_num) {
+            (Some(l), Some(r)) => l.cmp(&r),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => left.cmp(right),
+        };
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
+}
+
+fn is_remote_version_newer(remote: &str, current: &str) -> bool {
+    let (Some(remote_ver), Some(current_ver)) = (parse_semver(remote), parse_semver(current))
+    else {
+        return false;
+    };
+    let max_len = remote_ver.core.len().max(current_ver.core.len());
     for index in 0..max_len {
-        let remote_part = *remote_segments.get(index).unwrap_or(&0);
-        let current_part = *current_segments.get(index).unwrap_or(&0);
+        let remote_part = *remote_ver.core.get(index).unwrap_or(&0);
+        let current_part = *current_ver.core.get(index).unwrap_or(&0);
         if remote_part > current_part {
             return true;
         }
@@ -748,23 +878,8 @@ fn is_remote_version_newer(remote: &str, current: &str) -> bool {
             return false;
         }
     }
-
-    false
-}
-
-fn parse_version_segments(value: &str) -> Vec<u64> {
-    let stable_version = value
-        .trim()
-        .trim_start_matches('v')
-        .trim_start_matches('V')
-        .split(['-', '+'])
-        .next()
-        .unwrap_or_default();
-
-    stable_version
-        .split('.')
-        .filter_map(|segment| segment.parse::<u64>().ok())
-        .collect()
+    compare_prerelease(&remote_ver.prerelease, &current_ver.prerelease)
+        == std::cmp::Ordering::Greater
 }
 
 fn parse_release_tag_from_url(value: &str) -> Option<String> {
@@ -879,9 +994,27 @@ mod tests {
     }
 
     #[test]
-    fn ignores_prerelease_suffix_when_comparing_numeric_segments() {
+    fn compares_semver_prerelease_and_rejects_malformed_versions() {
         assert!(is_remote_version_newer("v0.1.3-beta.1", "0.1.2"));
         assert!(!is_remote_version_newer("v0.1.2-beta.1", "0.1.2"));
+        assert!(is_remote_version_newer("1.2.0", "1.2.0-beta.1"));
+        assert!(is_remote_version_newer("1.2.0-beta.10", "1.2.0-beta.2"));
+        assert!(is_remote_version_newer("1.2.0-rc.1", "1.2.0-beta.9"));
+        assert!(!is_remote_version_newer("v1.a.9", "1.0.0"));
+        assert!(!is_remote_version_newer("1.0.0", "v1.a.9"));
+        assert!(!is_remote_version_newer("1.2.0-", "1.1.0"));
+    }
+
+    #[test]
+    fn check_app_update_from_rejects_invalid_source_url() {
+        let bad = UpdateSource {
+            releases_page_url: "ftp://example.com/releases/latest".into(),
+            releases_atom_url: "https://example.com/releases.atom".into(),
+            download_base: "https://example.com/releases/download".into(),
+            pubkey: None,
+        };
+        let err = crate::rt::block_on(check_app_update_from(&bad, "1.0.0")).unwrap_err();
+        assert!(err.contains("不支持的更新 URL 协议"), "{err}");
     }
 
     #[test]

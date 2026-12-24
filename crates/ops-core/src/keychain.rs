@@ -6,7 +6,10 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
+
+use parking_lot::Mutex;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SecretError {
@@ -33,6 +36,16 @@ impl From<SecretError> for String {
     }
 }
 
+static VAULT_UNLOCKED: AtomicBool = AtomicBool::new(true);
+
+fn ensure_unlocked() -> Result<(), SecretError> {
+    if is_local_vault_unlocked() {
+        Ok(())
+    } else {
+        Err(SecretError::Locked)
+    }
+}
+
 fn store() -> &'static Mutex<HashMap<String, String>> {
     static STORE: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
     STORE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -43,27 +56,23 @@ fn key(kind: &str, id: &str) -> String {
 }
 
 fn put(kind: &str, id: &str, value: &str) -> Result<(), String> {
-    store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .insert(key(kind, id), value.to_string());
+    ensure_unlocked().map_err(String::from)?;
+    store().lock().insert(key(kind, id), value.to_string());
     Ok(())
 }
 
 fn get(kind: &str, id: &str) -> Result<String, SecretError> {
+    ensure_unlocked()?;
     store()
         .lock()
-        .unwrap_or_else(|e| e.into_inner())
         .get(&key(kind, id))
         .cloned()
         .ok_or(SecretError::Missing)
 }
 
 fn del(kind: &str, id: &str) -> Result<(), String> {
-    store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .remove(&key(kind, id));
+    ensure_unlocked().map_err(String::from)?;
+    store().lock().remove(&key(kind, id));
     Ok(())
 }
 
@@ -72,7 +81,7 @@ pub(crate) fn init_local_vault_dir(_app_data_dir: PathBuf) -> Result<(), String>
 }
 
 pub fn is_local_vault_unlocked() -> bool {
-    true
+    VAULT_UNLOCKED.load(Ordering::Acquire)
 }
 
 pub fn is_locked_error_message(message: &str) -> bool {
@@ -80,14 +89,17 @@ pub fn is_locked_error_message(message: &str) -> bool {
 }
 
 pub fn is_local_vault_unlocked_command() -> bool {
-    true
+    is_local_vault_unlocked()
 }
 
 pub fn unlock_local_vault(_master_key: Option<String>) -> Result<(), String> {
+    VAULT_UNLOCKED.store(true, Ordering::Release);
     Ok(())
 }
 
-pub fn lock_local_vault() {}
+pub fn lock_local_vault() {
+    VAULT_UNLOCKED.store(false, Ordering::Release);
+}
 
 pub fn store_api_key(provider: &str, api_key: &str) -> Result<(), String> {
     put("api_key", provider, api_key)
@@ -96,10 +108,10 @@ pub fn get_api_key(provider: &str) -> Result<String, SecretError> {
     get("api_key", provider)
 }
 pub fn has_api_key(provider: &str) -> bool {
-    store()
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .contains_key(&key("api_key", provider))
+    if !is_local_vault_unlocked() {
+        return false;
+    }
+    store().lock().contains_key(&key("api_key", provider))
 }
 pub fn delete_api_key(provider: &str) -> Result<(), String> {
     del("api_key", provider)
@@ -170,7 +182,8 @@ pub fn delete_ssh_host_key(host_id: &str) -> Result<(), String> {
 
 /// 批量删除指定主机关联的所有密钥条目（保持与 `keychain_real` 签名一致）。
 pub fn delete_host_secrets(host_id: &str, endpoint_host_key: Option<&str>) -> Result<(), String> {
-    let mut map = store().lock().unwrap_or_else(|e| e.into_inner());
+    ensure_unlocked().map_err(String::from)?;
+    let mut map = store().lock();
     for kind in [
         "host_password",
         "host_private_key",
@@ -184,4 +197,37 @@ pub fn delete_host_secrets(host_id: &str, endpoint_host_key: Option<&str>) -> Re
         map.remove(&key("ssh_host_key", ep_key));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn memory_stub_respects_lock_and_unlock_state() {
+        // 使用独立状态测试并确保结束时恢复解锁态，避免影响同进程其他单测。
+        unlock_local_vault(None).unwrap();
+        assert!(is_local_vault_unlocked());
+        store_api_key("stub-lock-test", "secret-val").unwrap();
+        assert!(has_api_key("stub-lock-test"));
+
+        lock_local_vault();
+        assert!(!is_local_vault_unlocked());
+        assert!(!is_local_vault_unlocked_command());
+        assert!(!has_api_key("stub-lock-test"));
+        assert!(matches!(
+            get_api_key("stub-lock-test"),
+            Err(SecretError::Locked)
+        ));
+        assert!(is_locked_error_message(
+            &store_api_key("stub-lock-test", "new").unwrap_err()
+        ));
+        assert!(is_locked_error_message(
+            &delete_host_secrets("stub-lock-test", None).unwrap_err()
+        ));
+
+        unlock_local_vault(None).unwrap();
+        assert_eq!(get_api_key("stub-lock-test").unwrap(), "secret-val");
+        delete_api_key("stub-lock-test").unwrap();
+    }
 }

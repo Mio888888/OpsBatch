@@ -125,14 +125,18 @@ pub fn emit_frontend_log(core: &Core, level: &str, source: &str, message: &str) 
     }
 }
 
-fn truncate_frontend_log_message(message: &str) -> String {
-    if message.len() <= MAX_FRONTEND_LOG_MESSAGE_CHARS {
+fn truncate_chars(message: &str, max_chars: usize) -> String {
+    if message.len() <= max_chars {
         return message.to_string();
     }
-    message
-        .chars()
-        .take(MAX_FRONTEND_LOG_MESSAGE_CHARS)
-        .collect::<String>()
+    match message.char_indices().nth(max_chars) {
+        Some((byte_idx, _)) => message[..byte_idx].to_string(),
+        None => message.to_string(),
+    }
+}
+
+fn truncate_frontend_log_message(message: &str) -> String {
+    truncate_chars(message, MAX_FRONTEND_LOG_MESSAGE_CHARS)
 }
 
 fn normalize_level(level: &str) -> &'static str {
@@ -160,11 +164,7 @@ fn format_single_line_diagnostic(message: &str) -> String {
         return message.to_string();
     }
     let replaced = message.replace(['\r', '\n'], " ");
-    if replaced.len() <= 2000 {
-        replaced
-    } else {
-        replaced.chars().take(2000).collect()
-    }
+    truncate_chars(&replaced, 2000)
 }
 
 fn redact_diagnostic_message(message: &str) -> String {
@@ -181,24 +181,69 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &[u8]) -> bool {
         .any(|w| w.eq_ignore_ascii_case(needle_lower))
 }
 
-/// Mask bearer tokens, API keys, tokens and passwords before a message is stored or shown
-/// (port of `sanitizeLogMessage` in `utils/globalLogger.ts`), then cap it at 12 000 characters.
+/// Mask bearer tokens, API keys, tokens, passwords, secrets, passphrases, access keys and private keys
+/// before a message is stored or shown (port of `sanitizeLogMessage` in `utils/globalLogger.ts`), then cap it
+/// at 12 000 characters.
 pub fn sanitize_log_message(message: &str) -> String {
     use regex::Regex;
     use std::borrow::Cow;
     use std::sync::OnceLock;
-    static PATTERNS: OnceLock<[(Regex, &str); 7]> = OnceLock::new();
+    static PATTERNS: OnceLock<[(Regex, &str); 9]> = OnceLock::new();
     let patterns = PATTERNS.get_or_init(|| {
         [
             (Regex::new(r#"(?i)(Bearer\s+)[^\s"']+"#).unwrap(), "${1}***"),
-            (Regex::new(r#"(?i)("(?:[^"]*)(?:api[_-]?key|apikey|token|password)[^"]*"\s*:\s*")[^"]*(")"#).unwrap(), "${1}***${2}"),
-            (Regex::new(r#"(?i)((?:api[_-]?key|token|password)\s*[:=]\s*)[^\s,"']+"#).unwrap(), "${1}***"),
-            (Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----").unwrap(), "[REDACTED PRIVATE KEY]"),
+            (
+                Regex::new(
+                    r#"(?i)("(?:[^"]*)(?:api[_-]?key|apikey|access[_-]?key|accesskey|private[_-]?key|privatekey|token|password|passphrase|secret)[^"]*"\s*:\s*")[^"]*(")"#,
+                )
+                .unwrap(),
+                "${1}***${2}",
+            ),
+            // 双引号包裹键值：`password="my secret"`
+            (
+                Regex::new(
+                    r#"(?i)((?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|token|password|passphrase|secret)\s*[:=]\s*")[^"]*(")"#,
+                )
+                .unwrap(),
+                "${1}***${2}",
+            ),
+            // 单引号包裹键值：`token='my secret'`
+            (
+                Regex::new(
+                    r#"(?i)((?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|token|password|passphrase|secret)\s*[:=]\s*')[^']*(')"#,
+                )
+                .unwrap(),
+                "${1}***${2}",
+            ),
+            // 无引号键值：`password=hunter2`
+            (
+                Regex::new(
+                    r#"(?i)((?:api[_-]?key|apikey|access[_-]?key|private[_-]?key|token|password|passphrase|secret)\s*[:=]\s*)[^\s,"']+"#,
+                )
+                .unwrap(),
+                "${1}***",
+            ),
+            (
+                Regex::new(
+                    r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+                )
+                .unwrap(),
+                "[REDACTED PRIVATE KEY]",
+            ),
             // 兜底脱敏缺少结束分隔符的截断 PEM 私钥
-            (Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*").unwrap(), "[REDACTED PRIVATE KEY]"),
-            (Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+):[^@/\s]+@").unwrap(), "${1}:***@" ),
+            (
+                Regex::new(r"(?s)-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*").unwrap(),
+                "[REDACTED PRIVATE KEY]",
+            ),
+            (
+                Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://[^:/\s@]+):[^@/\s]+@").unwrap(),
+                "${1}:***@",
+            ),
             // 补充脱敏不含冒号的单 Token URL（例如 https://ghp_xxx@github.com/org/repo.git）
-            (Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^:/\s@]+@").unwrap(), "${1}***@"),
+            (
+                Regex::new(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^:/\s@]+@").unwrap(),
+                "${1}***@",
+            ),
         ]
     });
     fn apply<'a>(out: &mut Cow<'a, str>, (re, replacement): &(Regex, &str)) {
@@ -207,30 +252,33 @@ pub fn sanitize_log_message(message: &str) -> String {
         }
     }
     let mut out = Cow::Borrowed(message);
-    // 快速短路预检：常规纯文本日志无需顺序扫描全部 7 条正则。
+    // 快速短路预检：常规纯文本日志无需顺序扫描全部正则。
     if contains_ascii_ci(&out, b"bearer") {
         apply(&mut out, &patterns[0]);
     }
     if out.contains([':', '='])
         && (contains_ascii_ci(&out, b"api")
             || contains_ascii_ci(&out, b"token")
-            || contains_ascii_ci(&out, b"password"))
+            || contains_ascii_ci(&out, b"password")
+            || contains_ascii_ci(&out, b"passphrase")
+            || contains_ascii_ci(&out, b"secret")
+            || contains_ascii_ci(&out, b"access")
+            || contains_ascii_ci(&out, b"private"))
     {
         apply(&mut out, &patterns[1]);
         apply(&mut out, &patterns[2]);
-    }
-    if out.contains("-----BEGIN ") {
         apply(&mut out, &patterns[3]);
         apply(&mut out, &patterns[4]);
     }
-    if out.contains("://") && out.contains('@') {
+    if out.contains("-----BEGIN ") {
         apply(&mut out, &patterns[5]);
         apply(&mut out, &patterns[6]);
     }
-    if out.len() <= MAX_LOG_MESSAGE_CHARS {
-        return out.into_owned();
+    if out.contains("://") && out.contains('@') {
+        apply(&mut out, &patterns[7]);
+        apply(&mut out, &patterns[8]);
     }
-    out.chars().take(MAX_LOG_MESSAGE_CHARS).collect()
+    truncate_chars(&out, MAX_LOG_MESSAGE_CHARS)
 }
 
 const MAX_DIAGNOSTICS_LOG_BYTES: u64 = 5 * 1024 * 1024;
@@ -257,7 +305,15 @@ fn append_sanitized_diagnostic_log(data_dir: &Path, source: &str, message: &str)
         let _ = std::fs::rename(&path, &rotated);
     }
     let timestamp = chrono::Local::now().format("%Y-%m-%d %H:%M:%S%.3f");
-    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+    let mut opts = OpenOptions::new();
+    opts.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    if let Ok(mut file) = opts.open(&path) {
+        let _ = crate::security::set_private_file_permissions(&path);
         let _ = writeln!(file, "{timestamp} [{source}] {message}");
     }
 }
@@ -282,6 +338,33 @@ mod tests {
             sanitize_log_message("https://ghp_secret@github.com/org/repo.git and -----BEGIN RSA PRIVATE KEY-----\nMIIE"),
             "https://***@github.com/org/repo.git and [REDACTED PRIVATE KEY]"
         );
+        assert_eq!(
+            sanitize_log_message(
+                r#"password="my secret" token='abc def' secret=s1 passphrase="pp 2" access_key='ak3' private-key=pk4"#
+            ),
+            r#"password="***" token='***' secret=*** passphrase="***" access_key='***' private-key=***"#
+        );
+        assert_eq!(
+            sanitize_log_message(
+                r#"{"clientSecret":"s1","accessKey":"ak1","privateKey":"pk1","passphrase":"pp1"}"#
+            ),
+            r#"{"clientSecret":"***","accessKey":"***","privateKey":"***","passphrase":"***"}"#
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn diagnostics_log_uses_0600_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("opsbatch-diag-perm-{}", uuid::Uuid::new_v4()));
+        append_diagnostic_log(&dir, "t", "hello");
+        let mode = std::fs::metadata(dir.join("opsbatch-diagnostics.log"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

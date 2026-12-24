@@ -912,7 +912,7 @@ where
     let Some(object) = value.as_object_mut() else {
         return Ok(None);
     };
-    let Some(secret) = object
+    let Some(mut secret) = object
         .get(field)
         .and_then(|value| value.as_str())
         .map(str::trim)
@@ -922,7 +922,9 @@ where
         return Ok(None);
     };
 
-    store(id, &secret)?;
+    let store_res = store(id, &secret);
+    crate::security::zeroize_string(&mut secret);
+    store_res?;
     object.insert(
         field.to_string(),
         serde_json::Value::String(SECRET_PLACEHOLDER.to_string()),
@@ -945,6 +947,19 @@ impl r2d2::CustomizeConnection<Connection, rusqlite::Error> for DbConnectionCust
 
 impl Database {
     pub fn new(db_path: &std::path::PathBuf) -> Result<Self, String> {
+        // 首次创建数据库文件时即以 0o600 权限初始化，避免出现短暂的全局可读窗口。
+        if !db_path.exists() {
+            let mut opts = std::fs::OpenOptions::new();
+            opts.create_new(true).write(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            if let Ok(file) = opts.open(db_path) {
+                drop(file);
+            }
+        }
         // Switch to WAL once, before the pool opens its connections in parallel: converting the journal mode needs
         // an exclusive lock that SQLite does not wait for with the busy handler, so eight connections racing to do
         // it logged "database is locked" on first start. The mode is persistent in the file.
@@ -952,6 +967,13 @@ impl Database {
             let conn = Connection::open(db_path).map_err(|e| e.to_string())?;
             conn.execute_batch("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL;")
                 .map_err(|e| e.to_string())?;
+        }
+        let _ = crate::security::set_private_file_permissions(db_path);
+        for suffix in ["-wal", "-shm"] {
+            let sidecar = std::path::PathBuf::from(format!("{}{}", db_path.display(), suffix));
+            if sidecar.exists() {
+                let _ = crate::security::set_private_file_permissions(&sidecar);
+            }
         }
         let manager = SqliteConnectionManager::file(db_path);
         let pool = Pool::builder()
@@ -1729,6 +1751,18 @@ impl Database {
         conn: &mut Connection,
         require_unlocked: bool,
     ) -> Result<(), String> {
+        // 非 `real-vault` 构建若显式指向已有外部 `OPSBATCH_DATA_DIR`，禁止将真实库明文抹除到易失内存桩。
+        if !cfg!(feature = "real-vault") {
+            if let Some(dir) = std::env::var_os("OPSBATCH_DATA_DIR").filter(|d| !d.is_empty()) {
+                if std::path::Path::new(&dir).exists() {
+                    log::warn!(
+                        "非 real-vault 构建检测到已有外部 OPSBATCH_DATA_DIR，跳过明文凭据擦除迁移"
+                    );
+                    return Ok(());
+                }
+            }
+        }
+
         let mut updates: Vec<(&'static str, String)> = Vec::new();
         let mut settings_updates: Vec<(&'static str, String, String)> = Vec::new();
         let mut repo_ids: Vec<String> = Vec::new();
@@ -1753,23 +1787,27 @@ impl Database {
             for row in rows {
                 let (id, password, private_key, rdp_settings, proxy_settings) =
                     row.map_err(|e| e.to_string())?;
-                if let Some(secret) =
+                if let Some(mut secret) =
                     password.filter(|value| !value.is_empty() && value != SECRET_PLACEHOLDER)
                 {
-                    if let Err(error) = crate::keychain::store_host_password(&id, &secret) {
+                    let res = crate::keychain::store_host_password(&id, &secret);
+                    crate::security::zeroize_string(&mut secret);
+                    if let Err(error) = res {
                         if !require_unlocked && crate::keychain::is_locked_error_message(&error) {
-                            break;
+                            return Ok(());
                         }
                         return Err(error);
                     }
                     updates.push(("password", id.clone()));
                 }
-                if let Some(secret) =
+                if let Some(mut secret) =
                     private_key.filter(|value| !value.is_empty() && value != SECRET_PLACEHOLDER)
                 {
-                    if let Err(error) = crate::keychain::store_host_private_key(&id, &secret) {
+                    let res = crate::keychain::store_host_private_key(&id, &secret);
+                    crate::security::zeroize_string(&mut secret);
+                    if let Err(error) = res {
                         if !require_unlocked && crate::keychain::is_locked_error_message(&error) {
-                            break;
+                            return Ok(());
                         }
                         return Err(error);
                     }
@@ -1787,7 +1825,7 @@ impl Database {
                     Ok(None) => {}
                     Err(error) => {
                         if !require_unlocked && crate::keychain::is_locked_error_message(&error) {
-                            break;
+                            return Ok(());
                         }
                         return Err(error);
                     }
@@ -1804,7 +1842,7 @@ impl Database {
                     Ok(None) => {}
                     Err(error) => {
                         if !require_unlocked && crate::keychain::is_locked_error_message(&error) {
-                            break;
+                            return Ok(());
                         }
                         return Err(error);
                     }
@@ -1823,12 +1861,14 @@ impl Database {
                 .map_err(|e| e.to_string())?;
             for row in rows {
                 let (id, token) = row.map_err(|e| e.to_string())?;
-                if let Some(secret) =
+                if let Some(mut secret) =
                     token.filter(|value| !value.is_empty() && value != SECRET_PLACEHOLDER)
                 {
-                    if let Err(error) = crate::keychain::store_github_token(&id, &secret) {
+                    let res = crate::keychain::store_github_token(&id, &secret);
+                    crate::security::zeroize_string(&mut secret);
+                    if let Err(error) = res {
                         if !require_unlocked && crate::keychain::is_locked_error_message(&error) {
-                            break;
+                            return Ok(());
                         }
                         return Err(error);
                     }
@@ -1862,5 +1902,62 @@ impl Database {
             .map_err(|e| e.to_string())?;
         }
         tx.commit().map_err(|e| e.to_string())
+    }
+}
+
+#[cfg(all(test, not(feature = "real-vault")))]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn database_file_uses_0600_on_unix_and_migration_returns_early_when_locked() {
+        let db_path =
+            std::env::temp_dir().join(format!("opsbatch-sec-db-{}.db", uuid::Uuid::new_v4()));
+        let db = Database::new(&db_path).expect("open db");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&db_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        db.init_tables().expect("init tables");
+
+        let mut conn = db.pool.get().expect("conn");
+        conn.execute(
+            "INSERT INTO hosts (id, name, ip, password) VALUES ('h-lock', 'H', '1.2.3.4', 'plain-pw')",
+            [],
+        )
+        .expect("insert host");
+        conn.execute(
+            "INSERT INTO github_repos (id, url, token) VALUES ('r-lock', 'https://example.com/r.git', 'plain-tok')",
+            [],
+        )
+        .expect("insert repo");
+
+        crate::keychain::lock_local_vault();
+        let res = db.migrate_plaintext_secrets_with_mode(&mut conn, false);
+        crate::keychain::unlock_local_vault(None).expect("restore unlock");
+        assert!(res.is_ok());
+
+        let pw: String = conn
+            .query_row("SELECT password FROM hosts WHERE id='h-lock'", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let tok: String = conn
+            .query_row(
+                "SELECT token FROM github_repos WHERE id='r-lock'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(pw, "plain-pw");
+        assert_eq!(tok, "plain-tok");
+
+        drop(conn);
+        drop(db);
+        let _ = std::fs::remove_file(&db_path);
+        let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
+        let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
     }
 }

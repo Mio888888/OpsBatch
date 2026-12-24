@@ -115,15 +115,45 @@ pub fn template(lang: Language, key: &str) -> &str {
 }
 
 /// Replace `{name}` with the matching value; unknown placeholders are kept as-is.
+/// Supports `{{` -> `{` and `}}` -> `}` literal brace escaping.
 pub fn interpolate(template: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String {
-    if values.is_empty() || !template.contains('{') {
+    if !template.contains('{') && !template.contains('}') {
         return template.to_string();
     }
     let mut out = String::with_capacity(template.len() + 16);
     let mut rest = template;
-    while let Some(start) = rest.find('{') {
-        out.push_str(&rest[..start]);
-        let after = &rest[start + 1..];
+    while !rest.is_empty() {
+        let next_open = rest.find('{');
+        let next_close = rest.find('}');
+        let (pos, ch) = match (next_open, next_close) {
+            (Some(a), Some(b)) if a < b => (a, '{'),
+            (Some(_), Some(b)) => (b, '}'),
+            (Some(a), None) => (a, '{'),
+            (None, Some(b)) => (b, '}'),
+            (None, None) => {
+                out.push_str(rest);
+                break;
+            }
+        };
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        if ch == '}' {
+            if let Some(stripped) = after.strip_prefix('}') {
+                // `}}` 转义为字面量 `}`
+                out.push('}');
+                rest = stripped;
+            } else {
+                out.push('}');
+                rest = after;
+            }
+            continue;
+        }
+        // `{{` 转义为字面量 `{`
+        if let Some(stripped) = after.strip_prefix('{') {
+            out.push('{');
+            rest = stripped;
+            continue;
+        }
         match after.find('}') {
             Some(end) if is_ident(&after[..end]) => {
                 let name = &after[..end];
@@ -145,7 +175,6 @@ pub fn interpolate(template: &str, values: &[(&str, &dyn std::fmt::Display)]) ->
             }
         }
     }
-    out.push_str(rest);
     out
 }
 
@@ -154,7 +183,12 @@ fn is_ident(s: &str) -> bool {
 }
 
 pub fn translate(lang: Language, key: &str, values: &[(&str, &dyn std::fmt::Display)]) -> String {
-    interpolate(template(lang, key), values)
+    let raw = template(lang, key);
+    if values.is_empty() {
+        // 无参数词条保留原始模板（例如表达式示例中的 `{{lastResult.exitCode}}`）。
+        return raw.to_string();
+    }
+    interpolate(raw, values)
 }
 
 // ---- process-wide current language ----
@@ -313,6 +347,16 @@ mod tests {
         assert_eq!(
             interpolate("json {\"a\": 1}", &[("a", &9)]),
             "json {\"a\": 1}"
+        );
+        assert_eq!(
+            interpolate("{{count}} = {count}", &[("count", &5)]),
+            "{count} = 5"
+        );
+        assert_eq!(interpolate("{{literal}}", &[]), "{literal}");
+        assert_eq!(interpolate("{{{x}}}", &[("x", &7)]), "{7}");
+        assert_eq!(
+            translate(Language::ZhCn, "nodeEdit.conditionPlaceholder", &[]),
+            template(Language::ZhCn, "nodeEdit.conditionPlaceholder")
         );
     }
 

@@ -1,7 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+const MAX_RECORDING_READ_BYTES: u64 = 16 * 1024 * 1024;
 
 fn validate_recording_id(label: &str, id: &str) -> Result<(), String> {
     let trimmed = id.trim();
@@ -67,7 +69,16 @@ pub fn write_asciinema_recording(
         },
     };
 
-    let mut writer = BufWriter::new(File::create(&filepath).map_err(|e| e.to_string())?);
+    let mut file_opts = OpenOptions::new();
+    file_opts.create(true).truncate(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        file_opts.mode(0o600);
+    }
+    let file = file_opts.open(&filepath).map_err(|e| e.to_string())?;
+    let _ = crate::security::set_private_file_permissions(&filepath);
+    let mut writer = BufWriter::new(file);
     serde_json::to_writer(&mut writer, &header).map_err(|e| e.to_string())?;
     writer.write_all(b"\n").map_err(|e| e.to_string())?;
 
@@ -128,13 +139,26 @@ pub fn read_asciinema_recording(
     }
 
     let file = File::open(&filepath).map_err(|e| e.to_string())?;
-    let mut reader = BufReader::new(file);
+    let file_len = file.metadata().map_err(|e| e.to_string())?.len();
+    if file_len > MAX_RECORDING_READ_BYTES {
+        return Err(format!(
+            "录像文件超过最大读取限制 ({file_len} > {MAX_RECORDING_READ_BYTES} bytes)"
+        ));
+    }
+    let mut reader = BufReader::new(file.take(MAX_RECORDING_READ_BYTES + 1));
+    let mut total_read: u64 = 0;
     let mut line_str = String::new();
 
     // Parse header
     let n = reader.read_line(&mut line_str).map_err(|e| e.to_string())?;
+    total_read = total_read.saturating_add(n as u64);
     if n == 0 {
         return Err("Empty recording file".to_string());
+    }
+    if total_read > MAX_RECORDING_READ_BYTES {
+        return Err(format!(
+            "录像文件超过最大读取限制 ({MAX_RECORDING_READ_BYTES} bytes)"
+        ));
     }
     let header_line = line_str.trim_end_matches(['\r', '\n']);
     let header: AsciinemaHeader = serde_json::from_str(header_line).map_err(|e| e.to_string())?;
@@ -146,6 +170,12 @@ pub fn read_asciinema_recording(
         let read = reader.read_line(&mut line_str).map_err(|e| e.to_string())?;
         if read == 0 {
             break;
+        }
+        total_read = total_read.saturating_add(read as u64);
+        if total_read > MAX_RECORDING_READ_BYTES {
+            return Err(format!(
+                "录像文件超过最大读取限制 ({MAX_RECORDING_READ_BYTES} bytes)"
+            ));
         }
         let line = line_str.trim();
         if line.is_empty() {
@@ -243,16 +273,14 @@ pub fn list_recordings(
     for entry in fs::read_dir(&recordings_dir).map_err(|e| e.to_string())? {
         let entry = entry.map_err(|e| e.to_string())?;
         let fname = entry.file_name().to_string_lossy().to_string();
-        if fname.starts_with(&prefix) && fname.ends_with(".cast") {
+        if let Some(host_id) = fname
+            .strip_prefix(&prefix)
+            .and_then(|s| s.strip_suffix(".cast"))
+            .filter(|s| !s.is_empty())
+        {
             let duration = read_recording_duration(&entry.path());
-
-            let host_id = fname
-                .trim_start_matches(&prefix)
-                .trim_end_matches(".cast")
-                .to_string();
-
             recordings.push(RecordingMeta {
-                host_id,
+                host_id: host_id.to_string(),
                 host_name: String::new(),
                 filepath: entry.path().to_string_lossy().to_string(),
                 duration,
@@ -305,5 +333,42 @@ mod tests {
         std::fs::write(&path, format!("{{\"version\":2}}\n{line}\n")).unwrap();
         assert!((read_recording_duration(&path) - 42.5).abs() < f64::EPSILON);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_recordings_preserves_repeated_prefix_and_suffix_in_host_id() {
+        let core = crate::Core::open_temp("cast-strip").unwrap();
+        let host_id = "h1_node.cast";
+        let path = write_asciinema_recording(
+            &core,
+            "h1".into(),
+            host_id.into(),
+            host_id.into(),
+            "id".into(),
+            "ok".into(),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let _ = path;
+        let list = list_recordings(&core, "h1".into()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].host_id, host_id);
+    }
+
+    #[test]
+    fn read_asciinema_recording_rejects_files_over_16_mib() {
+        let core = crate::Core::open_temp("cast-limit").unwrap();
+        let recordings_dir = core.data_dir().join("recordings");
+        std::fs::create_dir_all(&recordings_dir).unwrap();
+        let path = recordings_dir.join("big_host.cast");
+        let file = File::create(&path).unwrap();
+        file.set_len(MAX_RECORDING_READ_BYTES + 1).unwrap();
+        let err = read_asciinema_recording(&core, "big".into(), "host".into()).unwrap_err();
+        assert!(err.contains("超过最大读取限制"), "{err}");
     }
 }

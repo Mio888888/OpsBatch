@@ -63,6 +63,38 @@ pub fn reject_suspicious_local_path(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// 在 Unix 平台下显式将敏感文件权限收紧为 `0o600`（仅所有者可读写）。
+#[cfg(unix)]
+pub(crate) fn set_private_file_permissions(path: &std::path::Path) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+}
+
+#[cfg(not(unix))]
+pub(crate) fn set_private_file_permissions(_path: &std::path::Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// 尽最大努力清零内存中的敏感字符串（开启 `real-vault` 时委托 `zeroize`，否则使用 volatile 覆写）。
+pub(crate) fn zeroize_string(secret: &mut String) {
+    #[cfg(feature = "real-vault")]
+    {
+        zeroize::Zeroize::zeroize(secret);
+    }
+    #[cfg(not(feature = "real-vault"))]
+    {
+        // SAFETY: 对 `String` 底层字节缓冲执行易失性写零，写入范围严格限定在 `0..bytes.len()` 且不破坏 UTF-8（随后立即 `clear()`）。
+        unsafe {
+            let bytes = secret.as_bytes_mut();
+            for byte in bytes.iter_mut() {
+                std::ptr::write_volatile(byte, 0);
+            }
+        }
+        std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+        secret.clear();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

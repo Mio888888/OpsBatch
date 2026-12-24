@@ -140,11 +140,13 @@ impl TerminalStreams {
     }
 
     pub fn emit(&self, session_id: &str, data: String) {
+        if data.is_empty() {
+            self.close(session_id);
+            return;
+        }
         let tx = self.streams.get(session_id).and_then(|e| e.tx.clone());
         if let Some(tx) = tx {
-            if data.is_empty() {
-                let _ = tx.try_send(data);
-            } else if let Err(flume::TrySendError::Full(_)) = tx.try_send(data) {
+            if let Err(flume::TrySendError::Full(_)) = tx.try_send(data) {
                 // Drop newest chunk on extreme backpressure rather than OOMing the process.
             }
         }
@@ -237,5 +239,19 @@ mod tests {
         let got: Vec<String> = rx.try_iter().collect();
         assert_eq!(got, vec!["hello", "world", ""]);
         assert!(ts.take("s1").is_none());
+    }
+
+    #[test]
+    fn terminal_emit_empty_string_delegates_to_close() {
+        let ts = TerminalStreams::new();
+        ts.open("s-empty");
+        ts.emit("s-empty", "hello".into());
+        ts.emit("s-empty", String::new());
+        // 关闭后继续写入不应再进入已关闭的通道。
+        ts.emit("s-empty", "after-close".into());
+        let rx = ts.take("s-empty").expect("claim once");
+        let got: Vec<String> = rx.try_iter().collect();
+        assert_eq!(got, vec!["hello", ""]);
+        assert!(ts.take("s-empty").is_none());
     }
 }

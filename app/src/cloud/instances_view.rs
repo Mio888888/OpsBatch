@@ -515,7 +515,7 @@ impl CloudPage {
         let inst_for_stop = std::sync::Arc::clone(&inst);
         let inst_for_reboot = std::sync::Arc::clone(&inst);
         let inst_for_copy = std::sync::Arc::clone(&inst);
-        let supports_metrics = inst.provider.capabilities().metrics;
+        let supports_metrics = inst.provider.capabilities_for_kind(inst.kind).metrics;
         let key_toggle = key.clone();
         let ro_tip = is_ro.then(|| t!("cloud.action.readOnlyDisabledTip"));
 

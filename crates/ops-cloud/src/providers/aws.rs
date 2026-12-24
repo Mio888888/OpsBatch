@@ -243,6 +243,7 @@ impl CloudDriver for AwsDriver {
         let synced_at = current_synced_at();
         let mut all_instances = Vec::new();
         let mut next_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
 
         for _page in 0..MAX_CLOUD_PAGES {
             let mut params = BTreeMap::new();
@@ -272,7 +273,16 @@ impl CloudDriver for AwsDriver {
             );
             all_instances.extend(page_instances);
             next_token = token;
-            if next_token.is_none() {
+            if let Some(ref tok) = next_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(CloudError::Api {
+                        code: "DuplicatePaginationToken".into(),
+                        message: "AWS DescribeInstances 分页返回重复 NextToken，已中止避免死循环"
+                            .into(),
+                        request_id: None,
+                    });
+                }
+            } else {
                 return Ok(all_instances);
             }
         }
@@ -326,15 +336,17 @@ impl CloudDriver for AwsDriver {
             for (idx, id) in chunk.iter().enumerate() {
                 params.insert(format!("InstanceId.{}", idx + 1), id.clone());
             }
-            let text = self.call_sigv4_get(
-                &url,
-                &host,
-                region,
-                "ec2",
-                cred,
-                &params,
-                &format!("ec2:{}", api_action),
-            )?;
+            let text = crate::http::retry_chunk_on_throttle(|| {
+                self.call_sigv4_get(
+                    &url,
+                    &host,
+                    region,
+                    "ec2",
+                    cred,
+                    &params,
+                    &format!("ec2:{}", api_action),
+                )
+            })?;
             if let Some(rid) = parse_aws_request_id(&text) {
                 req_ids.push(rid);
             }
@@ -473,6 +485,7 @@ impl CloudDriver for AwsDriver {
         let (url, host) = self.ec2_target(region);
         let mut all_disks = Vec::new();
         let mut next_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
         let inst_filter = instance_id.trim();
 
         for _page in 0..MAX_CLOUD_PAGES {
@@ -499,7 +512,16 @@ impl CloudDriver for AwsDriver {
             let (page_disks, token) = parse_aws_volumes_xml(&xml, region);
             all_disks.extend(page_disks);
             next_token = token;
-            if next_token.is_none() {
+            if let Some(ref tok) = next_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(CloudError::Api {
+                        code: "DuplicatePaginationToken".into(),
+                        message: "AWS DescribeVolumes 分页返回重复 NextToken，已中止避免死循环"
+                            .into(),
+                        request_id: None,
+                    });
+                }
+            } else {
                 return Ok(all_disks);
             }
         }
@@ -567,6 +589,7 @@ impl CloudDriver for AwsDriver {
         let (url, host) = self.ec2_target(region);
         let mut all_snaps = Vec::new();
         let mut next_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
         let disk_filter = disk_id.map(str::trim).filter(|s| !s.is_empty());
 
         for _page in 0..MAX_CLOUD_PAGES {
@@ -594,7 +617,16 @@ impl CloudDriver for AwsDriver {
             let (page_snaps, token) = parse_aws_snapshots_xml(&xml, region);
             all_snaps.extend(page_snaps);
             next_token = token;
-            if next_token.is_none() {
+            if let Some(ref tok) = next_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(CloudError::Api {
+                        code: "DuplicatePaginationToken".into(),
+                        message: "AWS DescribeSnapshots 分页返回重复 NextToken，已中止避免死循环"
+                            .into(),
+                        request_id: None,
+                    });
+                }
+            } else {
                 return Ok(all_snaps);
             }
         }
@@ -906,6 +938,8 @@ mod tests {
             cidr: "203.0.113.20".into(),
             description: "temp".into(),
             ttl_minutes: Some(30),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver
@@ -932,6 +966,8 @@ mod tests {
                 cidr: "203.0.113.20".into(),
                 description: String::new(),
                 ttl_minutes: None,
+                instance_id: String::new(),
+                remote_rule_id: None,
             },
             true,
         )
@@ -954,6 +990,8 @@ mod tests {
                 cidr: "203.0.113.20".into(),
                 description: String::new(),
                 ttl_minutes: None,
+                instance_id: String::new(),
+                remote_rule_id: None,
             },
             true,
         )

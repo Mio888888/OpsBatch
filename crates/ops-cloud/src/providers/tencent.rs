@@ -386,11 +386,11 @@ impl CloudDriver for TencentDriver {
         ))
     }
 
-    fn list_lightweight_instances(
+    fn list_lightweight_instances_checked(
         &self,
         cred: &AccountCredential,
         region: &str,
-    ) -> Result<Vec<CloudInstance>, CloudError> {
+    ) -> Result<Option<Vec<CloudInstance>>, CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
         let (url, host) = self.lighthouse_region_target(region);
         let limit: usize = 100;
@@ -414,12 +414,12 @@ impl CloudDriver for TencentDriver {
                 Ok(val) => val,
                 Err(err) if should_degrade_lighthouse_error(&err) => {
                     log::warn!(
-                        "腾讯云 Lighthouse 拉取降级为空 (account={}, region={}): {}",
+                        "腾讯云 Lighthouse 拉取降级跳过，保留既有缓存不误标 gone (account={}, region={}): {}",
                         cred.account_id,
                         region,
                         err
                     );
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
                 Err(err) => return Err(err),
             };
@@ -436,7 +436,7 @@ impl CloudDriver for TencentDriver {
 
             let total_count = body["Response"]["TotalCount"].as_u64().unwrap_or(0) as usize;
             if batch_len < limit || (total_count > 0 && instances.len() >= total_count) {
-                return Ok(instances);
+                return Ok(Some(instances));
             }
         }
 
@@ -444,6 +444,16 @@ impl CloudDriver for TencentDriver {
             ProviderKind::Tencent,
             "lighthouse:DescribeInstances",
         ))
+    }
+
+    fn list_lightweight_instances(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+    ) -> Result<Vec<CloudInstance>, CloudError> {
+        Ok(self
+            .list_lightweight_instances_checked(cred, region)?
+            .unwrap_or_default())
     }
 
     fn instance_action(
@@ -483,17 +493,19 @@ impl CloudDriver for TencentDriver {
         let mut req_ids = Vec::new();
         for chunk in instance_ids.chunks(100) {
             let payload = serde_json::json!({ "InstanceIds": chunk }).to_string();
-            let body = self.call_tc3(
-                &url,
-                &host,
-                service,
-                api_action,
-                version,
-                Some(region),
-                cred,
-                &payload,
-                &format!("{}:{}", prefix, api_action),
-            )?;
+            let body = crate::http::retry_chunk_on_throttle(|| {
+                self.call_tc3(
+                    &url,
+                    &host,
+                    service,
+                    api_action,
+                    version,
+                    Some(region),
+                    cred,
+                    &payload,
+                    &format!("{}:{}", prefix, api_action),
+                )
+            })?;
             if let Some(rid) = body["Response"]["RequestId"].as_str() {
                 if !rid.trim().is_empty() {
                     req_ids.push(rid.trim().to_string());
@@ -1526,6 +1538,8 @@ mod tests {
             cidr: "203.0.113.8".into(),
             description: "temp".into(),
             ttl_minutes: Some(15),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver
@@ -1551,6 +1565,8 @@ mod tests {
                 cidr: "203.0.113.8".into(),
                 description: String::new(),
                 ttl_minutes: None,
+                instance_id: String::new(),
+                remote_rule_id: None,
             },
             true,
         )

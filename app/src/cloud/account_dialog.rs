@@ -730,7 +730,7 @@ impl AccountDialog {
             provider: self.provider,
             name,
             access_key_id: ak,
-            access_key_secret,
+            access_key_secret: access_key_secret.map(Into::into),
             extra,
             regions,
             env,
@@ -784,7 +784,7 @@ impl AccountDialog {
                 mut input,
             } => {
                 let cred = ops_cloud::store::get_account_credential(db, &account_id)?;
-                input.access_key_secret = Some(cred.access_key_secret.clone());
+                input.access_key_secret = Some(cred.access_key_secret.clone().into());
                 with_input(&input)
             }
             CredentialRequest::FreshInput(input) => with_input(&input),

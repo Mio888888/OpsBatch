@@ -146,6 +146,7 @@ impl VultrDriver {
     ) -> Result<Vec<serde_json::Value>, CloudError> {
         let mut items = Vec::new();
         let mut cursor: Option<String> = None;
+        let mut seen_cursors = std::collections::HashSet::new();
 
         for _page in 0..MAX_CLOUD_PAGES {
             let path = match cursor {
@@ -164,7 +165,18 @@ impl VultrDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if cursor.is_none() {
+            if let Some(ref next_c) = cursor {
+                if !seen_cursors.insert(next_c.clone()) {
+                    return Err(CloudError::Api {
+                        code: "DuplicatePaginationToken".into(),
+                        message: format!(
+                            "Vultr {} 分页返回重复 cursor，已中止避免死循环",
+                            action_hint
+                        ),
+                        request_id: None,
+                    });
+                }
+            } else {
                 return Ok(items);
             }
         }
@@ -339,8 +351,9 @@ impl CloudDriver for VultrDriver {
                     .map(|id| validate_vultr_id(id, "instance_id"))
                     .collect::<Result<Vec<_>, _>>()?;
                 let payload = serde_json::json!({ "instance_ids": valid_ids });
-                let (_, req_id) =
-                    self.call_api(Method::POST, &path, Some(&payload), cred, "instances:power")?;
+                let (_, req_id) = crate::http::retry_chunk_on_throttle(|| {
+                    self.call_api(Method::POST, &path, Some(&payload), cred, "instances:power")
+                })?;
                 if let Some(rid) = req_id {
                     req_ids.push(rid);
                 }

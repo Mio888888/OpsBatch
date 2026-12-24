@@ -2,7 +2,7 @@
 
 use super::{hex_sha256, percent_encode, OAuthTokenCache};
 use crate::http::{post_text, redact_secrets, truncate_utf8_chars};
-use crate::model::{wipe_string, AccountCredential, CloudError};
+use crate::model::{wipe_string, AccountCredential, CloudError, SecretString};
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
 use std::fmt;
 
@@ -98,7 +98,7 @@ pub fn parse_azure_service_principal(
     })
 }
 
-/// 构造 Azure AD OAuth2 `client_credentials` 表单请求体。
+/// 构造 Azure AD OAuth2 `client_credentials` 表单请求体（安全载体自动清零）。
 pub fn build_azure_token_form_body(sp: &AzureServicePrincipal, scope: &str) -> String {
     format!(
         "grant_type=client_credentials&client_id={}&client_secret={}&scope={}",
@@ -159,7 +159,7 @@ fn fetch_access_token_with_cache(
     let key = cache_key_for(endpoint, sp, scope);
     cache.get_or_refresh(key, now_unix, || {
         let secrets = [sp.client_secret.as_str(), sp.client_id.as_str()];
-        let mut form_body = build_azure_token_form_body(sp, scope);
+        let form_body = SecretString::new(build_azure_token_form_body(sp, scope));
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -168,9 +168,8 @@ fn fetch_access_token_with_cache(
         );
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let post_res = post_text(endpoint, headers, form_body.clone(), &secrets);
-        wipe_string(&mut form_body);
-        let (status, text) = post_res?;
+        let (status, text) =
+            post_text(endpoint, headers, form_body.as_str().to_string(), &secrets)?;
         let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| CloudError::Api {
             code: format!("HTTP_{}", status),
             message: format!(

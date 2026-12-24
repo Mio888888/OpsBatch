@@ -599,6 +599,7 @@ impl CloudDriver for GcpDriver {
 
         let mut instance_networks: HashSet<String> = HashSet::new();
         let mut instance_tags: HashSet<String> = HashSet::new();
+        let mut instance_service_accounts: HashSet<String> = HashSet::new();
         if let Some(nics) = inst["networkInterfaces"].as_array() {
             for nic in nics {
                 if let Some(net) = nic["network"].as_str() {
@@ -616,6 +617,17 @@ impl CloudDriver for GcpDriver {
                 }
             }
         }
+        if let Some(sas) = inst["serviceAccounts"].as_array() {
+            for sa in sas {
+                if let Some(email) = sa["email"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    instance_service_accounts.insert(email.to_string());
+                }
+            }
+        }
 
         let firewalls = self.fetch_firewalls_raw(cred, &project_id)?;
         let mut grouped: BTreeMap<String, Vec<SecurityGroupRule>> = BTreeMap::new();
@@ -629,16 +641,26 @@ impl CloudDriver for GcpDriver {
                 continue;
             }
 
-            // 若规则限定了 targetTags，则实例必须包含至少一个命中 tag；否则该规则对全 VPC 生效
-            if let Some(targets) = fw["targetTags"].as_array() {
-                if !targets.is_empty() {
-                    let has_match = targets
+            // 若规则限定了 targetTags 或 targetServiceAccounts，实例必须命中其中之一；否则对全 VPC 生效
+            let target_tags = fw["targetTags"].as_array().filter(|a| !a.is_empty());
+            let target_sas = fw["targetServiceAccounts"]
+                .as_array()
+                .filter(|a| !a.is_empty());
+            if target_tags.is_some() || target_sas.is_some() {
+                let tag_hit = target_tags.is_some_and(|targets| {
+                    targets
                         .iter()
                         .filter_map(|t| t.as_str().map(str::trim))
-                        .any(|t| instance_tags.contains(t));
-                    if !has_match {
-                        continue;
-                    }
+                        .any(|t| instance_tags.contains(t))
+                });
+                let sa_hit = target_sas.is_some_and(|targets| {
+                    targets
+                        .iter()
+                        .filter_map(|t| t.as_str().map(str::trim))
+                        .any(|t| instance_service_accounts.contains(t))
+                });
+                if !tag_hit && !sa_hit {
+                    continue;
                 }
             }
 
@@ -662,6 +684,17 @@ impl CloudDriver for GcpDriver {
             .collect())
     }
 
+    fn authorize_ingress_with_rule_id(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+        req: &IngressRuleRequest,
+    ) -> Result<(OpResult, Option<String>), CloudError> {
+        let op = self.authorize_ingress(cred, region, req)?;
+        let rule_id = op.instance_ids.first().cloned();
+        Ok((op, rule_id))
+    }
+
     fn authorize_ingress(
         &self,
         cred: &AccountCredential,
@@ -669,7 +702,55 @@ impl CloudDriver for GcpDriver {
         req: &IngressRuleRequest,
     ) -> Result<OpResult, CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
+        let inst_id = req.instance_id.trim();
+        if inst_id.is_empty() {
+            return Err(CloudError::Unsupported(
+                "GCP 临时防火墙放行必须指定目标实例 ID（拒绝静默创建全 VPC 放行规则）".into(),
+            ));
+        }
         let project_id = self.resolve_project_id(cred)?;
+        let region_instances = self.fetch_region_instances_raw(cred, &project_id, region)?;
+        let inst = region_instances
+            .iter()
+            .find(|(_, inst)| {
+                json_id_to_string(&inst["id"]) == inst_id
+                    || inst["name"].as_str().map(str::trim) == Some(inst_id)
+            })
+            .map(|(_, inst)| inst)
+            .ok_or_else(|| CloudError::Api {
+                code: "InstanceNotFound".into(),
+                message: format!("在 GCP 区域 {} 未找到目标实例 {}", region, inst_id),
+                request_id: None,
+            })?;
+
+        let target_tags: Vec<String> = inst["tags"]["items"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v.as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let target_sas: Vec<String> = inst["serviceAccounts"]
+            .as_array()
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|v| v["email"].as_str().map(str::trim))
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if target_tags.is_empty() && target_sas.is_empty() {
+            return Err(CloudError::Unsupported(format!(
+                "GCP 实例 {} 未配置网络标签（tags.items）或服务账号（serviceAccounts），为防止误放行整个 VPC 已拒绝创建防火墙规则；请先为实例添加网络标签或绑定服务账号",
+                inst_id
+            )));
+        }
+
         let proto = normalize_ingress_protocol(&req.protocol)?;
         let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
         let cidr = normalize_ipv4_cidr(&req.cidr)?;
@@ -690,7 +771,7 @@ impl CloudDriver for GcpDriver {
             req.description.trim().to_string()
         };
 
-        let payload = serde_json::json!({
+        let mut payload = serde_json::json!({
             "name": fw_name,
             "description": desc,
             "network": format!("projects/{}/global/networks/{}", project_id, network_name),
@@ -699,6 +780,11 @@ impl CloudDriver for GcpDriver {
             "sourceRanges": [cidr],
             "allowed": [allowed_entry],
         });
+        if !target_tags.is_empty() {
+            payload["targetTags"] = serde_json::json!(target_tags);
+        } else {
+            payload["targetServiceAccounts"] = serde_json::json!(target_sas);
+        }
 
         let path = format!("/projects/{}/global/firewalls", project_id);
         let resp = self.call_compute(
@@ -1772,6 +1858,8 @@ R3ar7+fjqNexvaMOua8FuuIu\n\
             cidr: "203.0.113.10".into(),
             description: "ssh".into(),
             ttl_minutes: None,
+            instance_id: "1001".into(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver
@@ -1844,5 +1932,119 @@ R3ar7+fjqNexvaMOua8FuuIu\n\
             "compute.instances.list",
         );
         assert!(err_rate403.is_throttled());
+    }
+
+    #[test]
+    fn gcp_authorize_requires_instance_target_and_matches_service_account_firewalls() {
+        let captured_post = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let captured_srv = std::sync::Arc::clone(&captured_post);
+        let mock_url = spawn_gcp_mock(move |req_line, req_body| {
+            if req_line.starts_with("POST /token") {
+                (
+                    200,
+                    serde_json::json!({
+                        "access_token": "ya29.gcp-sa-mock",
+                        "expires_in": 3600,
+                        "token_type": "Bearer"
+                    })
+                    .to_string(),
+                )
+            } else if req_line.contains("/aggregated/instances") {
+                (
+                    200,
+                    serde_json::json!({
+                        "items": {
+                            "zones/us-central1-a": {
+                                "instances": [
+                                    {
+                                        "id": "2001",
+                                        "name": "gce-sa-only",
+                                        "networkInterfaces": [{"network": "projects/gcp-ops-proj/global/networks/default"}],
+                                        "serviceAccounts": [{"email": "app@gcp-ops-proj.iam.gserviceaccount.com"}]
+                                    },
+                                    {
+                                        "id": "2002",
+                                        "name": "gce-no-target",
+                                        "networkInterfaces": [{"network": "projects/gcp-ops-proj/global/networks/default"}]
+                                    }
+                                ]
+                            }
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("GET /projects/gcp-ops-proj/global/firewalls") {
+                (
+                    200,
+                    serde_json::json!({
+                        "items": [
+                            {
+                                "name": "sa-scoped-fw",
+                                "network": "projects/gcp-ops-proj/global/networks/default",
+                                "direction": "INGRESS",
+                                "targetServiceAccounts": ["app@gcp-ops-proj.iam.gserviceaccount.com"],
+                                "sourceRanges": ["203.0.113.2/32"],
+                                "allowed": [{"IPProtocol": "tcp", "ports": ["22"]}]
+                            },
+                            {
+                                "name": "other-sa-fw",
+                                "network": "projects/gcp-ops-proj/global/networks/default",
+                                "direction": "INGRESS",
+                                "targetServiceAccounts": ["other@gcp-ops-proj.iam.gserviceaccount.com"],
+                                "sourceRanges": ["10.0.0.0/8"],
+                                "allowed": [{"IPProtocol": "tcp", "ports": ["443"]}]
+                            }
+                        ]
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("POST /projects/gcp-ops-proj/global/firewalls") {
+                *captured_srv.lock().unwrap() = req_body.to_string();
+                (200, serde_json::json!({"name": "op-sa-fw"}).to_string())
+            } else {
+                (400, "{}".into())
+            }
+        });
+
+        let token_url = format!("{}/token", mock_url);
+        let cred = test_cred(&token_url);
+        let driver = GcpDriver::with_endpoints(Some(mock_url), Some(token_url));
+
+        // targetServiceAccounts 匹配
+        let sgs = driver
+            .list_security_groups(&cred, "us-central1", "2001")
+            .unwrap();
+        assert_eq!(sgs.len(), 1);
+        assert_eq!(sgs[0].rules.len(), 1);
+        assert_eq!(sgs[0].rules[0].cidr, "203.0.113.2/32");
+
+        // 无 tags 与 serviceAccounts 时拒绝静默创建全 VPC 规则
+        let no_target_req = IngressRuleRequest {
+            security_group_id: "default".into(),
+            protocol: "tcp".into(),
+            port_range: "22".into(),
+            cidr: "203.0.113.9".into(),
+            description: "should reject".into(),
+            ttl_minutes: None,
+            instance_id: "2002".into(),
+            remote_rule_id: None,
+        };
+        assert!(matches!(
+            driver.authorize_ingress(&cred, "us-central1", &no_target_req),
+            Err(CloudError::Unsupported(_))
+        ));
+
+        // 无 tags 但有 serviceAccounts 时自动写入 targetServiceAccounts
+        let sa_req = IngressRuleRequest {
+            instance_id: "2001".into(),
+            ..no_target_req
+        };
+        let (_, rid) = driver
+            .authorize_ingress_with_rule_id(&cred, "us-central1", &sa_req)
+            .unwrap();
+        assert!(rid.as_deref().is_some_and(|s| s.starts_with("opsbatch-")));
+        let posted = captured_post.lock().unwrap().clone();
+        assert!(posted.contains("targetServiceAccounts"));
+        assert!(posted.contains("app@gcp-ops-proj.iam.gserviceaccount.com"));
     }
 }

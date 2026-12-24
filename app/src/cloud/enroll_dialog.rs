@@ -14,7 +14,6 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_cloud::{CloudInstance, EnrollOptions, GroupStrategy};
 use ops_i18n::t;
-use ops_ssh::hosts::UpdateHost;
 
 use crate::asset_tree::{group_choices, DEFAULT_GROUP_ID};
 use crate::stores::assets::AssetsStore;
@@ -240,6 +239,8 @@ impl EnrollDialog {
             prefer_private_ip: self.prefer_private_ip,
             default_auth_type: Some(self.auth_type.clone()),
             extra_tags,
+            ssh_username: Some(ssh_username),
+            ssh_port: Some(ssh_port),
         };
 
         self.submitting = true;
@@ -249,7 +250,6 @@ impl EnrollDialog {
         let instances = self.instances.clone();
         let store = self.store.clone();
         let on_enrolled = self.on_enrolled.clone();
-        let custom_ssh_defaults = ssh_username != "root" || ssh_port != 22;
 
         cx.spawn_in(window, async move |this, cx| {
             let core_for_enroll = ctx.core.clone();
@@ -257,59 +257,6 @@ impl EnrollDialog {
                 ops_cloud::service::enroll_instances(&core_for_enroll.db, &instances, &opts)
             })
             .await;
-
-            // 若用户自定义了 Linux 默认 SSH 用户名或端口，顺带更新新建的 Linux 主机并统计失败次数
-            let mut ssh_failed_count = 0usize;
-            if let Ok(Ok(ref report)) = enroll_res {
-                if custom_ssh_defaults && !report.created_host_ids.is_empty() {
-                    let created_ids = report.created_host_ids.clone();
-                    let ctx_update = ctx.clone();
-                    let uname = ssh_username.clone();
-                    let failed = ops_core::rt::run(async move {
-                        let mut fail_n = 0usize;
-                        let target_len = created_ids.len();
-                        match ops_ssh::hosts::list_hosts_by_ids(&ctx_update.db, created_ids).await {
-                            Ok(hosts) => {
-                                for host in hosts {
-                                    if host.os.eq_ignore_ascii_case("linux")
-                                        && ops_ssh::hosts::update_host(
-                                            ctx_update.core.clone(),
-                                            ctx_update.registry.clone(),
-                                            UpdateHost {
-                                                id: host.id,
-                                                name: host.name,
-                                                ip: host.ip,
-                                                port: ssh_port,
-                                                auth_type: host.auth_type,
-                                                username: uname.clone(),
-                                                password: host.password,
-                                                private_key: host.private_key,
-                                                os: host.os,
-                                                tags: host.tags,
-                                                group_id: host.group_id,
-                                                remark: Some(host.remark),
-                                                jump_chain: Some(host.jump_chain),
-                                                rdp_settings: Some(host.rdp_settings),
-                                                proxy_settings: Some(host.proxy_settings),
-                                            },
-                                        )
-                                        .await
-                                        .is_err()
-                                    {
-                                        fail_n += 1;
-                                    }
-                                }
-                            }
-                            Err(_) => {
-                                fail_n = target_len;
-                            }
-                        }
-                        fail_n
-                    })
-                    .await;
-                    ssh_failed_count = failed.unwrap_or(report.created_host_ids.len());
-                }
-            }
 
             // 纳管完成后无条件刷新 Store、资产树与跨组件事件，不依赖弹窗 Entity 存活状态
             if let Ok(Ok(ref report)) = enroll_res {
@@ -324,27 +271,15 @@ impl EnrollDialog {
                     + report.skipped_duplicate_ip
                     + report.skipped_no_ip;
                 let _ = cx.update(|window, cx| {
-                    if ssh_failed_count > 0 {
-                        toast::warning(
-                            window,
-                            cx,
-                            t!(
-                                "cloud.enroll.sshConfigUpdateFailed",
-                                created = created,
-                                failed = ssh_failed_count
-                            ),
-                        );
-                    } else {
-                        toast::success(
-                            window,
-                            cx,
-                            t!(
-                                "cloud.enroll.successSummary",
-                                created = created,
-                                skipped = skipped
-                            ),
-                        );
-                    }
+                    toast::success(
+                        window,
+                        cx,
+                        t!(
+                            "cloud.enroll.successSummary",
+                            created = created,
+                            skipped = skipped
+                        ),
+                    );
                     store.update(cx, |s, cx| {
                         s.clear_selection(cx);
                         s.reload(cx);

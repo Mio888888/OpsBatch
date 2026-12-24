@@ -2,7 +2,7 @@
 
 use super::{hex_sha256, percent_encode, OAuthTokenCache};
 use crate::http::{post_text, redact_secrets, truncate_utf8_chars};
-use crate::model::{wipe_bytes, wipe_string, AccountCredential, CloudError};
+use crate::model::{wipe_bytes, wipe_string, AccountCredential, CloudError, SecretString};
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use base64::Engine as _;
 use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, CONTENT_TYPE};
@@ -176,7 +176,7 @@ pub fn parse_service_account_json(raw_json: &str) -> Result<GcpServiceAccount, C
 
 /// 将 `-----BEGIN PRIVATE KEY-----` PKCS#8 PEM 私钥解析为 DER 字节切片。
 pub fn pkcs8_pem_to_der(pem: &str) -> Result<Vec<u8>, CloudError> {
-    let normalized = pem.replace("\\n", "\n");
+    let normalized = SecretString::new(pem.replace("\\n", "\n"));
     if normalized.contains("-----BEGIN RSA PRIVATE KEY-----") {
         return Err(CloudError::Auth(
             "GCP 私钥必须为 PKCS#8 格式（BEGIN PRIVATE KEY），暂不支持 PKCS#1（BEGIN RSA PRIVATE KEY）".into(),
@@ -195,10 +195,12 @@ pub fn pkcs8_pem_to_der(pem: &str) -> Result<Vec<u8>, CloudError> {
         CloudError::Auth("GCP 私钥缺少 -----END PRIVATE KEY----- PKCS#8 PEM 尾标识".into())
     })?;
 
-    let b64_clean: String = tail[..end_pos]
-        .chars()
-        .filter(|c| !c.is_ascii_whitespace())
-        .collect();
+    let b64_clean = SecretString::new(
+        tail[..end_pos]
+            .chars()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect(),
+    );
     if b64_clean.is_empty() {
         return Err(CloudError::Auth("GCP PKCS#8 私钥内容为空".into()));
     }
@@ -306,12 +308,12 @@ fn fetch_access_token_with_cache(
 ) -> Result<String, CloudError> {
     let key = cache_key_for(endpoint, sa, scope);
     cache.get_or_refresh(key, now_unix, || {
-        let mut jwt = sign_gcp_jwt(sa, scope, now_unix)?;
-        let form_body = format!(
+        let jwt = SecretString::new(sign_gcp_jwt(sa, scope, now_unix)?);
+        let form_body = SecretString::new(format!(
             "grant_type={}&assertion={}",
             percent_encode("urn:ietf:params:oauth:grant-type:jwt-bearer"),
             percent_encode(&jwt)
-        );
+        ));
 
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -320,33 +322,31 @@ fn fetch_access_token_with_cache(
         );
         headers.insert(ACCEPT, HeaderValue::from_static("application/json"));
 
-        let res = {
-            let mut extended_secrets: Vec<&str> = secrets.to_vec();
-            extended_secrets.push(jwt.as_str());
+        let mut extended_secrets: Vec<&str> = secrets.to_vec();
+        extended_secrets.push(jwt.as_str());
 
-            let (status, text) = post_text(endpoint, headers, form_body, &extended_secrets)?;
-            let body: serde_json::Value =
-                serde_json::from_str(&text).map_err(|e| CloudError::Api {
-                    code: format!("HTTP_{}", status),
-                    message: format!(
-                        "解析 GCP OAuth2 Token 响应 JSON 失败 ({}): {}",
-                        e,
-                        truncate_utf8_chars(&redact_secrets(&text, &extended_secrets), 240)
-                    ),
-                    request_id: None,
-                })?;
+        let (status, text) = post_text(
+            endpoint,
+            headers,
+            form_body.as_str().to_string(),
+            &extended_secrets,
+        )?;
+        let body: serde_json::Value = serde_json::from_str(&text).map_err(|e| CloudError::Api {
+            code: format!("HTTP_{}", status),
+            message: format!(
+                "解析 GCP OAuth2 Token 响应 JSON 失败 ({}): {}",
+                e,
+                truncate_utf8_chars(&redact_secrets(&text, &extended_secrets), 240)
+            ),
+            request_id: None,
+        })?;
 
-            let has_err = body
-                .get("error")
-                .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
-            if status >= 400 || has_err {
-                Err(map_gcp_oauth_error(status, &body, &extended_secrets))
-            } else {
-                Ok(body)
-            }
-        };
-        wipe_string(&mut jwt);
-        let body = res?;
+        let has_err = body
+            .get("error")
+            .is_some_and(|v| !v.is_null() && v.as_str() != Some(""));
+        if status >= 400 || has_err {
+            return Err(map_gcp_oauth_error(status, &body, &extended_secrets));
+        }
 
         let access_token = body["access_token"]
             .as_str()

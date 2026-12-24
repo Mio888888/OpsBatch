@@ -57,6 +57,17 @@ pub trait CloudDriver: Send + Sync {
         region: &str,
     ) -> Result<Vec<CloudInstance>, CloudError>;
 
+    /// 拉取指定区域下的轻量应用服务器实例，并区分「正常返回空列表」与「因权限/不支持而降级跳过」。
+    ///
+    /// 返回 `Ok(None)` 表示本次拉取被降级跳过，同步对账层不得将该产品线既有实例误标为 `gone = 1`。
+    fn list_lightweight_instances_checked(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+    ) -> Result<Option<Vec<CloudInstance>>, CloudError> {
+        self.list_lightweight_instances(cred, region).map(Some)
+    }
+
     /// 对指定区域和实例类型的一组实例执行生命周期操作（开机、关机、重启）。
     fn instance_action(
         &self,
@@ -91,6 +102,17 @@ pub trait CloudDriver: Send + Sync {
         Err(CloudError::Unsupported(
             "当前云厂商驱动尚未实现安全组入站放行".into(),
         ))
+    }
+
+    /// 放行指定安全组的一条入站规则，并返回云端生成的精确规则 ID/名称（若驱动支持）。
+    fn authorize_ingress_with_rule_id(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+        req: &IngressRuleRequest,
+    ) -> Result<(OpResult, Option<String>), CloudError> {
+        self.authorize_ingress(cred, region, req)
+            .map(|op| (op, None))
     }
 
     /// 撤销指定安全组的一条入站规则。

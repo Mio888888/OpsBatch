@@ -1,12 +1,16 @@
 //! 火山引擎 OpenAPI `HMAC-SHA256`（类 SigV4）签名实现（适用于 STS、ECS、VPC、EBS）。
 
-use super::{header_name, header_value, hex_encode, hex_sha256, hmac_sha256, percent_encode};
+use super::{
+    canonical_query_string, header_name, header_value, hex_encode, hex_sha256, hmac_sha256,
+    percent_encode,
+};
 use crate::model::CloudError;
 use reqwest::header::{HeaderMap, HeaderName};
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// 火山引擎 `HMAC-SHA256` 已签名请求结果。
-#[derive(Debug, Clone)]
+/// 火山引擎 `HMAC-SHA256` 已签名请求结果（Debug 输出已脱敏）。
+#[derive(Clone)]
 pub struct VolcengineSignedRequest {
     pub url: String,
     pub authorization: String,
@@ -14,6 +18,17 @@ pub struct VolcengineSignedRequest {
     pub string_to_sign: String,
     pub signature: String,
     pub headers: HeaderMap,
+}
+
+impl fmt::Debug for VolcengineSignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("VolcengineSignedRequest")
+            .field("url", &crate::http::redact_secrets(&self.url, &[]))
+            .field("authorization", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 fn canonicalize_volcengine_uri(path: &str) -> String {
@@ -62,11 +77,7 @@ pub fn sign_volcengine_request(
 ) -> Result<VolcengineSignedRequest, CloudError> {
     let method_upper = method.trim().to_ascii_uppercase();
     let canonical_uri = canonicalize_volcengine_uri(path);
-    let canonical_query: String = query_params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query_string(query_params);
 
     let payload_hash = hex_sha256(body);
 
@@ -74,7 +85,7 @@ pub fn sign_volcengine_request(
     if let Some(ct) = content_type.map(str::trim).filter(|s| !s.is_empty()) {
         header_map.insert("content-type".to_string(), ct.to_string());
     }
-    header_map.insert("host".to_string(), host.trim().to_string());
+    header_map.insert("host".to_string(), host.trim().to_ascii_lowercase());
     header_map.insert("x-content-sha256".to_string(), payload_hash.clone());
     header_map.insert("x-date".to_string(), x_date.trim().to_string());
 
@@ -112,7 +123,10 @@ pub fn sign_volcengine_request(
     );
 
     // 火山引擎派生密钥以原始 SK 作为初始密钥，末尾阶段使用 "request"
-    let k_date = hmac_sha256(access_key_secret.as_bytes(), short_date.trim().as_bytes());
+    let k_date = hmac_sha256(
+        access_key_secret.trim().as_bytes(),
+        short_date.trim().as_bytes(),
+    );
     let k_region = hmac_sha256(&k_date, region.trim().as_bytes());
     let k_service = hmac_sha256(&k_region, service.trim().as_bytes());
     let k_signing = hmac_sha256(&k_service, b"request");

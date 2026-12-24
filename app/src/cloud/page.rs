@@ -328,9 +328,11 @@ impl CloudPage {
                     let key = decode_instance_key(&v);
                     this.store.update(cx, |s, cx| {
                         s.select_target_instance(key, cx);
-                        let supports_sg = s
-                            .current_target_instance()
-                            .is_none_or(|inst| inst.provider.capabilities().security_groups);
+                        let supports_sg = s.current_target_instance().is_none_or(|inst| {
+                            inst.provider
+                                .capabilities_for_kind(inst.kind)
+                                .security_groups
+                        });
                         if supports_sg {
                             s.load_security_groups(cx);
                         }
@@ -344,9 +346,9 @@ impl CloudPage {
                     let key = decode_instance_key(&v);
                     this.store.update(cx, |s, cx| {
                         s.select_target_instance(key, cx);
-                        let supports_snap = s
-                            .current_target_instance()
-                            .is_none_or(|inst| inst.provider.capabilities().snapshots);
+                        let supports_snap = s.current_target_instance().is_none_or(|inst| {
+                            inst.provider.capabilities_for_kind(inst.kind).snapshots
+                        });
                         if supports_snap {
                             s.load_storage(cx);
                         }
@@ -775,6 +777,22 @@ impl CloudPage {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let active_rules = {
+            let core = crate::services::core(cx);
+            ops_cloud::service::count_active_temp_rules_for_account(&core.db, &account.id)
+                .unwrap_or(0)
+        };
+        if active_rules > 0 {
+            toast::warning(
+                window,
+                cx,
+                format!(
+                    "账号「{}」仍有 {} 条未撤销的临时安全组放行规则，请先在安全组页撤销后再删除账号以免云端规则失管",
+                    account.name, active_rules
+                ),
+            );
+            return;
+        }
         let weak = cx.entity().downgrade();
         let name = account.name.clone();
         let id = account.id.clone();
@@ -1110,6 +1128,8 @@ impl CloudPage {
             cidr: cidr_for_req.clone(),
             description: desc_raw,
             ttl_minutes: Some(self.sg_ttl_minutes),
+            instance_id: target.instance_id.clone(),
+            remote_rule_id: None,
         };
 
         if is_wide_cidr || is_prod {

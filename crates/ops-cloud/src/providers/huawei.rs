@@ -538,16 +538,18 @@ impl CloudDriver for HuaweiDriver {
                     "reboot": { "type": "SOFT", "servers": servers }
                 }),
             };
-            let (body, header_req_id) = self.call_huawei_json(
-                Method::POST,
-                &url,
-                &host,
-                &path,
-                &BTreeMap::new(),
-                Some(&payload),
-                cred,
-                action_hint,
-            )?;
+            let (body, header_req_id) = crate::http::retry_chunk_on_throttle(|| {
+                self.call_huawei_json(
+                    Method::POST,
+                    &url,
+                    &host,
+                    &path,
+                    &BTreeMap::new(),
+                    Some(&payload),
+                    cred,
+                    action_hint,
+                )
+            })?;
             if let Some(jid) = body["job_id"]
                 .as_str()
                 .map(str::trim)
@@ -631,12 +633,12 @@ impl CloudDriver for HuaweiDriver {
         Ok(groups)
     }
 
-    fn authorize_ingress(
+    fn authorize_ingress_with_rule_id(
         &self,
         cred: &AccountCredential,
         region: &str,
         req: &IngressRuleRequest,
-    ) -> Result<OpResult, CloudError> {
+    ) -> Result<(OpResult, Option<String>), CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
         let sg_id = validate_resource_segment("security_group_id", &req.security_group_id)?;
         let project_id = self.resolve_project_id(cred, region)?;
@@ -654,26 +656,40 @@ impl CloudDriver for HuaweiDriver {
             cred,
             "vpc:securityGroupRules:create",
         )?;
+        let rule_id = body["security_group_rule"]["id"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
         let req_id = body["request_id"]
             .as_str()
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string)
             .or(header_req_id)
-            .or_else(|| {
-                body["security_group_rule"]["id"]
-                    .as_str()
-                    .map(str::to_string)
-            })
+            .or_else(|| rule_id.clone())
             .unwrap_or_default();
 
-        Ok(OpResult {
-            action: InstanceAction::Start,
-            region: region.to_string(),
-            instance_ids: vec![sg_id.to_string()],
-            request_id: req_id,
-            message: format!("已放行华为云安全组 {} 入站规则", sg_id),
-        })
+        Ok((
+            OpResult {
+                action: InstanceAction::Start,
+                region: region.to_string(),
+                instance_ids: vec![sg_id.to_string()],
+                request_id: req_id,
+                message: format!("已放行华为云安全组 {} 入站规则", sg_id),
+            },
+            rule_id,
+        ))
+    }
+
+    fn authorize_ingress(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+        req: &IngressRuleRequest,
+    ) -> Result<OpResult, CloudError> {
+        self.authorize_ingress_with_rule_id(cred, region, req)
+            .map(|(op, _)| op)
     }
 
     fn revoke_ingress(
@@ -684,91 +700,111 @@ impl CloudDriver for HuaweiDriver {
     ) -> Result<OpResult, CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
         let sg_id = validate_resource_segment("security_group_id", &req.security_group_id)?;
-        let proto = normalize_ingress_protocol(&req.protocol)?;
-        let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
-        let expected_port_range = expected_huawei_port_range(proto, ports);
-        let cidr = normalize_ipv4_cidr(&req.cidr)?;
-
         let project_id = self.resolve_project_id(cred, region)?;
         let (vpc_url, vpc_host) = self.vpc_target(region);
 
-        let rules_path = format!("/v3/{}/vpc/security-group-rules", project_id);
-        let mut marker: Option<String> = None;
-        let mut fallback_rule_id: Option<String> = None;
-        let mut preferred_rule_id: Option<String> = None;
-        let mut pagination_exhausted = false;
+        let exact_rule_id = req
+            .remote_rule_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
-        for _page in 0..MAX_CLOUD_PAGES {
-            let mut query = BTreeMap::new();
-            query.insert("security_group_id".into(), sg_id.clone());
-            query.insert("limit".into(), "200".into());
-            if let Some(ref m) = marker {
-                query.insert("marker".into(), m.clone());
-            }
+        let matched_rule_id = if let Some(remote_id) = exact_rule_id {
+            validate_resource_segment("security_group_rule_id", remote_id)?
+        } else {
+            let proto = normalize_ingress_protocol(&req.protocol)?;
+            let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
+            let expected_port_range = expected_huawei_port_range(proto, ports);
+            let cidr = normalize_ipv4_cidr(&req.cidr)?;
 
-            let (rules_body, _) = self.call_huawei_json(
-                Method::GET,
-                &vpc_url,
-                &vpc_host,
-                &rules_path,
-                &query,
-                None,
-                cred,
-                "vpc:securityGroupRules:list",
-            )?;
+            let rules_path = format!("/v3/{}/vpc/security-group-rules", project_id);
+            let mut marker: Option<String> = None;
+            let mut seen_markers: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+            let mut fallback_rule_id: Option<String> = None;
+            let mut preferred_rule_id: Option<String> = None;
+            let mut pagination_exhausted = false;
 
-            if let Some(arr) = rules_body["security_group_rules"].as_array() {
-                for r in arr {
-                    if huawei_rule_matches(r, proto, &expected_port_range, &cidr) {
-                        if let Some(id) = r["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
-                        {
-                            let desc_lower =
-                                r["description"].as_str().unwrap_or("").to_ascii_lowercase();
-                            if desc_lower.contains("opsbatch") {
-                                preferred_rule_id = Some(id.to_string());
-                                break;
-                            }
-                            if fallback_rule_id.is_none() {
-                                fallback_rule_id = Some(id.to_string());
+            for _page in 0..MAX_CLOUD_PAGES {
+                let mut query = BTreeMap::new();
+                query.insert("security_group_id".into(), sg_id.clone());
+                query.insert("limit".into(), "200".into());
+                if let Some(ref m) = marker {
+                    query.insert("marker".into(), m.clone());
+                }
+
+                let (rules_body, _) = self.call_huawei_json(
+                    Method::GET,
+                    &vpc_url,
+                    &vpc_host,
+                    &rules_path,
+                    &query,
+                    None,
+                    cred,
+                    "vpc:securityGroupRules:list",
+                )?;
+
+                if let Some(arr) = rules_body["security_group_rules"].as_array() {
+                    for r in arr {
+                        if huawei_rule_matches(r, proto, &expected_port_range, &cidr) {
+                            if let Some(id) =
+                                r["id"].as_str().map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let desc_lower =
+                                    r["description"].as_str().unwrap_or("").to_ascii_lowercase();
+                                if desc_lower.contains("opsbatch") {
+                                    preferred_rule_id = Some(id.to_string());
+                                    break;
+                                }
+                                if fallback_rule_id.is_none() {
+                                    fallback_rule_id = Some(id.to_string());
+                                }
                             }
                         }
                     }
                 }
-            }
 
-            if preferred_rule_id.is_some() {
-                break;
-            }
+                if preferred_rule_id.is_some() {
+                    break;
+                }
 
-            marker = rules_body["page_info"]["next_marker"]
-                .as_str()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_string);
-            if marker.is_none() {
-                break;
-            }
-            if _page + 1 == MAX_CLOUD_PAGES {
-                pagination_exhausted = true;
-            }
-        }
-
-        let matched_rule_id = preferred_rule_id.or(fallback_rule_id).ok_or_else(|| {
-            if pagination_exhausted {
-                pagination_limit_error(ProviderKind::Huawei, "vpc:securityGroupRules:list")
-            } else {
-                CloudError::Api {
-                    code: "SecurityGroupRuleNotFound".into(),
-                    message: format!(
-                        "未在安全组 {} 中找到匹配的入站规则 ({} {} {})",
-                        sg_id, proto, expected_port_range, cidr
-                    ),
-                    request_id: None,
+                marker = rules_body["page_info"]["next_marker"]
+                    .as_str()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                if let Some(ref next_m) = marker {
+                    if !seen_markers.insert(next_m.clone()) {
+                        return Err(CloudError::Api {
+                            code: "DuplicatePaginationToken".into(),
+                            message: "华为云安全组规则分页返回重复 marker，已中止避免死循环".into(),
+                            request_id: None,
+                        });
+                    }
+                } else {
+                    break;
+                }
+                if _page + 1 == MAX_CLOUD_PAGES {
+                    pagination_exhausted = true;
                 }
             }
-        })?;
-        let matched_rule_id =
-            validate_resource_segment("security_group_rule_id", &matched_rule_id)?;
+
+            let found = preferred_rule_id.or(fallback_rule_id).ok_or_else(|| {
+                if pagination_exhausted {
+                    pagination_limit_error(ProviderKind::Huawei, "vpc:securityGroupRules:list")
+                } else {
+                    CloudError::Api {
+                        code: "SecurityGroupRuleNotFound".into(),
+                        message: format!(
+                            "未在安全组 {} 中找到匹配的入站规则 ({} {} {})",
+                            sg_id, proto, expected_port_range, cidr
+                        ),
+                        request_id: None,
+                    }
+                }
+            })?;
+            validate_resource_segment("security_group_rule_id", &found)?
+        };
 
         let del_path = format!(
             "/v3/{}/vpc/security-group-rules/{}",
@@ -1508,6 +1544,8 @@ mod tests {
             cidr: "203.0.113.5".into(),
             description: "ssh".into(),
             ttl_minutes: Some(30),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver

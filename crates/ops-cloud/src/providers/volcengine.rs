@@ -220,6 +220,7 @@ impl CloudDriver for VolcengineDriver {
         let synced_at = current_synced_at();
         let mut instances = Vec::new();
         let mut next_token: Option<String> = None;
+        let mut seen_tokens = std::collections::HashSet::new();
 
         for _page in 0..MAX_CLOUD_PAGES {
             let mut params = BTreeMap::new();
@@ -249,7 +250,17 @@ impl CloudDriver for VolcengineDriver {
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(str::to_string);
-            if next_token.is_none() {
+            if let Some(ref tok) = next_token {
+                if !seen_tokens.insert(tok.clone()) {
+                    return Err(CloudError::Api {
+                        code: "DuplicatePaginationToken".into(),
+                        message:
+                            "火山引擎 DescribeInstances 分页返回重复 NextToken，已中止避免死循环"
+                                .into(),
+                        request_id: None,
+                    });
+                }
+            } else {
                 return Ok(instances);
             }
         }
@@ -299,15 +310,17 @@ impl CloudDriver for VolcengineDriver {
             for (idx, id) in chunk.iter().enumerate() {
                 params.insert(format!("InstanceIds.{}", idx + 1), id.clone());
             }
-            let (body, req_id) = self.call_volcengine(
-                "ecs",
-                region,
-                api_action,
-                "2020-04-01",
-                params,
-                cred,
-                &format!("ecs:{}", api_action),
-            )?;
+            let (body, req_id) = crate::http::retry_chunk_on_throttle(|| {
+                self.call_volcengine(
+                    "ecs",
+                    region,
+                    api_action,
+                    "2020-04-01",
+                    params.clone(),
+                    cred,
+                    &format!("ecs:{}", api_action),
+                )
+            })?;
             if let Some(op_details) = body["Result"]["OperationDetails"].as_array() {
                 let errors: Vec<String> = op_details
                     .iter()
@@ -1080,6 +1093,8 @@ mod tests {
             cidr: "203.0.113.9".into(),
             description: "temp".into(),
             ttl_minutes: Some(30),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver

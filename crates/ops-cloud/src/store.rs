@@ -155,7 +155,7 @@ fn normalize_extra_json(extra: &serde_json::Value) -> Result<String, CloudError>
 /// 解析并校验必填密钥（拒绝空串及 `SECRET_PLACEHOLDER`）。
 pub(crate) fn resolve_required_secret(
     provider: ProviderKind,
-    secret_opt: &Option<String>,
+    secret_opt: &Option<crate::model::SecretString>,
 ) -> Result<String, CloudError> {
     let missing_msg = match provider.auth_field_mode() {
         AuthFieldMode::AkSk | AuthFieldMode::AkSkWithProject => "请提供有效的 AccessKey Secret",
@@ -537,7 +537,29 @@ fn clear_provider_caches(provider: ProviderKind) {
     }
 }
 
+/// 查询指定云账号当前尚未撤销（`revoked = 0`）的临时安全组放行规则数量。
+pub fn count_active_temp_rules_for_account(
+    db: &Database,
+    account_id: &str,
+) -> Result<usize, CloudError> {
+    let conn = db
+        .pool
+        .get()
+        .map_err(|e| CloudError::Storage(e.to_string()))?;
+    let count: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM cloud_temp_rules WHERE account_id = ?1 AND revoked = 0",
+            params![account_id],
+            |row| row.get(0),
+        )
+        .map_err(|e| CloudError::Storage(e.to_string()))?;
+    Ok(count.max(0) as usize)
+}
+
 /// 删除云账号，并同步清理 Keychain 密钥（关联缓存实例与纳管链路通过外键级联删除）。
+///
+/// 安全保护：若账号下仍存在未撤销（`revoked = 0`）的临时安全组放行规则则阻断删除，避免云端规则失管；
+/// 且严格在 SQLite `tx.commit()` 成功后才调用 `keychain::delete_api_key`。
 pub fn delete_account(db: &Database, id: &str) -> Result<(), CloudError> {
     ensure_vault_unlocked(ops_core::keychain::is_local_vault_unlocked())?;
     let secret_key = cloud_account_secret_key(id);
@@ -548,6 +570,21 @@ pub fn delete_account(db: &Database, id: &str) -> Result<(), CloudError> {
     let tx = conn
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(|e| CloudError::Storage(e.to_string()))?;
+
+    let active_temp_rules: i64 = tx
+        .query_row(
+            "SELECT COUNT(*) FROM cloud_temp_rules WHERE account_id = ?1 AND revoked = 0",
+            params![id],
+            |row| row.get(0),
+        )
+        .map_err(|e| CloudError::Storage(e.to_string()))?;
+    if active_temp_rules > 0 {
+        return Err(CloudError::Unsupported(format!(
+            "该账号仍有 {} 条未撤销的临时安全组放行规则，请先撤销后再删除账号以免云端规则失管",
+            active_temp_rules
+        )));
+    }
+
     let deleted_provider: Option<String> = match tx.query_row(
         "DELETE FROM cloud_accounts WHERE id = ?1 RETURNING provider",
         params![id],
@@ -557,15 +594,24 @@ pub fn delete_account(db: &Database, id: &str) -> Result<(), CloudError> {
         Err(rusqlite::Error::QueryReturnedNoRows) => None,
         Err(err) => return Err(CloudError::Storage(err.to_string())),
     };
+    tx.commit()
+        .map_err(|e| CloudError::Storage(e.to_string()))?;
+
     if let Err(err) = ops_core::keychain::delete_api_key(&secret_key) {
+        log::warn!(
+            "[cloud-store] 账号 {} 数据库记录已删除，但清理本地 Keychain 密钥失败: {}",
+            id,
+            err
+        );
         return Err(if ops_core::keychain::is_locked_error_message(&err) {
             CloudError::VaultLocked
         } else {
-            CloudError::Storage(format!("删除云账号本地 Keychain 密钥失败: {}", err))
+            CloudError::Storage(format!(
+                "账号已从数据库删除，但清理本地 Keychain 密钥失败: {}",
+                err
+            ))
         });
     }
-    tx.commit()
-        .map_err(|e| CloudError::Storage(e.to_string()))?;
     if let Some(provider) = deleted_provider
         .as_deref()
         .and_then(|s| ProviderKind::parse(s).ok())
@@ -775,6 +821,53 @@ impl Drop for SecretRollbackGuard {
     }
 }
 
+/// 校验主机 IP 是否为合法的非保留 IPv4/IPv6 地址。
+///
+/// 拒绝 `0.0.0.0`/`::`、回环、链路本地（`169.254.0.0/16` / `fe80::/10`）、多播与广播地址。
+pub fn is_valid_host_ip(raw: &str) -> Option<std::net::IpAddr> {
+    use std::net::IpAddr;
+    let ip: IpAddr = raw.trim().parse().ok()?;
+    if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() {
+        return None;
+    }
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_link_local() || v4.is_broadcast() {
+                return None;
+            }
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unicast_link_local() {
+                return None;
+            }
+        }
+    }
+    Some(ip)
+}
+
+/// 判断合法主机 IP 是否为公网可路由地址（用于防止 `follow_ip` 公网 IP 被私网退化覆写）。
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            !v4.is_private()
+                && !v4.is_loopback()
+                && !v4.is_link_local()
+                && !v4.is_unspecified()
+                && !v4.is_broadcast()
+                && !v4.is_multicast()
+                && !v4.is_documentation()
+        }
+        IpAddr::V6(v6) => {
+            !v6.is_loopback()
+                && !v6.is_unspecified()
+                && !v6.is_multicast()
+                && !v6.is_unicast_link_local()
+                && !v6.is_unique_local()
+        }
+    }
+}
+
 /// 写入或更新同步到的云实例缓存，标记 `synced_regions` 内消失的实例为 `gone = 1`，
 /// 并对开启 `follow_ip = 1` 的关联主机自动同步更新 `hosts.ip`。
 ///
@@ -785,6 +878,22 @@ pub fn upsert_instances_and_reconcile(
     synced_regions: &[String],
     instances: &[CloudInstance],
 ) -> Result<(usize, usize), CloudError> {
+    upsert_instances_and_reconcile_with_skips(db, account_id, synced_regions, instances, &[])
+}
+
+/// 与 [`upsert_instances_and_reconcile`] 相同，但跳过 `skipped_kinds` 所列 `(region, kind)` 的 `gone` 标记
+/// （用于 SWAS / Lighthouse 403 降级跳过时避免误标既有实例失联）。
+pub fn upsert_instances_and_reconcile_with_skips(
+    db: &Database,
+    account_id: &str,
+    synced_regions: &[String],
+    instances: &[CloudInstance],
+    skipped_kinds: &[(String, InstanceKind)],
+) -> Result<(usize, usize), CloudError> {
+    let skipped_set: HashSet<(&str, InstanceKind)> = skipped_kinds
+        .iter()
+        .map(|(r, k)| (r.as_str(), *k))
+        .collect();
     let mut conn = db
         .pool
         .get()
@@ -851,12 +960,12 @@ pub fn upsert_instances_and_reconcile(
         }
     }
 
-    // 对本次成功同步的每一个区域，将其中未再出现的实例标记为 gone = 1（循环外预编译语句复用）
+    // 对本次成功同步的每一个区域，将其中未再出现且未被降级跳过的实例标记为 gone = 1
     let mut marked_gone = 0usize;
     {
         let mut select_existing_stmt = tx
             .prepare(
-                "SELECT instance_id FROM cloud_instances
+                "SELECT instance_id, kind FROM cloud_instances
                  WHERE account_id = ?1 AND region = ?2 AND gone = 0",
             )
             .map_err(|e| CloudError::Storage(e.to_string()))?;
@@ -868,14 +977,18 @@ pub fn upsert_instances_and_reconcile(
             .map_err(|e| CloudError::Storage(e.to_string()))?;
 
         for (region, active_ids) in &seen_by_region {
-            let existing_ids: Vec<String> = select_existing_stmt
-                .query_map(params![account_id, *region], |r| r.get(0))
+            let existing_rows: Vec<(String, String)> = select_existing_stmt
+                .query_map(params![account_id, *region], |r| Ok((r.get(0)?, r.get(1)?)))
                 .map_err(|e| CloudError::Storage(e.to_string()))?
-                .collect::<Result<Vec<String>, _>>()
+                .collect::<Result<Vec<(String, String)>, _>>()
                 .map_err(|e| CloudError::Storage(e.to_string()))?;
 
-            for existing_id in existing_ids {
+            for (existing_id, kind_str) in existing_rows {
                 if !active_ids.contains(existing_id.as_str()) {
+                    let kind = InstanceKind::parse(&kind_str).unwrap_or(InstanceKind::Vm);
+                    if skipped_set.contains(&(*region, kind)) {
+                        continue;
+                    }
                     let updated = mark_gone_stmt
                         .execute(params![account_id, *region, existing_id])
                         .map_err(|e| CloudError::Storage(e.to_string()))?;
@@ -923,6 +1036,21 @@ pub fn upsert_instances_and_reconcile(
         rows
     };
 
+    // 预加载当前所有主机 IP 占用集合，防止 follow_ip 更新造成 IP 冲突
+    let mut host_ip_owners: HashMap<String, String> = {
+        let mut stmt = tx
+            .prepare("SELECT id, ip FROM hosts")
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        let rows = stmt
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .map_err(|e| CloudError::Storage(e.to_string()))?
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| CloudError::Storage(e.to_string()))?;
+        rows.into_iter()
+            .map(|(id, ip)| (ip.trim().to_string(), id))
+            .collect()
+    };
+
     let mut updated_host_ips = 0usize;
     {
         let mut update_host_ip_stmt = tx
@@ -936,27 +1064,59 @@ pub fn upsert_instances_and_reconcile(
             if gone_flag == "1" || !seen_by_region.contains_key(link_region.as_str()) {
                 continue;
             }
+            let valid_pub = is_valid_host_ip(&public_ip);
+            let valid_priv = is_valid_host_ip(&private_ip);
+            let current_ip_str = host_ip.trim();
+            let current_is_public = is_valid_host_ip(current_ip_str).is_some_and(is_public_ip);
+
             let effective_ip = if prefer_private {
-                if !private_ip.trim().is_empty() {
-                    private_ip.trim()
-                } else if !public_ip.trim().is_empty() {
-                    public_ip.trim()
-                } else {
-                    ""
+                valid_priv.or(valid_pub)
+            } else if valid_pub.is_some() {
+                valid_pub
+            } else if current_is_public {
+                // 偏好公网且本地当前为公网 IP 时，禁止退化覆写为私网 IP
+                if valid_priv.is_some() {
+                    log::warn!(
+                        "[cloud-follow-ip] 跳过主机 {} 公网 IP 退化覆写（本地当前={}, 同步仅剩私网={}）",
+                        host_id,
+                        current_ip_str,
+                        private_ip.trim()
+                    );
                 }
-            } else if !public_ip.trim().is_empty() {
-                public_ip.trim()
-            } else if !private_ip.trim().is_empty() {
-                private_ip.trim()
+                None
             } else {
-                ""
+                valid_priv
             };
-            if !effective_ip.is_empty() && effective_ip != host_ip.trim() {
-                update_host_ip_stmt
-                    .execute(params![effective_ip, host_id])
-                    .map_err(|e| CloudError::Storage(e.to_string()))?;
-                updated_host_ips += 1;
+
+            let Some(next_ip_addr) = effective_ip else {
+                continue;
+            };
+            let next_ip = next_ip_addr.to_string();
+            if next_ip == current_ip_str {
+                continue;
             }
+            if let Some(owner_id) = host_ip_owners.get(&next_ip) {
+                if owner_id != &host_id {
+                    log::warn!(
+                        "[cloud-follow-ip] 跳过主机 {} IP 更新，目标 IP {} 已被主机 {} 占用",
+                        host_id,
+                        next_ip,
+                        owner_id
+                    );
+                    continue;
+                }
+            }
+            update_host_ip_stmt
+                .execute(params![next_ip, host_id])
+                .map_err(|e| CloudError::Storage(e.to_string()))?;
+            if host_ip_owners
+                .get(current_ip_str)
+                .is_some_and(|id| id == &host_id)
+            {
+                host_ip_owners.remove(current_ip_str);
+            }
+            host_ip_owners.insert(next_ip, host_id);
+            updated_host_ips += 1;
         }
     }
 
@@ -1186,6 +1346,23 @@ pub fn enroll_instances(
         )
         .unwrap_or(0);
 
+    let custom_ssh_port = match opts.ssh_port {
+        Some(p) if (1..=65535).contains(&p) => Some(p),
+        Some(bad) => {
+            return Err(CloudError::Unsupported(format!(
+                "无效的 SSH 端口 {}（必须在 1..=65535 之间）",
+                bad
+            )));
+        }
+        None => None,
+    };
+    let custom_ssh_username = opts
+        .ssh_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
     let mut report = EnrollReport::default();
     let auth_type = opts
         .default_auth_type
@@ -1206,13 +1383,14 @@ pub fn enroll_instances(
             continue;
         }
 
-        let Some(ip) = inst
+        let Some(ip_addr) = inst
             .effective_ip(opts.prefer_private_ip)
-            .map(str::to_string)
+            .and_then(is_valid_host_ip)
         else {
             report.skipped_no_ip += 1;
             continue;
         };
+        let ip = ip_addr.to_string();
 
         if existing_ips.contains(&ip) {
             report.skipped_duplicate_ip += 1;
@@ -1232,7 +1410,11 @@ pub fn enroll_instances(
         let (os, port, username) = if is_windows {
             ("windows", 3389, "Administrator")
         } else {
-            ("linux", 22, "root")
+            (
+                "linux",
+                custom_ssh_port.unwrap_or(22),
+                custom_ssh_username.as_deref().unwrap_or("root"),
+            )
         };
 
         let host_name = if inst.name.trim().is_empty() {
@@ -1518,6 +1700,15 @@ pub fn insert_temp_rule(
     db: &Database,
     rule: &TempSecurityRule,
 ) -> Result<TempSecurityRule, CloudError> {
+    insert_temp_rule_with_remote_id(db, rule, "")
+}
+
+/// 在单条 SQLite `INSERT` 语句内原子写入临时安全组放行规则及其云端 `remote_rule_id`。
+pub(crate) fn insert_temp_rule_with_remote_id(
+    db: &Database,
+    rule: &TempSecurityRule,
+    remote_rule_id: &str,
+) -> Result<TempSecurityRule, CloudError> {
     let conn = db
         .pool
         .get()
@@ -1537,37 +1728,14 @@ pub fn insert_temp_rule(
     } else {
         rule.protocol.trim()
     };
+    let clean_remote_id = remote_rule_id.trim();
 
     if rule.created_at.trim().is_empty() {
         conn.execute(
             "INSERT INTO cloud_temp_rules (
                 id, account_id, region, instance_id, security_group_id,
                 direction, protocol, port_range, cidr, description,
-                expires_at, revoked, revoked_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                id,
-                rule.account_id,
-                rule.region,
-                rule.instance_id,
-                rule.security_group_id,
-                direction,
-                protocol,
-                rule.port_range,
-                rule.cidr,
-                rule.description,
-                rule.expires_at,
-                if rule.revoked { 1 } else { 0 },
-                rule.revoked_at,
-            ],
-        )
-        .map_err(|e| CloudError::Storage(e.to_string()))?;
-    } else {
-        conn.execute(
-            "INSERT INTO cloud_temp_rules (
-                id, account_id, region, instance_id, security_group_id,
-                direction, protocol, port_range, cidr, description,
-                expires_at, revoked, revoked_at, created_at
+                expires_at, revoked, revoked_at, remote_rule_id
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14)",
             params![
                 id,
@@ -1583,7 +1751,33 @@ pub fn insert_temp_rule(
                 rule.expires_at,
                 if rule.revoked { 1 } else { 0 },
                 rule.revoked_at,
+                clean_remote_id,
+            ],
+        )
+        .map_err(|e| CloudError::Storage(e.to_string()))?;
+    } else {
+        conn.execute(
+            "INSERT INTO cloud_temp_rules (
+                id, account_id, region, instance_id, security_group_id,
+                direction, protocol, port_range, cidr, description,
+                expires_at, revoked, revoked_at, created_at, remote_rule_id
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+            params![
+                id,
+                rule.account_id,
+                rule.region,
+                rule.instance_id,
+                rule.security_group_id,
+                direction,
+                protocol,
+                rule.port_range,
+                rule.cidr,
+                rule.description,
+                rule.expires_at,
+                if rule.revoked { 1 } else { 0 },
+                rule.revoked_at,
                 rule.created_at,
+                clean_remote_id,
             ],
         )
         .map_err(|e| CloudError::Storage(e.to_string()))?;
@@ -1664,24 +1858,6 @@ pub fn mark_temp_rule_revoked(db: &Database, rule_id: &str) -> Result<(), CloudE
             rule_id
         )));
     }
-    Ok(())
-}
-
-/// 持久化临时安全组放行规则在云端生成的实际规则 ID（如 GCP 独立防火墙名）。
-pub(crate) fn set_temp_rule_remote_id(
-    db: &Database,
-    rule_id: &str,
-    remote_rule_id: &str,
-) -> Result<(), CloudError> {
-    let conn = db
-        .pool
-        .get()
-        .map_err(|e| CloudError::Storage(e.to_string()))?;
-    conn.execute(
-        "UPDATE cloud_temp_rules SET remote_rule_id = ?1 WHERE id = ?2",
-        params![remote_rule_id.trim(), rule_id],
-    )
-    .map_err(|e| CloudError::Storage(e.to_string()))?;
     Ok(())
 }
 
@@ -2091,7 +2267,7 @@ mod tests {
             provider: ProviderKind::Aliyun,
             name: "ali-prod".into(),
             access_key_id: "AKID_STORE_TEST".into(),
-            access_key_secret: secret.map(str::to_string),
+            access_key_secret: secret.map(crate::model::SecretString::from),
             extra: serde_json::json!({"note": "prod"}),
             regions: vec!["cn-hangzhou".into(), "cn-shanghai".into()],
             env: "prod".into(),
@@ -2324,6 +2500,8 @@ mod tests {
                 prefer_private_ip: false,
                 default_auth_type: None,
                 extra_tags: vec!["ops".into()],
+                ssh_username: None,
+                ssh_port: None,
             },
         )
         .unwrap();
@@ -2732,7 +2910,7 @@ mod tests {
                 provider: ProviderKind::Gcp,
                 name: "gcp-prod".into(),
                 access_key_id: String::new(),
-                access_key_secret: Some(sa_json.clone()),
+                access_key_secret: Some(sa_json.clone().into()),
                 extra: serde_json::json!({ "project_id": "my-gcp-proj" }),
                 regions: vec!["asia-east1".into()],
                 ..Default::default()
@@ -2777,5 +2955,174 @@ mod tests {
         )
         .unwrap();
         assert_eq!(hw_acc.extra["project_id"], "proj-123");
+    }
+
+    #[test]
+    fn delete_account_blocks_active_temp_rules_and_follow_ip_guards_public_and_conflicts() {
+        let core = ops_core::Core::open_temp("cloud-store-safety-regressions").unwrap();
+        let acc = create_account(&core.db, sample_input(Some("sk-safe"))).unwrap();
+
+        // 1. 活跃临时规则阻断 delete_account
+        let rule = insert_temp_rule_with_remote_id(
+            &core.db,
+            &TempSecurityRule {
+                id: String::new(),
+                account_id: acc.id.clone(),
+                region: "cn-hangzhou".into(),
+                instance_id: "i-1".into(),
+                security_group_id: "sg-1".into(),
+                direction: "ingress".into(),
+                protocol: "tcp".into(),
+                port_range: "22/22".into(),
+                cidr: "203.0.113.10/32".into(),
+                description: "active rule".into(),
+                expires_at: String::new(),
+                revoked: false,
+                revoked_at: None,
+                created_at: String::new(),
+            },
+            "opsbatch-tcp-22-test",
+        )
+        .unwrap();
+        assert_eq!(
+            count_active_temp_rules_for_account(&core.db, &acc.id).unwrap(),
+            1
+        );
+        assert_eq!(
+            get_temp_rule_remote_id(&core.db, &rule.id).unwrap(),
+            "opsbatch-tcp-22-test"
+        );
+        assert!(delete_account(&core.db, &acc.id).is_err());
+
+        // 2. is_valid_host_ip 拒绝保留/非法地址
+        for bad in [
+            "0.0.0.0",
+            "127.0.0.1",
+            "169.254.1.1",
+            "224.0.0.1",
+            "255.255.255.255",
+            "::",
+            "::1",
+            "fe80::1",
+            "not-an-ip",
+        ] {
+            assert!(is_valid_host_ip(bad).is_none(), "应拒绝保留/非法 IP: {bad}");
+        }
+        assert!(is_valid_host_ip("203.0.113.9").is_some());
+        assert!(is_valid_host_ip("10.0.0.5").is_some());
+
+        // 3. enroll_instances 原子写入自定义 SSH 用户名/端口并跳过非法保留 IP
+        // 注意：避开 RFC 5737 文档保留网段（如 198.51.100.0/24），使用真实可路由公网 IP 形态样本
+        let i_pub = sample_inst(
+            &acc,
+            "cn-hangzhou",
+            "i-pub",
+            "pub-vm",
+            "8.8.8.10",
+            "10.0.0.10",
+            "Ubuntu 22.04",
+        );
+        let i_bad_ip = sample_inst(
+            &acc,
+            "cn-hangzhou",
+            "i-bad",
+            "bad-vm",
+            "169.254.1.2",
+            "",
+            "linux",
+        );
+        let i_other = sample_inst(
+            &acc,
+            "cn-hangzhou",
+            "i-other",
+            "other-vm",
+            "8.8.8.20",
+            "10.0.0.20",
+            "linux",
+        );
+        upsert_instances_and_reconcile(
+            &core.db,
+            &acc.id,
+            &["cn-hangzhou".into()],
+            &[i_pub.clone(), i_bad_ip.clone(), i_other.clone()],
+        )
+        .unwrap();
+
+        let report = enroll_instances(
+            &core.db,
+            &[i_pub.clone(), i_bad_ip, i_other.clone()],
+            &EnrollOptions {
+                ssh_username: Some("opsadmin".into()),
+                ssh_port: Some(2222),
+                prefer_private_ip: false,
+                follow_ip: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(report.created_count, 2);
+        assert_eq!(report.skipped_no_ip, 1);
+        {
+            let conn = core.db.pool.get().unwrap();
+            let (port, user): (i32, String) = conn
+                .query_row(
+                    "SELECT port, username FROM hosts WHERE ip = '8.8.8.10'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            assert_eq!((port, user.as_str()), (2222, "opsadmin"));
+        }
+
+        // 4. follow_ip：公网 IP 禁止退化覆写为私网 IP，且禁止冲突覆写其他主机 IP
+        let mut i_pub_lost_public = i_pub.clone();
+        i_pub_lost_public.public_ip = String::new();
+        let (_, updated_downgrade) = upsert_instances_and_reconcile(
+            &core.db,
+            &acc.id,
+            &["cn-hangzhou".into()],
+            &[i_pub_lost_public, i_other.clone()],
+        )
+        .unwrap();
+        assert_eq!(updated_downgrade, 0);
+
+        let mut i_pub_conflict = i_pub;
+        i_pub_conflict.public_ip = "8.8.8.20".into();
+        let (_, updated_conflict) = upsert_instances_and_reconcile(
+            &core.db,
+            &acc.id,
+            &["cn-hangzhou".into()],
+            &[i_pub_conflict, i_other],
+        )
+        .unwrap();
+        assert_eq!(updated_conflict, 0);
+
+        // 5. 轻量降级跳过时不误标既有 SWAS 实例 gone = 1
+        let mut swas = sample_inst(
+            &acc,
+            "cn-hangzhou",
+            "swas-1",
+            "swas-vm",
+            "203.0.113.55",
+            "10.0.1.5",
+            "linux",
+        );
+        swas.kind = InstanceKind::Swas;
+        upsert_instances_and_reconcile(&core.db, &acc.id, &["cn-hangzhou".into()], &[swas])
+            .unwrap();
+        let (gone_skip, _) = upsert_instances_and_reconcile_with_skips(
+            &core.db,
+            &acc.id,
+            &["cn-hangzhou".into()],
+            &[],
+            &[("cn-hangzhou".into(), InstanceKind::Swas)],
+        )
+        .unwrap();
+        assert_eq!(gone_skip, 0);
+
+        // 撤销临时规则后应允许删除账号并同步清理 Keychain
+        mark_temp_rule_revoked(&core.db, &rule.id).unwrap();
+        delete_account(&core.db, &acc.id).unwrap();
+        assert!(ops_core::keychain::get_api_key(&cloud_account_secret_key(&acc.id)).is_err());
     }
 }

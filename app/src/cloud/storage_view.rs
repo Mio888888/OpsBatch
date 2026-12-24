@@ -112,7 +112,12 @@ impl CloudPage {
             selected_account_id.as_deref(),
             cx,
         );
-        let unsupported_snap_provider = effective_provider.filter(|p| !p.capabilities().snapshots);
+        let unsupported_snap_provider = effective_provider.filter(|p| {
+            target_inst
+                .as_ref()
+                .map(|i| !p.capabilities_for_kind(i.kind).snapshots)
+                .unwrap_or_else(|| !p.capabilities().snapshots)
+        });
         let supports_snapshots = unsupported_snap_provider.is_none();
 
         v_flex()
@@ -182,7 +187,7 @@ impl CloudPage {
     ) -> Div {
         let ui_colors = crate::theme::ui(cx);
         let inst_metrics_target = target_inst
-            .filter(|i| i.provider.capabilities().metrics)
+            .filter(|i| i.provider.capabilities_for_kind(i.kind).metrics)
             .cloned();
 
         ui::section_card(cx).p(px(12.)).child(

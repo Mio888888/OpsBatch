@@ -757,8 +757,16 @@ impl CloudStore {
             instance_id.clone(),
             window_minutes,
         );
+        let target_kind = self
+            .instances
+            .iter()
+            .find(|i| {
+                i.account_id == account_id && i.region == region && i.instance_id == instance_id
+            })
+            .map(|i| i.kind)
+            .unwrap_or(ops_cloud::InstanceKind::Vm);
         if let Some(acc) = self.account_for(&account_id) {
-            if !acc.provider.capabilities().metrics {
+            if !acc.provider.capabilities_for_kind(target_kind).metrics {
                 self.metrics_errors
                     .insert(key, ops_i18n::t!("cloud.metrics.unsupportedTip"));
                 cx.notify();

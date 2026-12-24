@@ -148,11 +148,22 @@ impl DigitalOceanDriver {
     ) -> Result<Vec<serde_json::Value>, CloudError> {
         let mut items = Vec::new();
         let mut next_url = Some(initial_path.to_string());
+        let mut seen_urls = std::collections::HashSet::new();
 
         for _page in 0..MAX_CLOUD_PAGES {
             let Some(ref target) = next_url else {
                 break;
             };
+            if !seen_urls.insert(target.clone()) {
+                return Err(CloudError::Api {
+                    code: "DuplicatePaginationToken".into(),
+                    message: format!(
+                        "DigitalOcean {} 分页返回重复 next 链接，已中止避免死循环",
+                        action_hint
+                    ),
+                    request_id: None,
+                });
+            }
             let (mut body, _) = self.call_api(Method::GET, target, None, cred, action_hint)?;
             if let Some(arr) = body[array_key].as_array_mut() {
                 items.append(arr);
@@ -259,12 +270,16 @@ impl CloudDriver for DigitalOceanDriver {
         let synced_at = current_synced_at();
         for d in &droplets {
             let reg_slug = d["region"]["slug"].as_str().unwrap_or("").trim();
-            for region in regions {
-                if reg_slug.is_empty() || reg_slug == region {
-                    if let Some(bucket) = grouped.get_mut(region) {
-                        bucket.push(parse_do_droplet(d, cred, region, &synced_at));
-                    }
-                }
+            if reg_slug.is_empty() {
+                // 空 region.slug 不得广播复制至所有区域，避免污染多区域对账结果
+                log::warn!(
+                    "[digitalocean] 跳过缺少 region.slug 的 Droplet {}",
+                    json_id_to_string(&d["id"])
+                );
+                continue;
+            }
+            if let Some(bucket) = grouped.get_mut(reg_slug) {
+                bucket.push(parse_do_droplet(d, cred, reg_slug, &synced_at));
             }
         }
         Ok(grouped)
@@ -286,7 +301,7 @@ impl CloudDriver for DigitalOceanDriver {
         let mut instances = Vec::new();
         for d in &droplets {
             let reg_slug = d["region"]["slug"].as_str().unwrap_or("").trim();
-            if !reg_slug.is_empty() && reg_slug != region {
+            if reg_slug != region {
                 continue;
             }
             instances.push(parse_do_droplet(d, cred, region, &synced_at));
@@ -367,6 +382,22 @@ impl CloudDriver for DigitalOceanDriver {
         if inst_id.is_empty() {
             return Err(CloudError::Unsupported("实例 ID 不能为空".into()));
         }
+        let mut droplet_tags = std::collections::HashSet::new();
+        if let Ok(did) = validate_do_segment(inst_id, "droplet_id") {
+            let droplet_path = format!("/v2/droplets/{}", did);
+            if let Ok((d_body, _)) =
+                self.call_api(Method::GET, &droplet_path, None, cred, "droplet:read")
+            {
+                if let Some(tags) = d_body["droplet"]["tags"].as_array() {
+                    for t in tags {
+                        if let Some(s) = t.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                            droplet_tags.insert(s.to_string());
+                        }
+                    }
+                }
+            }
+        }
+
         let firewalls = self.fetch_paginated_array(
             "/v2/firewalls?per_page=200",
             "firewalls",
@@ -376,10 +407,16 @@ impl CloudDriver for DigitalOceanDriver {
 
         let mut groups = Vec::new();
         for fw in &firewalls {
-            let attached = fw["droplet_ids"]
+            let attached_by_id = fw["droplet_ids"]
                 .as_array()
                 .is_some_and(|arr| arr.iter().any(|v| json_id_to_string(v) == inst_id));
-            if !attached {
+            let attached_by_tag = !droplet_tags.is_empty()
+                && fw["tags"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_str().map(str::trim))
+                        .any(|t| droplet_tags.contains(t))
+                });
+            if !attached_by_id && !attached_by_tag {
                 continue;
             }
             groups.push(parse_do_firewall(fw));
@@ -1082,6 +1119,8 @@ mod tests {
             cidr: "203.0.113.1".into(),
             description: String::new(),
             ttl_minutes: None,
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         assert_eq!(
             driver
@@ -1206,5 +1245,99 @@ mod tests {
         let err = err_driver.get_billing_summary(&cred).unwrap_err();
         assert!(matches!(err, CloudError::Permission { .. }));
         assert!(!err.to_string().contains("dop_v1_secret_token_test"));
+    }
+
+    #[test]
+    fn do_skips_empty_region_slug_matches_firewall_tags_and_stops_duplicate_page() {
+        let mock_url = spawn_do_mock(|req_line, _| {
+            if req_line.starts_with("GET /v2/droplets/42") {
+                (
+                    200,
+                    serde_json::json!({
+                        "droplet": {
+                            "id": 42,
+                            "tags": ["web-prod"]
+                        }
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("GET /v2/droplets") {
+                (
+                    200,
+                    serde_json::json!({
+                        "droplets": [
+                            {
+                                "id": 42,
+                                "name": "nyc-vm",
+                                "status": "active",
+                                "region": {"slug": "nyc3"},
+                                "networks": {"v4": []},
+                                "tags": ["web-prod"]
+                            },
+                            {
+                                "id": 99,
+                                "name": "no-region-vm",
+                                "status": "active",
+                                "region": {"slug": ""},
+                                "networks": {"v4": []},
+                                "tags": []
+                            }
+                        ],
+                        "links": {}
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("GET /v2/firewalls") {
+                (
+                    200,
+                    serde_json::json!({
+                        "firewalls": [{
+                            "id": "fw-tag-1",
+                            "name": "tag-fw",
+                            "droplet_ids": [],
+                            "tags": ["web-prod"],
+                            "inbound_rules": [],
+                            "outbound_rules": []
+                        }],
+                        "links": {}
+                    })
+                    .to_string(),
+                )
+            } else if req_line.starts_with("GET /v2/regions") {
+                (
+                    200,
+                    serde_json::json!({
+                        "regions": [],
+                        "links": {"pages": {"next": "/v2/regions?per_page=200"}}
+                    })
+                    .to_string(),
+                )
+            } else {
+                (404, "{}".into())
+            }
+        });
+
+        let driver = DigitalOceanDriver::with_endpoint(mock_url);
+        let cred = test_cred();
+
+        // 空 region.slug 不得广播到所有区域
+        let grouped = driver
+            .list_instances_for_regions(&cred, &["nyc3".into(), "sgp1".into()])
+            .unwrap();
+        assert_eq!(grouped["nyc3"].len(), 1);
+        assert_eq!(grouped["nyc3"][0].instance_id, "42");
+        assert!(grouped["sgp1"].is_empty());
+
+        // 防火墙按 tags 匹配
+        let sgs = driver.list_security_groups(&cred, "nyc3", "42").unwrap();
+        assert_eq!(sgs.len(), 1);
+        assert_eq!(sgs[0].id, "fw-tag-1");
+
+        // 分页重复 next 链接立即报错短路
+        let page_err = driver.list_regions(&cred).unwrap_err();
+        assert!(matches!(
+            page_err,
+            CloudError::Api { ref code, .. } if code == "DuplicatePaginationToken"
+        ));
     }
 }

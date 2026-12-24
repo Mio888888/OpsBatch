@@ -785,6 +785,17 @@ impl CloudDriver for AzureDriver {
         })
     }
 
+    fn authorize_ingress_with_rule_id(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+        req: &IngressRuleRequest,
+    ) -> Result<(OpResult, Option<String>), CloudError> {
+        let op = self.authorize_ingress(cred, region, req)?;
+        let rule_id = op.instance_ids.first().cloned();
+        Ok((op, rule_id))
+    }
+
     fn revoke_ingress(
         &self,
         cred: &AccountCredential,
@@ -795,53 +806,71 @@ impl CloudDriver for AzureDriver {
         if req.security_group_id.trim().is_empty() {
             return Err(CloudError::Unsupported("网络安全组 ID 不能为空".into()));
         }
-        let proto = normalize_ingress_protocol(&req.protocol)?;
-        let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
-        let target_port_spec = format_azure_port_spec(proto, ports);
-        let cidr = normalize_ipv4_cidr(&req.cidr)?;
-
         let sub = self.resolve_subscription_id(cred)?;
         let (rg, nsg_name) = self.resolve_nsg_rg_and_name(&sub, cred, &req.security_group_id)?;
-        let nsg_path = format!(
-            "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/{}?api-version={}",
-            sub, rg, nsg_name, AZURE_NETWORK_API_VERSION
-        );
-        let (nsg_body, _) = self.call_arm(
-            Method::GET,
-            &nsg_path,
-            None,
-            cred,
-            "Microsoft.Network/networkSecurityGroups/read",
-        )?;
 
-        let rule_name = nsg_body["properties"]["securityRules"]
-            .as_array()
-            .and_then(|arr| {
-                arr.iter().find(|r| {
-                    let props = &r["properties"];
-                    let dir = props["direction"].as_str().unwrap_or("");
-                    let access = props["access"].as_str().unwrap_or("");
-                    let r_proto = normalize_azure_proto(props["protocol"].as_str().unwrap_or("*"));
-                    let r_port = props["destinationPortRange"].as_str().unwrap_or("*").trim();
-                    let r_cidr = props["sourceAddressPrefix"].as_str().unwrap_or("").trim();
-                    dir.eq_ignore_ascii_case("Inbound")
-                        && access.eq_ignore_ascii_case("Allow")
-                        && r_proto == proto
-                        && r_port == target_port_spec
-                        && r_cidr == cidr
+        // 优先按云端创建时持久化的精确规则名删除，避免回退误删永久规则
+        let exact_rule_id = req
+            .remote_rule_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let rule_name = if let Some(remote_id) = exact_rule_id {
+            remote_id.to_string()
+        } else {
+            let proto = normalize_ingress_protocol(&req.protocol)?;
+            let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
+            let target_port_spec = format_azure_port_spec(proto, ports);
+            let cidr = normalize_ipv4_cidr(&req.cidr)?;
+
+            let nsg_path = format!(
+                "/subscriptions/{}/resourceGroups/{}/providers/Microsoft.Network/networkSecurityGroups/{}?api-version={}",
+                sub, rg, nsg_name, AZURE_NETWORK_API_VERSION
+            );
+            let (nsg_body, _) = self.call_arm(
+                Method::GET,
+                &nsg_path,
+                None,
+                cred,
+                "Microsoft.Network/networkSecurityGroups/read",
+            )?;
+
+            // 无精确规则 ID 回退时强制校验 `opsbatch-` 前缀，绝不误删永久规则
+            nsg_body["properties"]["securityRules"]
+                .as_array()
+                .and_then(|arr| {
+                    arr.iter().find(|r| {
+                        let name = r["name"].as_str().unwrap_or("").trim();
+                        if !name.starts_with("opsbatch-") {
+                            return false;
+                        }
+                        let props = &r["properties"];
+                        let dir = props["direction"].as_str().unwrap_or("");
+                        let access = props["access"].as_str().unwrap_or("");
+                        let r_proto =
+                            normalize_azure_proto(props["protocol"].as_str().unwrap_or("*"));
+                        let r_port = props["destinationPortRange"].as_str().unwrap_or("*").trim();
+                        let r_cidr = props["sourceAddressPrefix"].as_str().unwrap_or("").trim();
+                        dir.eq_ignore_ascii_case("Inbound")
+                            && access.eq_ignore_ascii_case("Allow")
+                            && r_proto == proto
+                            && r_port == target_port_spec
+                            && r_cidr == cidr
+                    })
                 })
-            })
-            .and_then(|r| r["name"].as_str().map(str::trim))
-            .filter(|s| !s.is_empty())
-            .ok_or_else(|| CloudError::Api {
-                code: "RuleNotFound".into(),
-                message: format!(
-                    "在 Azure NSG {} 未找到匹配的入站规则 ({} {} {})",
-                    nsg_name, proto, target_port_spec, cidr
-                ),
-                request_id: None,
-            })?
-            .to_string();
+                .and_then(|r| r["name"].as_str().map(str::trim))
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| CloudError::Api {
+                    code: "RuleNotFound".into(),
+                    message: format!(
+                        "在 Azure NSG {} 未找到匹配的 opsbatch- 临时入站规则 ({} {} {})",
+                        nsg_name, proto, target_port_spec, cidr
+                    ),
+                    request_id: None,
+                })?
+                .to_string()
+        };
 
         validate_arm_segment(&rule_name, "securityRule")?;
         let del_path = format!(
@@ -1717,9 +1746,16 @@ mod tests {
             } else if req_line.starts_with("PUT ") && req_line.contains("/securityRules/") {
                 (200, serde_json::json!({"name": "added"}).to_string())
             } else if req_line.starts_with("DELETE ")
-                && req_line.contains("/securityRules/AllowSSH")
+                && req_line.contains("/securityRules/opsbatch-tcp-22-203_0_113_5_32")
             {
                 (202, String::new())
+            } else if req_line.starts_with("DELETE ")
+                && req_line.contains("/securityRules/AllowSSH")
+            {
+                (
+                    500,
+                    r#"{"error":{"code":"MustNotDeletePermanentRule"}}"#.into(),
+                )
             } else if req_line.contains("/providers/Microsoft.Compute/disks?") {
                 (
                     200,
@@ -1790,17 +1826,27 @@ mod tests {
             cidr: "203.0.113.5".into(),
             description: "admin ssh".into(),
             ttl_minutes: None,
+            instance_id: String::new(),
+            remote_rule_id: None,
+        };
+        let (auth_op, remote_id) = driver
+            .authorize_ingress_with_rule_id(&cred, "eastus", &req)
+            .unwrap();
+        assert_eq!(auth_op.request_id, "az-req-123");
+        let rule_id = remote_id.expect("Azure 放行应返回 remote_rule_id");
+        assert!(rule_id.starts_with("opsbatch-"));
+
+        // 无 remote_rule_id 回退时应拒绝误删永久规则 AllowSSH
+        assert!(driver.revoke_ingress(&cred, "eastus", &req).is_err());
+
+        // 携带精确 remote_rule_id 时应精准撤销临时规则
+        let rev_req = IngressRuleRequest {
+            remote_rule_id: Some(rule_id),
+            ..req
         };
         assert_eq!(
             driver
-                .authorize_ingress(&cred, "eastus", &req)
-                .unwrap()
-                .request_id,
-            "az-req-123"
-        );
-        assert_eq!(
-            driver
-                .revoke_ingress(&cred, "eastus", &req)
+                .revoke_ingress(&cred, "eastus", &rev_req)
                 .unwrap()
                 .request_id,
             "az-req-123"

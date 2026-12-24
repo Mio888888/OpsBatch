@@ -14,17 +14,11 @@ use reqwest::header::{HeaderMap, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_TYP
 use reqwest::Method;
 use std::collections::{BTreeMap, HashMap};
 use std::net::Ipv4Addr;
-use std::sync::{Arc, Mutex, OnceLock};
 
-/// Linode 防火墙规则读写锁，防止同防火墙并发 `GET -> modify -> PUT` 发生更新覆盖丢失。
-fn firewall_lock_for(account_id: &str, firewall_id: &str) -> Arc<Mutex<()>> {
-    static FW_LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = FW_LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(format!("{}:{}", account_id, firewall_id))
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+/// Linode 防火墙规则读写锁表（自动回收空闲键），防止同防火墙并发 `GET -> modify -> PUT` 发生更新覆盖丢失。
+fn firewall_locks() -> &'static crate::signer::KeyedMutexMap {
+    static FW_LOCKS: crate::signer::KeyedMutexMap = crate::signer::KeyedMutexMap::new();
+    &FW_LOCKS
 }
 
 /// Linode API v4 官方根端点。
@@ -414,20 +408,20 @@ impl CloudDriver for LinodeDriver {
         Ok(firewalls.iter().map(parse_linode_firewall).collect())
     }
 
-    fn authorize_ingress(
+    fn authorize_ingress_with_rule_id(
         &self,
         cred: &AccountCredential,
         region: &str,
         req: &IngressRuleRequest,
-    ) -> Result<OpResult, CloudError> {
+    ) -> Result<(OpResult, Option<String>), CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
         let fw_id = validate_linode_id(&req.security_group_id, "firewall_id")?;
         let proto = normalize_ingress_protocol(&req.protocol)?;
         let ports = parse_port_range_for_protocol(proto, &req.port_range)?;
         let cidr = normalize_ipv4_cidr(&req.cidr)?;
 
-        let fw_lock = firewall_lock_for(&cred.account_id, &fw_id);
-        let _fw_guard = fw_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_key = format!("{}:{}", cred.account_id, fw_id);
+        let _fw_guard = firewall_locks().lock(&lock_key);
 
         let rules_path = format!("/v4/networking/firewalls/{}/rules", fw_id);
         let (mut rules_body, _) = self.call_api(
@@ -439,7 +433,8 @@ impl CloudDriver for LinodeDriver {
             "firewall:read_only",
         )?;
 
-        let new_rule = build_linode_inbound_rule(proto, ports, &cidr, &req.description);
+        let (new_rule, rule_label) =
+            build_linode_inbound_rule(proto, ports, &cidr, &req.description);
         let mut inbound = rules_body["inbound"]
             .as_array()
             .cloned()
@@ -456,13 +451,26 @@ impl CloudDriver for LinodeDriver {
             "firewall:read_write",
         )?;
 
-        Ok(OpResult {
-            action: InstanceAction::Start,
-            region: region.to_string(),
-            instance_ids: vec![fw_id.clone()],
-            request_id: req_id.unwrap_or_default(),
-            message: format!("已放行 Linode 防火墙 {} 入站规则", fw_id),
-        })
+        Ok((
+            OpResult {
+                action: InstanceAction::Start,
+                region: region.to_string(),
+                instance_ids: vec![fw_id.clone()],
+                request_id: req_id.unwrap_or_default(),
+                message: format!("已放行 Linode 防火墙 {} 入站规则 {}", fw_id, rule_label),
+            },
+            Some(rule_label),
+        ))
+    }
+
+    fn authorize_ingress(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+        req: &IngressRuleRequest,
+    ) -> Result<OpResult, CloudError> {
+        self.authorize_ingress_with_rule_id(cred, region, req)
+            .map(|(op, _)| op)
     }
 
     fn revoke_ingress(
@@ -478,8 +486,8 @@ impl CloudDriver for LinodeDriver {
         let target_ports = format_linode_port_spec(proto, ports);
         let cidr = normalize_ipv4_cidr(&req.cidr)?;
 
-        let fw_lock = firewall_lock_for(&cred.account_id, &fw_id);
-        let _fw_guard = fw_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let lock_key = format!("{}:{}", cred.account_id, fw_id);
+        let _fw_guard = firewall_locks().lock(&lock_key);
 
         let rules_path = format!("/v4/networking/firewalls/{}/rules", fw_id);
         let (mut rules_body, _) = self.call_api(
@@ -490,6 +498,12 @@ impl CloudDriver for LinodeDriver {
             cred,
             "firewall:read_only",
         )?;
+
+        let exact_label = req
+            .remote_rule_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let upper_proto = proto.to_ascii_uppercase();
         let target_proto = if proto == "all" {
@@ -505,6 +519,7 @@ impl CloudDriver for LinodeDriver {
         let mut removed = false;
         let mut updated_inbound = Vec::with_capacity(inbound.len());
         for mut rule in inbound {
+            let r_label = rule["label"].as_str().unwrap_or("").trim();
             let r_proto = rule["protocol"]
                 .as_str()
                 .unwrap_or("")
@@ -519,7 +534,19 @@ impl CloudDriver for LinodeDriver {
             let port_matches = r_ports == target_ports
                 || (target_ports.is_empty() && (r_ports.is_empty() || r_ports == "1-65535"));
 
-            if !removed && r_action == "ACCEPT" && r_proto == target_proto && port_matches {
+            // 优先按 remote_rule_id 精确匹配 label；无 ID 回退时强制校验 `opsbatch-` 前缀，绝不误删永久规则
+            let label_matches = if let Some(target_label) = exact_label {
+                r_label == target_label
+            } else {
+                r_label.starts_with("opsbatch-")
+            };
+
+            if !removed
+                && label_matches
+                && r_action == "ACCEPT"
+                && r_proto == target_proto
+                && port_matches
+            {
                 if let Some(ipv4_arr) = rule["addresses"]["ipv4"].as_array().cloned() {
                     if ipv4_arr
                         .iter()
@@ -554,7 +581,7 @@ impl CloudDriver for LinodeDriver {
             return Err(CloudError::Api {
                 code: "RuleNotFound".into(),
                 message: format!(
-                    "在 Linode 防火墙 {} 未找到匹配的入站规则 ({} {} {})",
+                    "在 Linode 防火墙 {} 未找到匹配的 opsbatch- 临时入站规则 ({} {} {})",
                     fw_id, proto, req.port_range, cidr
                 ),
                 request_id: None,
@@ -795,25 +822,40 @@ fn build_linode_inbound_rule(
     ports: Option<(u16, u16)>,
     cidr: &str,
     description: &str,
-) -> serde_json::Value {
+) -> (serde_json::Value, String) {
     let linode_proto = proto.to_ascii_uppercase();
     let port_spec = format_linode_port_spec(proto, ports);
-    let label = if description.trim().is_empty() {
-        format!("opsbatch-{}", proto)
+    // Linode API 要求防火墙规则 label 为合法 ASCII（<=32 字符），中文备注写入 description
+    let suffix: String = uuid::Uuid::new_v4()
+        .simple()
+        .to_string()
+        .chars()
+        .take(8)
+        .collect();
+    let port_tag = match ports {
+        Some((s, e)) if s == e => format!("p{}", s),
+        Some((s, e)) => format!("p{}-{}", s, e),
+        None => "all".to_string(),
+    };
+    let raw_label = format!("opsbatch-{}-{}-{}", proto, port_tag, suffix);
+    let label: String = raw_label.chars().take(32).collect();
+    let desc_text: String = if description.trim().is_empty() {
+        format!("OpsBatch 临时入站放行 ({})", cidr)
     } else {
-        description.trim().chars().take(32).collect()
+        description.trim().chars().take(100).collect()
     };
 
     let mut obj = serde_json::json!({
         "action": "ACCEPT",
         "protocol": linode_proto,
         "label": label,
+        "description": desc_text,
         "addresses": { "ipv4": [cidr] }
     });
     if !port_spec.is_empty() {
         obj["ports"] = serde_json::Value::String(port_spec);
     }
-    obj
+    (obj, label)
 }
 
 #[cfg(test)]
@@ -936,13 +978,23 @@ mod tests {
                 (
                     200,
                     serde_json::json!({
-                        "inbound": [{
-                            "action": "ACCEPT",
-                            "protocol": "TCP",
-                            "ports": "22",
-                            "label": "ssh-rule",
-                            "addresses": {"ipv4": ["203.0.113.8/32"]}
-                        }],
+                        "inbound": [
+                            {
+                                "action": "ACCEPT",
+                                "protocol": "TCP",
+                                "ports": "22",
+                                "label": "ssh-rule",
+                                "addresses": {"ipv4": ["203.0.113.8/32"]}
+                            },
+                            {
+                                "action": "ACCEPT",
+                                "protocol": "TCP",
+                                "ports": "22",
+                                "label": "opsbatch-tcp-p22-deadbeef",
+                                "description": "临时放行",
+                                "addresses": {"ipv4": ["203.0.113.8/32"]}
+                            }
+                        ],
                         "inbound_policy": "DROP",
                         "outbound": [],
                         "outbound_policy": "ACCEPT"
@@ -951,6 +1003,7 @@ mod tests {
                 )
             } else if req_line.starts_with("PUT /v4/networking/firewalls/777/rules") {
                 assert!(body.contains("inbound"));
+                assert!(body.contains("ssh-rule"), "绝不应误删永久规则 ssh-rule");
                 (200, "{}".into())
             } else {
                 (404, "{}".into())
@@ -998,19 +1051,25 @@ mod tests {
             protocol: "tcp".into(),
             port_range: "22".into(),
             cidr: "203.0.113.8".into(),
-            description: "temp ssh".into(),
+            description: "临时 SSH 放行".into(),
             ttl_minutes: None,
+            instance_id: String::new(),
+            remote_rule_id: None,
+        };
+        let (auth_op, rule_label) = driver
+            .authorize_ingress_with_rule_id(&cred, "ap-northeast", &rule_req)
+            .unwrap();
+        assert_eq!(auth_op.request_id, "lin-req-42");
+        let label = rule_label.expect("Linode 放行应返回 ASCII label 作为 remote_rule_id");
+        assert!(label.starts_with("opsbatch-") && label.is_ascii() && label.len() <= 32);
+
+        let rev_req = IngressRuleRequest {
+            remote_rule_id: Some("opsbatch-tcp-p22-deadbeef".into()),
+            ..rule_req
         };
         assert_eq!(
             driver
-                .authorize_ingress(&cred, "ap-northeast", &rule_req)
-                .unwrap()
-                .request_id,
-            "lin-req-42"
-        );
-        assert_eq!(
-            driver
-                .revoke_ingress(&cred, "ap-northeast", &rule_req)
+                .revoke_ingress(&cred, "ap-northeast", &rev_req)
                 .unwrap()
                 .request_id,
             "lin-req-42"

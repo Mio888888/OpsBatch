@@ -1,15 +1,16 @@
 //! AWS SigV4 签名与 EC2/STS XML 响应解析实现。
 
-use super::{header_value, hex_encode, hex_sha256, hmac_sha256, percent_encode};
+use super::{canonical_query_string, header_value, hex_encode, hex_sha256, hmac_sha256};
 use crate::model::{
     AccountIdentity, CloudDisk, CloudError, CloudInstance, CloudSnapshot, InstanceKind,
     ProviderKind, Region, SecurityGroup, SecurityGroupRule,
 };
 use reqwest::header::{HeaderMap, HeaderName};
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// AWS SigV4 已签名请求结果。
-#[derive(Debug, Clone)]
+/// AWS SigV4 已签名请求结果（Debug 输出已脱敏）。
+#[derive(Clone)]
 pub struct AwsSignedRequest {
     pub url: String,
     pub authorization: String,
@@ -17,6 +18,17 @@ pub struct AwsSignedRequest {
     pub string_to_sign: String,
     pub signature: String,
     pub headers: HeaderMap,
+}
+
+impl fmt::Debug for AwsSignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AwsSignedRequest")
+            .field("url", &crate::http::redact_secrets(&self.url, &[]))
+            .field("authorization", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 /// 生成 AWS SigV4 GET 请求签名（空载荷 SHA-256 固定值）。
@@ -32,15 +44,18 @@ pub fn sign_aws_v4_get(
     amz_date: &str,
     date_stamp: &str,
 ) -> Result<AwsSignedRequest, CloudError> {
-    let canonical_querystring: String = query_params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let clean_host = host.trim().to_ascii_lowercase();
+    let clean_ak = access_key_id.trim();
+    let clean_sk = access_key_secret.trim();
+    let clean_region = signing_region.trim();
+    let clean_service = service.trim();
+    let clean_date = amz_date.trim();
+    let clean_stamp = date_stamp.trim();
+    let canonical_querystring = canonical_query_string(query_params);
 
     let method = "GET";
     let canonical_uri = "/";
-    let canonical_headers = format!("host:{}\nx-amz-date:{}\n", host, amz_date);
+    let canonical_headers = format!("host:{}\nx-amz-date:{}\n", clean_host, clean_date);
     let signed_headers = "host;x-amz-date";
     let payload_hash = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
 
@@ -55,34 +70,40 @@ pub fn sign_aws_v4_get(
     );
 
     let algorithm = "AWS4-HMAC-SHA256";
-    let credential_scope = format!("{}/{}/{}/aws4_request", date_stamp, signing_region, service);
+    let credential_scope = format!(
+        "{}/{}/{}/aws4_request",
+        clean_stamp, clean_region, clean_service
+    );
     let string_to_sign = format!(
         "{}\n{}\n{}\n{}",
         algorithm,
-        amz_date,
+        clean_date,
         credential_scope,
         hex_sha256(canonical_request.as_bytes())
     );
 
     let k_date = hmac_sha256(
-        format!("AWS4{}", access_key_secret).as_bytes(),
-        date_stamp.as_bytes(),
+        format!("AWS4{}", clean_sk).as_bytes(),
+        clean_stamp.as_bytes(),
     );
-    let k_region = hmac_sha256(&k_date, signing_region.as_bytes());
-    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_region = hmac_sha256(&k_date, clean_region.as_bytes());
+    let k_service = hmac_sha256(&k_region, clean_service.as_bytes());
     let k_signing = hmac_sha256(&k_service, b"aws4_request");
     let signature = hex_encode(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
 
     let authorization = format!(
         "{} Credential={}/{}, SignedHeaders={}, Signature={}",
-        algorithm, access_key_id, credential_scope, signed_headers, signature
+        algorithm, clean_ak, credential_scope, signed_headers, signature
     );
 
     let mut headers = HeaderMap::new();
-    headers.insert(HeaderName::from_static("host"), header_value("host", host)?);
+    headers.insert(
+        HeaderName::from_static("host"),
+        header_value("host", &clean_host)?,
+    );
     headers.insert(
         HeaderName::from_static("x-amz-date"),
-        header_value("x-amz-date", amz_date)?,
+        header_value("x-amz-date", clean_date)?,
     );
     headers.insert(
         HeaderName::from_static("authorization"),

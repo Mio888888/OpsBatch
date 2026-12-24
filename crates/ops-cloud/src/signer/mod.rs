@@ -105,38 +105,132 @@ impl Drop for CachedOAuthToken {
     }
 }
 
-/// 线程安全的 OAuth2 Token 进程内共享缓存（带按 key 串行化刷新锁，防止并发同步击穿）。
-#[derive(Default)]
+/// 先按 RFC 3986 编码键值，再按编码后 `(key, value)` 字节序排序并拼接规范查询串。
+pub(crate) fn canonical_query_string(
+    params: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut encoded: Vec<(String, String)> = params
+        .iter()
+        .map(|(k, v)| (percent_encode(k), percent_encode(v)))
+        .collect();
+    encoded.sort_by(|a, b| {
+        a.0.as_bytes()
+            .cmp(b.0.as_bytes())
+            .then_with(|| a.1.as_bytes().cmp(b.1.as_bytes()))
+    });
+    encoded
+        .into_iter()
+        .map(|(k, v)| format!("{}={}", k, v))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+/// 统一清理所有云厂商的进程内 OAuth2 Token 缓存（用于锁库或凭据批量失效场景）。
+pub fn clear_all_token_caches() {
+    gcp::clear_token_cache();
+    azure::clear_token_cache();
+}
+
+/// 细粒度按键互斥锁表：持锁守卫释放时自动回收不再被其他线程持有的空闲键，防止内存长期增长。
+pub(crate) struct KeyedMutexMap {
+    locks: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
+    >,
+}
+
+impl KeyedMutexMap {
+    pub(crate) const fn new() -> Self {
+        Self {
+            locks: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn map(
+        &self,
+    ) -> &std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>
+    {
+        self.locks
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    /// 阻塞获取指定键的互斥锁守卫，释放时自动回收空闲键。
+    pub(crate) fn lock<'a>(&'a self, key: &str) -> KeyedMutexGuard<'a> {
+        let arc = {
+            let mut guard = self.map().lock().unwrap_or_else(|e| e.into_inner());
+            guard
+                .entry(key.to_string())
+                .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
+                .clone()
+        };
+        let lock_guard = arc.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `arc` 存活于守卫结构体中且排在 `_guard` 之后析构，保证锁引用生命周期有效。
+        let static_guard: std::sync::MutexGuard<'static, ()> =
+            unsafe { std::mem::transmute(lock_guard) };
+        KeyedMutexGuard {
+            map: self,
+            key: key.to_string(),
+            _guard: Some(static_guard),
+            arc,
+        }
+    }
+
+    pub(crate) fn prune_idle(&self) {
+        if let Some(locks) = self.locks.get() {
+            let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+            guard.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+        }
+    }
+}
+
+/// [`KeyedMutexMap`] 返回的 RAII 锁守卫；析构时先释放内层锁，再尝试回收空闲键。
+pub(crate) struct KeyedMutexGuard<'a> {
+    map: &'a KeyedMutexMap,
+    key: String,
+    _guard: Option<std::sync::MutexGuard<'static, ()>>,
+    arc: std::sync::Arc<std::sync::Mutex<()>>,
+}
+
+impl Drop for KeyedMutexGuard<'_> {
+    fn drop(&mut self) {
+        // 先释放内层 MutexGuard，再检查引用计数并在无人等待时回收键
+        self._guard.take();
+        if let Some(locks) = self.map.locks.get() {
+            let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(existing) = guard.get(&self.key) {
+                if std::sync::Arc::ptr_eq(existing, &self.arc)
+                    && std::sync::Arc::strong_count(existing) == 2
+                {
+                    guard.remove(&self.key);
+                }
+            }
+        }
+    }
+}
+
+/// 线程安全的 OAuth2 Token 进程内共享缓存（带按 key 串行化刷新锁与空闲键回收，防止并发同步击穿）。
 pub(crate) struct OAuthTokenCache {
     cache:
         std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, CachedOAuthToken>>>,
-    refresh_locks: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<std::sync::Mutex<()>>>>,
-    >,
+    refresh_locks: KeyedMutexMap,
+}
+
+impl Default for OAuthTokenCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl OAuthTokenCache {
     pub(crate) const fn new() -> Self {
         Self {
             cache: std::sync::OnceLock::new(),
-            refresh_locks: std::sync::OnceLock::new(),
+            refresh_locks: KeyedMutexMap::new(),
         }
     }
 
     fn cache_map(&self) -> &std::sync::Mutex<std::collections::HashMap<String, CachedOAuthToken>> {
         self.cache
             .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
-    }
-
-    fn refresh_lock_for(&self, key: &str) -> std::sync::Arc<std::sync::Mutex<()>> {
-        let locks = self
-            .refresh_locks
-            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-        let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-        guard
-            .entry(key.to_string())
-            .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(())))
-            .clone()
     }
 
     pub(crate) fn get_or_refresh<F>(
@@ -159,9 +253,8 @@ impl OAuthTokenCache {
             }
         }
 
-        // 同键串行刷新，避免多区域并发同步同时击穿触发多次 OAuth2 请求。
-        let key_lock = self.refresh_lock_for(&key);
-        let _refresh_guard = key_lock.lock().unwrap_or_else(|e| e.into_inner());
+        // 同键串行刷新，避免多区域并发同步同时击穿触发多次 OAuth2 请求；退出自动回收空闲锁键。
+        let _refresh_guard = self.refresh_locks.lock(&key);
 
         {
             let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
@@ -189,10 +282,7 @@ impl OAuthTokenCache {
             let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
             guard.clear();
         }
-        if let Some(locks) = self.refresh_locks.get() {
-            let mut guard = locks.lock().unwrap_or_else(|e| e.into_inner());
-            guard.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
-        }
+        self.refresh_locks.prune_idle();
     }
 }
 
@@ -258,5 +348,21 @@ mod tests {
             "a%20b%26c%3Dd%2Fe~f-g_h.i%2Aj"
         );
         assert_eq!(percent_encode("中"), "%E4%B8%AD");
+    }
+
+    #[test]
+    fn canonical_query_sorts_by_encoded_bytes_and_keyed_lock_prunes_idle() {
+        let mut params = std::collections::BTreeMap::new();
+        // '!' 编码为 "%21" (0x25)，排序应先于 '-' (0x2D)
+        params.insert("a-key".to_string(), "1".to_string());
+        params.insert("a!key".to_string(), "2".to_string());
+        assert_eq!(canonical_query_string(&params), "a%21key=2&a-key=1");
+
+        let locks = KeyedMutexMap::new();
+        {
+            let _g = locks.lock("tmp-key");
+            assert_eq!(locks.map().lock().unwrap().len(), 1);
+        }
+        assert_eq!(locks.map().lock().unwrap().len(), 0);
     }
 }

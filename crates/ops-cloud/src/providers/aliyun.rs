@@ -298,11 +298,11 @@ impl CloudDriver for AliyunDriver {
         ))
     }
 
-    fn list_lightweight_instances(
+    fn list_lightweight_instances_checked(
         &self,
         cred: &AccountCredential,
         region: &str,
-    ) -> Result<Vec<CloudInstance>, CloudError> {
+    ) -> Result<Option<Vec<CloudInstance>>, CloudError> {
         validate_cloud_region(region).map_err(CloudError::Unsupported)?;
         let base_url = self.swas_region_base_url(region);
         let page_size: usize = 100;
@@ -321,12 +321,12 @@ impl CloudDriver for AliyunDriver {
                 Ok(val) => val,
                 Err(err) if should_degrade_swas_error(&err) => {
                     log::warn!(
-                        "阿里云 SWAS 拉取降级为空 (account={}, region={}): {}",
+                        "阿里云 SWAS 拉取降级跳过，保留既有缓存不误标 gone (account={}, region={}): {}",
                         cred.account_id,
                         region,
                         err
                     );
-                    return Ok(Vec::new());
+                    return Ok(None);
                 }
                 Err(err) => return Err(err),
             };
@@ -343,7 +343,7 @@ impl CloudDriver for AliyunDriver {
 
             let total_count = body["TotalCount"].as_u64().unwrap_or(0) as usize;
             if batch_len < page_size || (total_count > 0 && instances.len() >= total_count) {
-                return Ok(instances);
+                return Ok(Some(instances));
             }
         }
 
@@ -351,6 +351,16 @@ impl CloudDriver for AliyunDriver {
             ProviderKind::Aliyun,
             "swas:ListInstances",
         ))
+    }
+
+    fn list_lightweight_instances(
+        &self,
+        cred: &AccountCredential,
+        region: &str,
+    ) -> Result<Vec<CloudInstance>, CloudError> {
+        Ok(self
+            .list_lightweight_instances_checked(cred, region)?
+            .unwrap_or_default())
     }
 
     fn instance_action(
@@ -383,8 +393,14 @@ impl CloudDriver for AliyunDriver {
                     for (idx, id) in chunk.iter().enumerate() {
                         params.insert(format!("InstanceId.{}", idx + 1), id.clone());
                     }
-                    let body =
-                        self.call_rpc(&base_url, cred, params, &format!("ecs:{}", api_action))?;
+                    let body = crate::http::retry_chunk_on_throttle(|| {
+                        self.call_rpc(
+                            &base_url,
+                            cred,
+                            params.clone(),
+                            &format!("ecs:{}", api_action),
+                        )
+                    })?;
                     if let Some(rid) = body["RequestId"].as_str() {
                         if !rid.trim().is_empty() {
                             req_ids.push(rid.trim().to_string());
@@ -436,12 +452,14 @@ impl CloudDriver for AliyunDriver {
                         params.insert("Version".into(), "2020-06-01".into());
                         params.insert("RegionId".into(), region.to_string());
                         params.insert("InstanceIds".into(), ids_json);
-                        let body = self.call_rpc(
-                            &base_url,
-                            cred,
-                            params,
-                            &format!("swas:{}", api_action),
-                        )?;
+                        let body = crate::http::retry_chunk_on_throttle(|| {
+                            self.call_rpc(
+                                &base_url,
+                                cred,
+                                params.clone(),
+                                &format!("swas:{}", api_action),
+                            )
+                        })?;
                         if let Some(rid) = body["RequestId"].as_str() {
                             if !rid.trim().is_empty() {
                                 req_ids.push(rid.trim().to_string());
@@ -1522,6 +1540,8 @@ mod tests {
             cidr: "203.0.113.10".into(),
             description: "ops ssh".into(),
             ttl_minutes: Some(30),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
         let auth_res = driver
             .authorize_ingress(&cred, "cn-hangzhou", &req)
@@ -1541,6 +1561,8 @@ mod tests {
                 cidr: "203.0.113.10".into(),
                 description: String::new(),
                 ttl_minutes: None,
+                instance_id: String::new(),
+                remote_rule_id: None,
             },
             true,
         )

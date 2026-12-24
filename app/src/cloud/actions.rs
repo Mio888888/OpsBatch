@@ -734,7 +734,7 @@ pub fn open_snapshot_dialog_for_host_async(host_id: String, window: &mut Window,
                         toast::warning(window, cx, t!("cloud.action.readOnlyDisabledTip"));
                         return;
                     }
-                    if !fresh.provider.capabilities().snapshots {
+                    if !fresh.provider.capabilities_for_kind(fresh.kind).snapshots {
                         toast::warning(window, cx, t!("cloud.action.snapshotsUnsupported"));
                         return;
                     }

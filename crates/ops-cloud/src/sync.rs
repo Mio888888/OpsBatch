@@ -8,14 +8,42 @@ use crate::driver::CloudDriver;
 use crate::http::redact_secrets;
 use crate::model::{
     validate_cloud_region, AccountCredential, AccountSyncError, CloudError, CloudInstance,
-    NewCloudOperation, SyncSummary,
+    InstanceKind, NewCloudOperation, ProviderKind, SyncSummary,
 };
 use crate::providers::driver_for;
 use crate::store;
 use ops_core::db::Database;
-use std::collections::{HashMap, VecDeque};
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
+
+/// 单账号在途同步互斥守卫：阻止同一账号并发重入同步造成重复 API 请求与对账竞争。
+struct InFlightSyncGuard(String);
+
+impl Drop for InFlightSyncGuard {
+    fn drop(&mut self) {
+        let mut guard = in_flight_set().lock().unwrap_or_else(|e| e.into_inner());
+        guard.remove(&self.0);
+    }
+}
+
+fn in_flight_set() -> &'static Mutex<HashSet<String>> {
+    static IN_FLIGHT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    IN_FLIGHT.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+fn try_acquire_in_flight_sync(account_id: &str) -> Result<InFlightSyncGuard, CloudError> {
+    let mut guard = in_flight_set().lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains(account_id) {
+        return Err(CloudError::Api {
+            code: "SyncInProgress".into(),
+            message: format!("云账号 {} 正在同步中，请稍后再试", account_id),
+            request_id: None,
+        });
+    }
+    guard.insert(account_id.to_string());
+    Ok(InFlightSyncGuard(account_id.to_string()))
+}
 
 /// 单账号内部并行拉取区域的最大并发数。
 const MAX_REGION_SYNC_CONCURRENCY: usize = 4;
@@ -43,7 +71,15 @@ where
     }
 }
 
-type RegionFetchOutcome = (String, Result<Vec<CloudInstance>, CloudError>);
+type RegionFetchOutcome = (String, Result<(Vec<CloudInstance>, bool), CloudError>);
+
+fn lightweight_kind_for(provider: ProviderKind) -> Option<InstanceKind> {
+    match provider {
+        ProviderKind::Aliyun => Some(InstanceKind::Swas),
+        ProviderKind::Tencent => Some(InstanceKind::Lighthouse),
+        _ => None,
+    }
+}
 
 /// 同步指定单个账号的所有配置区域（若未配置区域则先拉取区域列表）。
 pub fn sync_account(db: &Database, account_id: &str) -> Result<SyncSummary, CloudError> {
@@ -143,10 +179,11 @@ pub(crate) fn sync_account_with_driver(
     account_id: &str,
     driver: &dyn CloudDriver,
 ) -> Result<SyncSummary, CloudError> {
+    let _in_flight_guard = try_acquire_in_flight_sync(account_id)?;
     let account = store::get_account(db, account_id)?;
     let cred = store::get_account_credential(db, account_id)?;
     let secret_owned = cred.credential_secrets();
-    let secrets: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secrets: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     let sync_ts = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
 
     let regions = resolve_target_regions(&account.regions, &cred, driver).map_err(|err| {
@@ -193,18 +230,20 @@ pub(crate) fn sync_account_with_driver(
             let mut outcomes = Vec::with_capacity(regions.len());
             for region in &regions {
                 let mut vms = grouped.remove(region).unwrap_or_default();
+                let mut lightweight_skipped = false;
                 if needs_lightweight {
                     match retry_sync_on_throttle(|| {
-                        driver.list_lightweight_instances(&cred, region)
+                        driver.list_lightweight_instances_checked(&cred, region)
                     }) {
-                        Ok(light) => vms.extend(light),
+                        Ok(Some(light)) => vms.extend(light),
+                        Ok(None) => lightweight_skipped = true,
                         Err(err) => {
                             outcomes.push((region.clone(), Err(err)));
                             continue;
                         }
                     }
                 }
-                outcomes.push((region.clone(), Ok(vms)));
+                outcomes.push((region.clone(), Ok((vms, lightweight_skipped))));
             }
             outcomes
         }
@@ -251,12 +290,19 @@ pub(crate) fn sync_account_with_driver(
         }
     };
     let mut synced_regions = Vec::new();
+    let mut skipped_kinds: Vec<(String, InstanceKind)> = Vec::new();
     let mut all_instances = Vec::new();
     let mut errors = Vec::new();
+    let light_kind = lightweight_kind_for(account.provider);
 
     for (region, outcome) in region_results {
         match outcome {
-            Ok(insts) => {
+            Ok((insts, lightweight_skipped)) => {
+                if lightweight_skipped {
+                    if let Some(kind) = light_kind {
+                        skipped_kinds.push((region.clone(), kind));
+                    }
+                }
                 synced_regions.push(region);
                 all_instances.extend(insts);
             }
@@ -278,7 +324,13 @@ pub(crate) fn sync_account_with_driver(
     }
 
     let (marked_gone, updated_host_ips) = if !synced_regions.is_empty() {
-        store::upsert_instances_and_reconcile(db, account_id, &synced_regions, &all_instances)?
+        store::upsert_instances_and_reconcile_with_skips(
+            db,
+            account_id,
+            &synced_regions,
+            &all_instances,
+            &skipped_kinds,
+        )?
     } else {
         (0, 0)
     };
@@ -368,15 +420,17 @@ fn fetch_region_instances(
     driver: &dyn CloudDriver,
     cred: &AccountCredential,
     region: &str,
-) -> Result<Vec<CloudInstance>, CloudError> {
+) -> Result<(Vec<CloudInstance>, bool), CloudError> {
     if !driver.capabilities().list_lightweight {
-        return retry_sync_on_throttle(|| driver.list_instances(cred, region));
+        return retry_sync_on_throttle(|| driver.list_instances(cred, region))
+            .map(|vms| (vms, false));
     }
     // 标准 VM 与轻量实例分别请求独立端点/产品接口，单区域内并发拉取可减半端到端延迟。
     let (vm_res, light_res) = std::thread::scope(|s| {
         let vm_h = s.spawn(|| retry_sync_on_throttle(|| driver.list_instances(cred, region)));
-        let light_h =
-            s.spawn(|| retry_sync_on_throttle(|| driver.list_lightweight_instances(cred, region)));
+        let light_h = s.spawn(|| {
+            retry_sync_on_throttle(|| driver.list_lightweight_instances_checked(cred, region))
+        });
         (
             vm_h.join()
                 .unwrap_or_else(|_| Err(CloudError::Network("VM 拉取线程异常".into()))),
@@ -386,8 +440,13 @@ fn fetch_region_instances(
         )
     });
     let mut combined = vm_res?;
-    combined.extend(light_res?);
-    Ok(combined)
+    match light_res? {
+        Some(light) => {
+            combined.extend(light);
+            Ok((combined, false))
+        }
+        None => Ok((combined, true)),
+    }
 }
 
 #[cfg(test)]
@@ -578,5 +637,21 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("cn-beijing"));
+    }
+
+    #[test]
+    fn in_flight_sync_guard_blocks_concurrent_reentry_for_same_account() {
+        let g1 = try_acquire_in_flight_sync("acc-1").expect("首次获取在途锁应成功");
+        let err = try_acquire_in_flight_sync("acc-1")
+            .err()
+            .expect("同账号并发重入必须被互斥阻断");
+        assert!(matches!(err, CloudError::Api { ref code, .. } if code == "SyncInProgress"));
+
+        // 不同账号不受互斥影响
+        let _other = try_acquire_in_flight_sync("acc-2").expect("其他账号应可并发同步");
+        drop(g1);
+
+        // 释放后应允许再次同步
+        let _g2 = try_acquire_in_flight_sync("acc-1").expect("释放后应可重新获取在途锁");
     }
 }

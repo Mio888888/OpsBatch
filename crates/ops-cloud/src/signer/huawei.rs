@@ -1,12 +1,16 @@
 //! 华为云 API `SDK-HMAC-SHA256` 签名实现（适用于 IAM、ECS、VPC、EVS）。
 
-use super::{header_name, header_value, hex_encode, hex_sha256, hmac_sha256, percent_encode};
+use super::{
+    canonical_query_string, header_name, header_value, hex_encode, hex_sha256, hmac_sha256,
+    percent_encode,
+};
 use crate::model::CloudError;
 use reqwest::header::{HeaderMap, HeaderName};
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// 华为云 `SDK-HMAC-SHA256` 已签名请求结果。
-#[derive(Debug, Clone)]
+/// 华为云 `SDK-HMAC-SHA256` 已签名请求结果（Debug 输出已脱敏）。
+#[derive(Clone)]
 pub struct HuaweiSignedRequest {
     pub url: String,
     pub authorization: String,
@@ -14,6 +18,17 @@ pub struct HuaweiSignedRequest {
     pub string_to_sign: String,
     pub signature: String,
     pub headers: HeaderMap,
+}
+
+impl fmt::Debug for HuaweiSignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HuaweiSignedRequest")
+            .field("url", &crate::http::redact_secrets(&self.url, &[]))
+            .field("authorization", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 /// 按路径段执行 RFC 3986 编码并折叠重复 `/`，按原始路径保留首尾 `/` 语义。
@@ -65,14 +80,10 @@ pub fn sign_huawei_hmac_sha256(
 ) -> Result<HuaweiSignedRequest, CloudError> {
     let method_upper = method.trim().to_ascii_uppercase();
     let canonical_uri = canonicalize_huawei_uri(path);
-    let canonical_query: String = query_params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query_string(query_params);
 
     let mut header_map: BTreeMap<String, String> = BTreeMap::new();
-    header_map.insert("host".to_string(), host.trim().to_string());
+    header_map.insert("host".to_string(), host.trim().to_ascii_lowercase());
     header_map.insert("x-sdk-date".to_string(), sdk_date.trim().to_string());
     for (k, v) in extra_headers {
         let key_lower = k.trim().to_ascii_lowercase();
@@ -109,7 +120,7 @@ pub fn sign_huawei_hmac_sha256(
     );
 
     let signature = hex_encode(&hmac_sha256(
-        access_key_secret.as_bytes(),
+        access_key_secret.trim().as_bytes(),
         string_to_sign.as_bytes(),
     ));
 

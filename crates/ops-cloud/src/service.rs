@@ -16,16 +16,15 @@ use crate::providers::driver_for;
 use crate::store;
 use crate::sync;
 use ops_core::db::Database;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 pub use crate::http::detect_local_public_ip;
+pub use crate::signer::clear_all_token_caches;
 pub use crate::store::{
-    create_account, delete_account, enroll_instances, export_instances_csv, get_account,
-    get_host_cloud_link, list_accounts, list_cached_instances, list_expiring_instances,
-    list_host_cloud_links, list_operations, list_temp_rules, migrate_legacy_cloud_providers,
-    update_account,
+    count_active_temp_rules_for_account, create_account, delete_account, enroll_instances,
+    export_instances_csv, get_account, get_host_cloud_link, list_accounts, list_cached_instances,
+    list_expiring_instances, list_host_cloud_links, list_operations, list_temp_rules,
+    migrate_legacy_cloud_providers, update_account,
 };
 
 /// 限流最大重试次数（总计最多执行 1 + 3 = 4 次）。
@@ -45,7 +44,7 @@ pub(crate) fn verify_account_input_with_driver(
 ) -> Result<AccountIdentity, CloudError> {
     let cred = credential_from_input(input)?;
     let secret_owned = cred.credential_secrets();
-    let secret_refs: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secret_refs: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     driver
         .verify(&cred)
         .map_err(|err| redact_cloud_error(err, &secret_refs))
@@ -58,7 +57,7 @@ pub fn test_account_connection(
 ) -> Result<AccountIdentity, CloudError> {
     let cred = store::get_account_credential(db, account_id)?;
     let secret_owned = cred.credential_secrets();
-    let secret_refs: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secret_refs: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     let driver = driver_for(cred.provider);
     driver
         .verify(&cred)
@@ -69,7 +68,7 @@ pub fn test_account_connection(
 pub fn discover_regions(db: &Database, account_id: &str) -> Result<Vec<Region>, CloudError> {
     let cred = store::get_account_credential(db, account_id)?;
     let secret_owned = cred.credential_secrets();
-    let secret_refs: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secret_refs: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     let driver = driver_for(cred.provider);
     driver
         .list_regions(&cred)
@@ -80,7 +79,7 @@ pub fn discover_regions(db: &Database, account_id: &str) -> Result<Vec<Region>, 
 pub fn discover_regions_with_input(input: &AccountInput) -> Result<Vec<Region>, CloudError> {
     let cred = credential_from_input(input)?;
     let secret_owned = cred.credential_secrets();
-    let secret_refs: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secret_refs: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     let driver = driver_for(cred.provider);
     driver
         .list_regions(&cred)
@@ -173,14 +172,9 @@ fn redact_cloud_error(err: CloudError, secrets: &[&str]) -> CloudError {
     }
 }
 
-fn temp_rule_revoke_lock(rule_id: &str) -> Arc<Mutex<()>> {
-    static LOCKS: OnceLock<Mutex<HashMap<String, Arc<Mutex<()>>>>> = OnceLock::new();
-    let map = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut guard = map.lock().unwrap_or_else(|e| e.into_inner());
-    guard
-        .entry(rule_id.to_string())
-        .or_insert_with(|| Arc::new(Mutex::new(())))
-        .clone()
+fn temp_rule_revoke_locks() -> &'static crate::signer::KeyedMutexMap {
+    static LOCKS: crate::signer::KeyedMutexMap = crate::signer::KeyedMutexMap::new();
+    &LOCKS
 }
 
 fn retry_read_with_redaction<T, F>(
@@ -194,7 +188,7 @@ where
     F: FnMut() -> Result<T, CloudError>,
 {
     let secret_owned = cred.credential_secrets();
-    let secret_refs: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secret_refs: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
     retry_on_throttle(&cred.account_id, region, action_name, initial_backoff, op)
         .map_err(|err| redact_cloud_error(err, &secret_refs))
 }
@@ -265,7 +259,7 @@ where
     };
 
     let secret_owned = cred.credential_secrets();
-    let secrets: Vec<&str> = secret_owned.iter().map(String::as_str).collect();
+    let secrets: Vec<&str> = secret_owned.iter().map(AsRef::as_ref).collect();
 
     // 3. 调用驱动执行写动作（限流最多重试 3 次）
     let outcome = retry_on_throttle(&account.id, region, action_name, initial_backoff, || {
@@ -552,10 +546,12 @@ where
         cidr: resolved_cidr.clone(),
         description: req.description.trim().to_string(),
         ttl_minutes: req.ttl_minutes,
+        instance_id: instance_id.trim().to_string(),
+        remote_rule_id: None,
     };
 
     let op_params = serde_json::json!({
-        "instance_id": instance_id.trim(),
+        "instance_id": resolved_req.instance_id,
         "security_group_id": resolved_req.security_group_id,
         "protocol": resolved_req.protocol,
         "port_range": resolved_req.port_range,
@@ -563,6 +559,7 @@ where
         "ttl_minutes": resolved_req.ttl_minutes,
     });
 
+    let captured_rule_id = std::cell::RefCell::new(None::<String>);
     let op_res = execute_guarded_write_for_account(
         db,
         &account,
@@ -572,7 +569,12 @@ where
         op_params,
         &clean_source,
         initial_backoff,
-        |cred| driver.authorize_ingress(cred, region, &resolved_req),
+        |cred| {
+            let (op, rule_id) =
+                driver.authorize_ingress_with_rule_id(cred, region, &resolved_req)?;
+            *captured_rule_id.borrow_mut() = rule_id;
+            Ok(op)
+        },
     )?;
 
     let expires_at = match req.ttl_minutes {
@@ -582,38 +584,84 @@ where
         _ => String::new(),
     };
 
-    let remote_rule_id = if account.provider == crate::model::ProviderKind::Gcp {
-        op_res
-            .instance_ids
-            .first()
-            .map(|s| s.trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
+    let remote_rule_id = captured_rule_id
+        .into_inner()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            if matches!(
+                account.provider,
+                crate::model::ProviderKind::Gcp | crate::model::ProviderKind::Azure
+            ) {
+                op_res
+                    .instance_ids
+                    .first()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty() && s != &resolved_req.security_group_id)
+            } else {
+                None
+            }
+        })
+        .unwrap_or_default();
 
-    let saved = store::insert_temp_rule(
+    let saved = match store::insert_temp_rule_with_remote_id(
         db,
         &TempSecurityRule {
             id: String::new(),
-            account_id: account.id,
+            account_id: account.id.clone(),
             region: region.to_string(),
-            instance_id: instance_id.trim().to_string(),
-            security_group_id: resolved_req.security_group_id,
+            instance_id: resolved_req.instance_id.clone(),
+            security_group_id: resolved_req.security_group_id.clone(),
             direction: "ingress".to_string(),
-            protocol: resolved_req.protocol,
-            port_range: resolved_req.port_range,
-            cidr: resolved_req.cidr,
-            description: resolved_req.description,
+            protocol: resolved_req.protocol.clone(),
+            port_range: resolved_req.port_range.clone(),
+            cidr: resolved_req.cidr.clone(),
+            description: resolved_req.description.clone(),
             expires_at,
             revoked: false,
             revoked_at: None,
             created_at: String::new(),
         },
-    )?;
-    if !remote_rule_id.is_empty() {
-        let _ = store::set_temp_rule_remote_id(db, &saved.id, &remote_rule_id);
-    }
+        &remote_rule_id,
+    ) {
+        Ok(rule) => rule,
+        Err(db_err) => {
+            // 落库失败时立即执行补偿撤销，避免云端残留无人跟踪的临时放行规则
+            if let Ok(cred) = store::get_account_credential(db, &account.id) {
+                let comp_sg = if account.provider == crate::model::ProviderKind::Gcp
+                    && remote_rule_id.starts_with("opsbatch-")
+                {
+                    remote_rule_id.clone()
+                } else {
+                    resolved_req.security_group_id.clone()
+                };
+                let comp_req = IngressRuleRequest {
+                    security_group_id: comp_sg,
+                    remote_rule_id: (!remote_rule_id.is_empty()).then_some(remote_rule_id),
+                    ..resolved_req.clone()
+                };
+                if let Err(comp_err) = driver.revoke_ingress(&cred, region, &comp_req) {
+                    let secrets_owned = cred.credential_secrets();
+                    let secret_refs: Vec<&str> = secrets_owned.iter().map(AsRef::as_ref).collect();
+                    log::error!(
+                        "[cloud-temp-rule] 临时规则落库失败后补偿撤销也失败 account={} region={} sg={} error={}",
+                        account.id,
+                        region,
+                        comp_req.security_group_id,
+                        redact_secrets(&comp_err.to_string(), &secret_refs)
+                    );
+                } else {
+                    log::warn!(
+                        "[cloud-temp-rule] 临时规则落库失败，已成功补偿撤销云端规则 account={} region={} sg={}",
+                        account.id,
+                        region,
+                        comp_req.security_group_id
+                    );
+                }
+            }
+            return Err(db_err);
+        }
+    };
 
     Ok((op_res, saved))
 }
@@ -644,8 +692,7 @@ pub(crate) fn revoke_temp_rule_with_driver(
     driver: &dyn CloudDriver,
     initial_backoff: Duration,
 ) -> Result<OpResult, CloudError> {
-    let rule_lock = temp_rule_revoke_lock(&rule.id);
-    let _guard = rule_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let _guard = temp_rule_revoke_locks().lock(&rule.id);
 
     let latest = store::get_temp_rule(db, &rule.id)?.unwrap_or_else(|| rule.clone());
     if latest.revoked {
@@ -660,7 +707,7 @@ pub(crate) fn revoke_temp_rule_with_driver(
     let target_sg_id = if account.provider == crate::model::ProviderKind::Gcp
         && remote_rule_id.starts_with("opsbatch-")
     {
-        remote_rule_id
+        remote_rule_id.clone()
     } else {
         latest.security_group_id.clone()
     };
@@ -671,6 +718,8 @@ pub(crate) fn revoke_temp_rule_with_driver(
         cidr: latest.cidr.clone(),
         description: latest.description.clone(),
         ttl_minutes: None,
+        instance_id: latest.instance_id.clone(),
+        remote_rule_id: (!remote_rule_id.is_empty()).then_some(remote_rule_id),
     };
     let op_params = serde_json::json!({
         "temp_rule_id": latest.id,
@@ -1414,7 +1463,7 @@ mod tests {
         assert!(verify_account_input_with_driver(
             &AccountInput {
                 provider: ProviderKind::Gcp,
-                access_key_secret: Some(valid_sa),
+                access_key_secret: Some(valid_sa.into()),
                 ..Default::default()
             },
             &driver,
@@ -1500,6 +1549,8 @@ mod tests {
             cidr: String::new(),
             description: "ops temp ssh".into(),
             ttl_minutes: Some(30),
+            instance_id: String::new(),
+            remote_rule_id: None,
         };
 
         // 1. 只读账号拦截安全组放行与快照创建，且记录 blocked 审计
@@ -1567,6 +1618,8 @@ mod tests {
                 cidr: "203.0.113.88".into(),
                 description: "all proto".into(),
                 ttl_minutes: None,
+                instance_id: String::new(),
+                remote_rule_id: None,
             },
             "ui",
             &driver,

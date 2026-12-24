@@ -3,14 +3,15 @@
 use super::{header_value, hex_encode, hex_sha256, hmac_sha256};
 use crate::model::CloudError;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use std::fmt;
 
 /// 构造腾讯云 TC3 Credential Scope：`<date>/<service>/tc3_request`。
 pub fn tencent_credential_scope(date: &str, service: &str) -> String {
     format!("{}/{}/tc3_request", date, service)
 }
 
-/// 腾讯云已签名请求结果。
-#[derive(Debug, Clone)]
+/// 腾讯云已签名请求结果（Debug 输出已脱敏）。
+#[derive(Clone)]
 pub struct TencentSignedRequest {
     pub url: String,
     pub authorization: String,
@@ -18,6 +19,17 @@ pub struct TencentSignedRequest {
     pub canonical_request: String,
     pub signature: String,
     pub headers: HeaderMap,
+}
+
+impl fmt::Debug for TencentSignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("TencentSignedRequest")
+            .field("url", &crate::http::redact_secrets(&self.url, &[]))
+            .field("authorization", &"[REDACTED]")
+            .field("signature", &"[REDACTED]")
+            .field("header_count", &self.headers.len())
+            .finish()
+    }
 }
 
 /// 生成腾讯云 TC3-HMAC-SHA256 POST 请求签名（使用指定 UTC 日期与 Unix 时间戳）。
@@ -35,11 +47,16 @@ pub fn sign_tc3_post(
     timestamp: i64,
     date: &str,
 ) -> Result<TencentSignedRequest, CloudError> {
+    let clean_host = host.trim().to_ascii_lowercase();
+    let clean_service = service.trim();
+    let clean_ak = access_key_id.trim();
+    let clean_sk = access_key_secret.trim();
+    let clean_date = date.trim();
     let ct = "application/json; charset=utf-8";
     let http_method = "POST";
     let canonical_uri = "/";
     let canonical_qs = "";
-    let canonical_headers = format!("content-type:{}\nhost:{}\n", ct, host);
+    let canonical_headers = format!("content-type:{}\nhost:{}\n", ct, clean_host);
     let signed_headers = "content-type;host";
     let hashed_payload = hex_sha256(payload.as_bytes());
 
@@ -49,7 +66,7 @@ pub fn sign_tc3_post(
     );
 
     let algorithm = "TC3-HMAC-SHA256";
-    let credential_scope = tencent_credential_scope(date, service);
+    let credential_scope = tencent_credential_scope(clean_date, clean_service);
     let ts_str = timestamp.to_string();
     let string_to_sign = format!(
         "{}\n{}\n{}\n{}",
@@ -59,17 +76,14 @@ pub fn sign_tc3_post(
         hex_sha256(canonical_request.as_bytes())
     );
 
-    let secret_date = hmac_sha256(
-        format!("TC3{}", access_key_secret).as_bytes(),
-        date.as_bytes(),
-    );
-    let secret_service = hmac_sha256(&secret_date, service.as_bytes());
+    let secret_date = hmac_sha256(format!("TC3{}", clean_sk).as_bytes(), clean_date.as_bytes());
+    let secret_service = hmac_sha256(&secret_date, clean_service.as_bytes());
     let secret_signing = hmac_sha256(&secret_service, b"tc3_request");
     let signature = hex_encode(&hmac_sha256(&secret_signing, string_to_sign.as_bytes()));
 
     let authorization = format!(
         "{} Credential={}/{}, SignedHeaders={}, Signature={}",
-        algorithm, access_key_id, credential_scope, signed_headers, signature
+        algorithm, clean_ak, credential_scope, signed_headers, signature
     );
 
     let mut headers = HeaderMap::new();
@@ -77,7 +91,10 @@ pub fn sign_tc3_post(
         HeaderName::from_static("content-type"),
         HeaderValue::from_static(ct),
     );
-    headers.insert(HeaderName::from_static("host"), header_value("host", host)?);
+    headers.insert(
+        HeaderName::from_static("host"),
+        header_value("host", &clean_host)?,
+    );
     headers.insert(
         HeaderName::from_static("x-tc-action"),
         header_value("x-tc-action", action)?,

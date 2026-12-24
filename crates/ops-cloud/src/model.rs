@@ -237,6 +237,20 @@ impl ProviderKind {
         }
     }
 
+    /// 返回该云厂商指定实例产品线的能力矩阵。
+    ///
+    /// 轻量应用服务器（SWAS / Lighthouse）与标准云服务器（ECS / CVM）接口体系不同，
+    /// 当前不具备标准安全组、云盘快照与监控指标入口。
+    pub fn capabilities_for_kind(&self, kind: InstanceKind) -> Capabilities {
+        let mut caps = self.capabilities();
+        if kind.is_lightweight() {
+            caps.security_groups = false;
+            caps.snapshots = false;
+            caps.metrics = false;
+        }
+        caps
+    }
+
     /// 返回各云厂商常用默认区域列表。
     pub fn default_regions(&self) -> Vec<Region> {
         match self {
@@ -699,7 +713,9 @@ pub struct AccountInput {
     pub name: String,
     pub access_key_id: String,
     /// 密钥；编辑时若为 `None`、空串或 `SECRET_PLACEHOLDER` 则保留原密钥。
-    pub access_key_secret: Option<String>,
+    ///
+    /// 使用 [`SecretString`] 承载，随 `AccountInput` 析构自动清零内存且不阻碍 `..Default::default()` 语法。
+    pub access_key_secret: Option<SecretString>,
     #[serde(default = "default_extra_object")]
     pub extra: serde_json::Value,
     #[serde(default)]
@@ -774,6 +790,61 @@ pub struct AccountCredential {
     pub extra: serde_json::Value,
 }
 
+/// 进程内敏感字符串安全载体：`Debug` 自动脱敏，离开作用域时通过 `write_volatile` 原地清零。
+#[derive(Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// 从明文 `String` 接管构造安全载体（不额外拷贝）。
+    pub fn new(inner: String) -> Self {
+        Self(inner)
+    }
+
+    /// 以只读字符串切片视图访问内部内容。
+    pub fn as_str(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::ops::Deref for SecretString {
+    type Target = str;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_str()
+    }
+}
+
+impl AsRef<str> for SecretString {
+    fn as_ref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(value: &str) -> Self {
+        Self(value.to_string())
+    }
+}
+
+impl fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        wipe_string(&mut self.0);
+    }
+}
+
 impl AccountCredential {
     /// 从 `extra` JSON 对象中读取非空字符串字段（自动去除首尾空白）。
     pub fn extra_str(&self, key: &str) -> Option<&str> {
@@ -785,15 +856,17 @@ impl AccountCredential {
     }
 
     /// 提取供脱敏器使用的敏感凭据片段（包含原始密钥与 GCP Service Account 内部私钥）。
-    pub fn credential_secrets(&self) -> Vec<String> {
+    ///
+    /// 返回值以 [`SecretString`] 承载，离开作用域时自动原地清零底层缓冲。
+    pub fn credential_secrets(&self) -> Vec<SecretString> {
         let mut out = Vec::new();
         let secret = self.access_key_secret.trim();
         if !secret.is_empty() {
-            out.push(secret.to_string());
+            out.push(SecretString::new(secret.to_string()));
         }
         let key_id = self.access_key_id.trim();
         if !key_id.is_empty() {
-            out.push(key_id.to_string());
+            out.push(SecretString::new(key_id.to_string()));
         }
         if self.provider == ProviderKind::Gcp && !secret.is_empty() {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(secret) {
@@ -803,9 +876,10 @@ impl AccountCredential {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                 {
-                    out.push(pk.to_string());
-                    let normalized = pk.replace("\\n", "\n");
-                    if normalized != pk {
+                    let normalized = SecretString::new(pk.replace("\\n", "\n"));
+                    let changed = normalized.as_str() != pk;
+                    out.push(SecretString::new(pk.to_string()));
+                    if changed {
                         out.push(normalized);
                     }
                 }
@@ -1051,6 +1125,12 @@ pub struct IngressRuleRequest {
     /// 临时放行有效时长（分钟）；为 `None` 或 `0` 表示不自动过期（需手动撤销）
     #[serde(default)]
     pub ttl_minutes: Option<u32>,
+    /// 关联的目标云实例 ID（供 GCP 等按实例标签或服务账号限定防火墙作用域）
+    #[serde(default)]
+    pub instance_id: String,
+    /// 云端创建时返回的精确规则 ID 或规则名称（撤销时优先按此字段精准删除）
+    #[serde(default)]
+    pub remote_rule_id: Option<String>,
 }
 
 /// 临时安全组放行规则记录（映射 `cloud_temp_rules` 表）。
@@ -1231,6 +1311,12 @@ pub struct EnrollOptions {
     pub default_auth_type: Option<String>,
     /// 追加的自定义标签
     pub extra_tags: Vec<String>,
+    /// 自定义 Linux SSH 登录用户名（为空时默认 `root`；Windows 实例保持 `Administrator`）
+    #[serde(default)]
+    pub ssh_username: Option<String>,
+    /// 自定义 Linux SSH 端口（为 `None` 时默认 `22`；Windows 实例保持 `3389`）
+    #[serde(default)]
+    pub ssh_port: Option<i32>,
 }
 
 impl Default for EnrollOptions {
@@ -1241,6 +1327,8 @@ impl Default for EnrollOptions {
             prefer_private_ip: false,
             default_auth_type: None,
             extra_tags: Vec::new(),
+            ssh_username: None,
+            ssh_port: None,
         }
     }
 }
@@ -1683,5 +1771,21 @@ mod tests {
         assert!(normalize_ipv4_cidr("10.0.0.1/33").is_err());
         assert!(normalize_ipv4_cidr("").is_err());
         assert!(normalize_ipv4_cidr("::1/128").is_err());
+    }
+
+    #[test]
+    fn lightweight_capabilities_and_secret_string_redaction_work() {
+        let vm_caps = ProviderKind::Aliyun.capabilities_for_kind(InstanceKind::Vm);
+        assert!(vm_caps.security_groups && vm_caps.snapshots && vm_caps.metrics);
+
+        let swas_caps = ProviderKind::Aliyun.capabilities_for_kind(InstanceKind::Swas);
+        assert!(!swas_caps.security_groups && !swas_caps.snapshots && !swas_caps.metrics);
+
+        let lh_caps = ProviderKind::Tencent.capabilities_for_kind(InstanceKind::Lighthouse);
+        assert!(!lh_caps.security_groups && !lh_caps.snapshots && !lh_caps.metrics);
+
+        let sec = SecretString::new("top-secret-value".into());
+        assert!(!format!("{sec:?}").contains("top-secret-value"));
+        assert_eq!(format!("{sec:?}"), "[REDACTED]");
     }
 }

@@ -71,10 +71,158 @@ pub fn redact_secrets(text: &str, secrets: &[&str]) -> String {
         "x-amz-security-token=",
         "client_secret=",
         "assertion=",
+        "access_token=",
+        "refresh_token=",
+        "id_token=",
+        "password=",
+        "api_key=",
     ] {
         masked = mask_query_param_ci_cow(masked, key, &mut lower_cache);
     }
-    ops_core::log::sanitize_log_message(&masked)
+    // 清理 JSON 文本中的敏感键值（如 {"access_token":"..."}）
+    let json_masked = mask_json_sensitive_keys(&masked);
+    // 清理 HMAC Authorization 头（如 AWS4-HMAC-SHA256 / TC3-HMAC-SHA256 / SDK-HMAC-SHA256 / HMAC-SHA256）
+    let hmac_masked = mask_hmac_authorization_headers(&json_masked);
+    ops_core::log::sanitize_log_message(&hmac_masked)
+}
+
+const JSON_SENSITIVE_KEYS: &[&str] = &[
+    "access_token",
+    "refresh_token",
+    "id_token",
+    "client_secret",
+    "private_key",
+    "secret_key",
+    "access_key_secret",
+    "security_token",
+    "secret",
+    "password",
+    "api_key",
+    "assertion",
+    "signature",
+];
+
+fn mask_json_sensitive_keys(input: &str) -> String {
+    if !input.contains(':') {
+        return input.to_string();
+    }
+    let lower = input.to_ascii_lowercase();
+    let mut out = String::with_capacity(input.len());
+    let mut pos = 0usize;
+    let bytes = input.as_bytes();
+    while pos < input.len() {
+        let Some(rel_colon) = input[pos..].find(':') else {
+            out.push_str(&input[pos..]);
+            break;
+        };
+        let colon = pos + rel_colon;
+        // 向左查找紧邻冒号前的闭合引号与键名起始引号
+        let before_colon = input[pos..colon].trim_end();
+        let matched_sensitive = if let Some(key_end_rel) = before_colon.strip_suffix('"') {
+            if let Some(q_idx) = key_end_rel.rfind('"') {
+                let key_start = pos + q_idx + 1;
+                let key_end = pos + key_end_rel.len();
+                let key_lower = &lower[key_start..key_end];
+                JSON_SENSITIVE_KEYS.contains(&key_lower)
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !matched_sensitive {
+            out.push_str(&input[pos..=colon]);
+            pos = colon + 1;
+            continue;
+        }
+        // 复制到冒号与空白之后
+        let after_colon = colon + 1;
+        let ws_len = input[after_colon..]
+            .bytes()
+            .take_while(|b| b.is_ascii_whitespace())
+            .count();
+        let val_start = after_colon + ws_len;
+        if val_start < bytes.len() && bytes[val_start] == b'"' {
+            out.push_str(&input[pos..=val_start]);
+            out.push_str("***");
+            let mut cur = val_start + 1;
+            let mut escaped = false;
+            while cur < bytes.len() {
+                let b = bytes[cur];
+                if escaped {
+                    escaped = false;
+                } else if b == b'\\' {
+                    escaped = true;
+                } else if b == b'"' {
+                    break;
+                }
+                cur += 1;
+            }
+            if cur < bytes.len() {
+                out.push('"');
+                pos = cur + 1;
+            } else {
+                pos = bytes.len();
+            }
+        } else {
+            out.push_str(&input[pos..=colon]);
+            pos = colon + 1;
+        }
+    }
+    out
+}
+
+const HMAC_AUTH_SCHEMES: &[&str] = &[
+    "aws4-hmac-sha256",
+    "tc3-hmac-sha256",
+    "sdk-hmac-sha256",
+    "hmac-sha256",
+];
+
+fn mask_hmac_authorization_headers(input: &str) -> String {
+    if !input.is_ascii() && !input.to_ascii_lowercase().contains("hmac-sha256") {
+        return input.to_string();
+    }
+    let lower = input.to_ascii_lowercase();
+    if !lower.contains("hmac-sha256") {
+        return input.to_string();
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0usize;
+    while cursor < input.len() {
+        let next_match = HMAC_AUTH_SCHEMES
+            .iter()
+            .filter_map(|scheme| {
+                lower[cursor..]
+                    .find(scheme)
+                    .map(|rel| (cursor + rel, scheme.len()))
+            })
+            .min_by_key(|(idx, _)| *idx);
+        let Some((start, scheme_len)) = next_match else {
+            out.push_str(&input[cursor..]);
+            break;
+        };
+        let after_scheme = start + scheme_len;
+        let tail = &input[after_scheme..];
+        let trimmed_tail = tail.trim_start_matches([' ', '\t']);
+        let looks_like_header = trimmed_tail.starts_with("Credential=")
+            || trimmed_tail.starts_with("Access=")
+            || trimmed_tail.starts_with("credential=")
+            || trimmed_tail.starts_with("access=");
+        if !looks_like_header {
+            out.push_str(&input[cursor..after_scheme]);
+            cursor = after_scheme;
+            continue;
+        }
+        out.push_str(&input[cursor..after_scheme]);
+        out.push_str(" ***");
+        // 吞掉直到换行、双引号/单引号或右大括号前的认证头内容
+        let end_rel = tail
+            .find(['\n', '\r', '"', '\'', '}'])
+            .unwrap_or(tail.len());
+        cursor = after_scheme + end_rel;
+    }
+    out
 }
 
 fn mask_query_param_ci_cow<'a>(
@@ -177,14 +325,33 @@ pub(crate) fn send_text_with_request_id(
     method: reqwest::Method,
     url: &str,
     headers: HeaderMap,
-    body: Option<Vec<u8>>,
+    mut body: Option<Vec<u8>>,
     secrets: &[&str],
     request_id_headers: &[&str],
 ) -> Result<RawHttpTextResponse, CloudError> {
     let client = shared_blocking_client()?;
     let mut req = client.request(method, url).headers(headers);
-    if let Some(payload) = body {
-        req = req.body(payload);
+    if let Some(payload) = body.take() {
+        // 请求发出前拷贝至 reqwest 内部缓冲，并在发送完毕后原地清零临时敏感载荷
+        req = req.body(payload.clone());
+        let mut wipe_buf = payload;
+        let send_res = req.send();
+        crate::model::wipe_bytes(&mut wipe_buf);
+        let resp =
+            send_res.map_err(|e| CloudError::Network(redact_secrets(&e.to_string(), secrets)))?;
+        let status = resp.status().as_u16();
+        let request_id = request_id_headers
+            .iter()
+            .find_map(|hdr| resp.headers().get(*hdr))
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let body = read_response_text_limited(resp, MAX_CLOUD_API_RESPONSE_BYTES, secrets)?;
+        return Ok(RawHttpTextResponse {
+            status,
+            request_id,
+            body,
+        });
     }
     let resp = req
         .send()
@@ -202,6 +369,26 @@ pub(crate) fn send_text_with_request_id(
         request_id,
         body,
     })
+}
+
+/// 驱动层单 Chunk 限流退避重试辅助（最多重试 3 次：200ms -> 400ms -> 800ms）。
+pub(crate) fn retry_chunk_on_throttle<T, F>(mut op: F) -> Result<T, CloudError>
+where
+    F: FnMut() -> Result<T, CloudError>,
+{
+    let mut backoff = Duration::from_millis(200);
+    let mut attempt = 0usize;
+    loop {
+        match op() {
+            Ok(val) => return Ok(val),
+            Err(err) if err.is_throttled() && attempt < 3 => {
+                attempt += 1;
+                std::thread::sleep(backoff);
+                backoff = backoff.saturating_mul(2);
+            }
+            Err(err) => return Err(err),
+        }
+    }
 }
 
 /// 执行脱敏保护的通用 HTTP 请求，返回状态码与响应体文本。
@@ -391,5 +578,21 @@ mod tests {
         ])
         .unwrap_err();
         assert!(matches!(err, CloudError::Network(_)));
+    }
+
+    #[test]
+    fn redact_secrets_masks_json_keys_and_hmac_authorization_headers() {
+        let json_raw =
+            r#"{"access_token":"ya29.super-secret","client_secret":"az\"esc","ok":"keep-me"}"#;
+        let json_cleaned = redact_secrets(json_raw, &[]);
+        assert!(!json_cleaned.contains("ya29.super-secret"));
+        assert!(!json_cleaned.contains("az\\\"esc"));
+        assert!(json_cleaned.contains("\"ok\":\"keep-me\""));
+
+        let hdr_raw = "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/20261201/us-east-1/ec2/aws4_request, SignedHeaders=host, Signature=deadbeef1234";
+        let hdr_cleaned = redact_secrets(hdr_raw, &[]);
+        assert!(!hdr_cleaned.contains("AKIA123"));
+        assert!(!hdr_cleaned.contains("deadbeef1234"));
+        assert!(hdr_cleaned.contains("AWS4-HMAC-SHA256 ***"));
     }
 }

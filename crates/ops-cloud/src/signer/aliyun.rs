@@ -1,16 +1,26 @@
 //! 阿里云 OpenAPI RPC HMAC-SHA1 签名实现（适用于 STS、ECS、SWAS）。
 
-use super::{hmac_sha1, percent_encode};
+use super::{canonical_query_string, hmac_sha1, percent_encode};
 use base64::Engine;
 use std::collections::BTreeMap;
+use std::fmt;
 
-/// 阿里云已签名请求结果。
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// 阿里云已签名请求结果（Debug 输出已脱敏）。
+#[derive(Clone, PartialEq, Eq)]
 pub struct AliyunSignedRequest {
     pub url: String,
     pub canonical_query: String,
     pub string_to_sign: String,
     pub signature: String,
+}
+
+impl fmt::Debug for AliyunSignedRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("AliyunSignedRequest")
+            .field("url", &crate::http::redact_secrets(&self.url, &[]))
+            .field("signature", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// 使用指定时间戳与随机串生成阿里云 RPC GET 签名 URL。
@@ -25,21 +35,17 @@ pub fn sign_aliyun_rpc_get(
     nonce: &str,
 ) -> AliyunSignedRequest {
     let mut params = extra_params;
-    params.insert("AccessKeyId".to_string(), access_key_id.to_string());
+    params.insert("AccessKeyId".to_string(), access_key_id.trim().to_string());
     params.insert("SignatureMethod".to_string(), "HMAC-SHA1".to_string());
-    params.insert("Timestamp".to_string(), timestamp.to_string());
+    params.insert("Timestamp".to_string(), timestamp.trim().to_string());
     params.insert("SignatureVersion".to_string(), "1.0".to_string());
-    params.insert("SignatureNonce".to_string(), nonce.to_string());
+    params.insert("SignatureNonce".to_string(), nonce.trim().to_string());
     params.insert("Format".to_string(), "JSON".to_string());
 
-    let canonical_query = params
-        .iter()
-        .map(|(k, v)| format!("{}={}", percent_encode(k), percent_encode(v)))
-        .collect::<Vec<_>>()
-        .join("&");
+    let canonical_query = canonical_query_string(&params);
 
     let string_to_sign = format!("GET&%2F&{}", percent_encode(&canonical_query));
-    let signing_key = format!("{}&", access_key_secret);
+    let signing_key = format!("{}&", access_key_secret.trim());
     let signature = base64::engine::general_purpose::STANDARD
         .encode(hmac_sha1(signing_key.as_bytes(), string_to_sign.as_bytes()));
 

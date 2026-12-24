@@ -76,7 +76,7 @@ fn account_input(
         provider,
         name: name.to_string(),
         access_key_id: format!("AK_{}_{:08x}", provider.as_str(), hash),
-        access_key_secret: Some(format!("SK_{}_{:08x}_SECRET", provider.as_str(), hash)),
+        access_key_secret: Some(format!("SK_{}_{:08x}_SECRET", provider.as_str(), hash).into()),
         extra: serde_json::json!({}),
         regions: regions.iter().map(|r| (*r).to_string()).collect(),
         env: env.to_string(),
@@ -1934,7 +1934,8 @@ fn provider_account_input(
                     "client_email": "ops@test-gcp-project.iam.gserviceaccount.com",
                     "private_key": "-----BEGIN PRIVATE KEY-----\nMIIEvAIBADANBgkqhkiG9w0BAQEFAASCBKY=\n-----END PRIVATE KEY-----\n"
                 })
-                .to_string(),
+                .to_string()
+                .into(),
             ),
             extra: serde_json::json!({"project_id": "test-gcp-project"}),
             regions: regions.iter().map(|r| (*r).to_string()).collect(),
@@ -1947,7 +1948,7 @@ fn provider_account_input(
             provider,
             name: name.to_string(),
             access_key_id: String::new(),
-            access_key_secret: Some("azure-client-secret-test".to_string()),
+            access_key_secret: Some("azure-client-secret-test".to_string().into()),
             extra: serde_json::json!({
                 "tenant_id": "11111111-1111-1111-1111-111111111111",
                 "subscription_id": "22222222-2222-2222-2222-222222222222",
@@ -1963,7 +1964,7 @@ fn provider_account_input(
             provider,
             name: name.to_string(),
             access_key_id: String::new(),
-            access_key_secret: Some(format!("TOKEN_{}_SECRET", name)),
+            access_key_secret: Some(format!("TOKEN_{}_SECRET", name).into()),
             extra: serde_json::json!({}),
             regions: regions.iter().map(|r| (*r).to_string()).collect(),
             env: env.to_string(),
@@ -3282,11 +3283,14 @@ fn instance_metrics_dialog_window_switching_and_capabilities_gate(cx: &mut TestA
         .unwrap()
     });
 
-    // 4. 验证轻量页签及安全组/存储页签目标实例栏也按 Capabilities::metrics 门控
+    // 4. 验证轻量页签及安全组/存储页签目标实例栏按 (ProviderKind, InstanceKind) 门控
     cx.update_window(fx.handle.into(), |_, window, cx| {
         window.click("cloud-tab-lightweight", cx);
         window.render_frame(cx);
-        assert!(window.try_find(("cloud-row-metrics", 0usize)).is_some());
+        assert!(
+            window.try_find(("cloud-row-metrics", 0usize)).is_none(),
+            "轻量服务器（SWAS / Lighthouse）应隐藏标准 ECS/CVM 监控入口"
+        );
     })
     .unwrap();
 

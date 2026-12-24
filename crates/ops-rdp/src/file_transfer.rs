@@ -79,28 +79,9 @@ impl FileTransferState {
     }
 }
 
-/// 创建 per-session 接收目录；Unix 下强制使用 `0o700` 权限，避免共享目录抢占与信息泄露。
-pub(super) fn create_session_download_dir(session_id: &str) -> Result<PathBuf, String> {
-    let base = std::env::temp_dir().join("opsbatch-rdp-downloads");
-    if let Ok(meta) = std::fs::symlink_metadata(&base) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "RDP 下载根目录存在不安全符号链接: {}",
-                base.display()
-            ));
-        }
-    }
-    let mut base_builder = std::fs::DirBuilder::new();
-    base_builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        base_builder.mode(0o700);
-    }
-    base_builder
-        .create(&base)
-        .map_err(|e| format!("创建 RDP 下载根目录失败 {}: {e}", base.display()))?;
-
+/// 计算按用户隔离的 per-session 接收目录路径（惰性创建，连接时不提前落盘空目录）。
+pub(super) fn session_download_dir(session_id: &str) -> PathBuf {
+    let base = user_isolated_download_root();
     let safe_sid: String = session_id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
@@ -111,7 +92,75 @@ pub(super) fn create_session_download_dir(session_id: &str) -> Result<PathBuf, S
     } else {
         safe_sid
     };
-    let dir = base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()));
+    base.join(format!("{prefix}-{}", uuid::Uuid::new_v4().simple()))
+}
+
+fn user_isolated_download_root() -> PathBuf {
+    #[cfg(unix)]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(xdg).join("opsbatch").join("rdp-downloads");
+        }
+        if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home)
+                .join(".cache")
+                .join("opsbatch")
+                .join("rdp-downloads");
+        }
+        // 兜底在临时目录下使用当前用户 UID 隔离，避免跨用户目录抢占。
+        // SAFETY: geteuid 无副作用且始终返回有效用户 ID。
+        let uid = unsafe { libc_geteuid() };
+        std::env::temp_dir().join(format!("opsbatch-rdp-downloads-{uid}"))
+    }
+    #[cfg(not(unix))]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            return PathBuf::from(local).join("OpsBatch").join("rdp-downloads");
+        }
+        if let Some(home) = std::env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
+            return PathBuf::from(home).join(".opsbatch").join("rdp-downloads");
+        }
+        std::env::temp_dir().join("opsbatch-rdp-downloads")
+    }
+}
+
+#[cfg(unix)]
+unsafe fn libc_geteuid() -> u32 {
+    extern "C" {
+        fn geteuid() -> u32;
+    }
+    geteuid()
+}
+
+/// 惰性创建并校验 per-session 接收目录；Unix 下强制使用 `0o700` 权限并拒绝符号链接。
+pub(super) fn ensure_session_download_dir(dir: &Path) -> Result<(), String> {
+    if let Some(base) = dir.parent() {
+        if let Ok(meta) = std::fs::symlink_metadata(base) {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "RDP 下载根目录存在不安全符号链接: {}",
+                    base.display()
+                ));
+            }
+        }
+        let mut base_builder = std::fs::DirBuilder::new();
+        base_builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            base_builder.mode(0o700);
+        }
+        base_builder
+            .create(base)
+            .map_err(|e| format!("创建 RDP 下载根目录失败 {}: {e}", base.display()))?;
+    }
+
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("RDP 会话下载路径不安全: {}", dir.display()));
+        }
+        return Ok(());
+    }
 
     let builder = {
         #[cfg(unix)]
@@ -127,9 +176,16 @@ pub(super) fn create_session_download_dir(session_id: &str) -> Result<PathBuf, S
         }
     };
     builder
-        .create(&dir)
+        .create(dir)
         .map_err(|e| format!("创建 RDP 会话下载目录失败 {}: {e}", dir.display()))?;
+    Ok(())
+}
 
+/// 立即创建 per-session 隔离接收目录（供单元测试使用）。
+#[cfg(test)]
+pub(super) fn create_session_download_dir(session_id: &str) -> Result<PathBuf, String> {
+    let dir = session_download_dir(session_id);
+    ensure_session_download_dir(&dir)?;
     Ok(dir)
 }
 
@@ -392,6 +448,7 @@ impl DownloadProgress {
 
             let raw_name = &self.files[self.current_index].name;
             let safe_name = sanitize_remote_filename(raw_name)?;
+            ensure_session_download_dir(download_dir)?;
             let (output_path, file) = create_unique_download_file(download_dir, &safe_name)?;
             self.file_path = output_path;
             self.file_handle = Some(file);

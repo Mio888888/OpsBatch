@@ -189,6 +189,7 @@ impl RdpevorDataChannel {
             frame_id: meta.sample_number,
             timestamp_ms: meta.timestamp_ms,
             is_keyframe: meta.is_keyframe(),
+            destination_rect: None,
             bytes,
         });
     }

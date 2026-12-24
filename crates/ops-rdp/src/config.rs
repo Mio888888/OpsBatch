@@ -16,6 +16,12 @@ pub(super) fn build_ironrdp_config(
         ClientEarlyCapabilityFlags::empty()
     };
 
+    let enable_credssp = true;
+    // 仅在启用 CredSSP 且用户名与密码均非空时开启 autologon，避免盲目透传空凭据自动登录。
+    let autologon = enable_credssp
+        && !credentials.username.trim().is_empty()
+        && !credentials.password.is_empty();
+
     Ok(Config {
         credentials: Credentials::UsernamePassword {
             username: credentials.username.clone(),
@@ -23,7 +29,7 @@ pub(super) fn build_ironrdp_config(
         },
         domain: options.domain.clone(),
         enable_tls: true,
-        enable_credssp: true,
+        enable_credssp,
         keyboard_type: KeyboardType::IbmEnhanced,
         keyboard_subtype: 0,
         keyboard_layout: 0,
@@ -45,7 +51,7 @@ pub(super) fn build_ironrdp_config(
         platform: current_platform_type(),
         enable_server_pointer: false,
         request_data: None,
-        autologon: true,
+        autologon,
         enable_audio_playback: options.enable_audio,
         disable_video_optimizations: !enable_graphics_pipeline,
         compression_type: Some(CompressionType::Rdp61),

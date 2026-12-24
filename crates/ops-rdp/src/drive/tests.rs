@@ -1261,3 +1261,112 @@ fn create_reports_file_created_and_enforces_handle_limit() {
         share.close(id);
     }
 }
+
+#[test]
+fn rejects_filesystem_root_as_shared_folder() {
+    #[cfg(unix)]
+    {
+        let err = DriveBackend::new(Path::new("/")).unwrap_err();
+        assert!(err.contains("禁止直接共享系统根目录"), "{err}");
+    }
+    assert!(is_filesystem_root(Path::new("/")));
+    assert!(is_filesystem_root(Path::new(r"\\?\C:\")));
+    assert!(is_filesystem_root(Path::new("C:\\")));
+}
+
+#[test]
+fn rejects_windows_reserved_names_and_trailing_space_or_dot() {
+    let share = Share::new();
+    for bad in [
+        "\\CON",
+        "\\prn.txt",
+        "\\sub\\AUX.log",
+        "\\NUL",
+        "\\COM1",
+        "\\LPT9.dat",
+        "\\CON .txt",
+        "\\file. ",
+        "\\file.",
+    ] {
+        assert_eq!(
+            share.backend.resolve(bad),
+            Err(NtStatus::from(STATUS_OBJECT_NAME_INVALID)),
+            "expected reserved/invalid rejection for {bad}"
+        );
+    }
+}
+
+#[test]
+fn enforces_4gib_single_file_limit_on_write_and_end_of_file() {
+    let mut share = Share::new();
+    let id = share.open_file("\\quota.bin", CreateDisposition::FILE_CREATE);
+
+    // 写入偏移量超过 4 GiB 被拒绝
+    let (status, written) = share.write(id, MAX_FILE_SIZE, b"x");
+    assert_eq!(status, NtStatus::from(STATUS_FILE_TOO_LARGE));
+    assert_eq!(written, 0);
+
+    // EndOfFile 超过 4 GiB 被拒绝
+    assert_eq!(
+        share.set(
+            id,
+            FileInformationClass::EndOfFile(FileEndOfFileInformation {
+                end_of_file: (MAX_FILE_SIZE + 1) as i64,
+            })
+        ),
+        NtStatus::from(STATUS_FILE_TOO_LARGE)
+    );
+
+    // 负数 EndOfFile 被拒绝
+    assert_eq!(
+        share.set(
+            id,
+            FileInformationClass::EndOfFile(FileEndOfFileInformation { end_of_file: -5 })
+        ),
+        NtStatus::from(STATUS_INVALID_PARAMETER)
+    );
+    share.close(id);
+}
+
+#[test]
+fn lock_control_returns_21_byte_rdpefs_response() {
+    let share = Share::new();
+    let mut rdpdr = processor(&share.dir);
+    let body = [0u8; 4];
+    let reply = answer(&mut rdpdr, &request(0x11, 0, 1, 42, &body));
+    assert_eq!(reply.len(), 21);
+    assert_eq!(&reply[..4], &[0x72, 0x44, 0x43, 0x49]);
+    assert_eq!(
+        u32::from_le_bytes(reply[4..8].try_into().unwrap()),
+        DRIVE_DEVICE_ID
+    );
+    assert_eq!(u32::from_le_bytes(reply[8..12].try_into().unwrap()), 42);
+    assert_eq!(u32::from_le_bytes(reply[12..16].try_into().unwrap()), 0);
+    assert_eq!(&reply[16..21], &[0u8; 5]);
+}
+
+#[cfg(unix)]
+#[test]
+fn delete_on_close_handles_directory_symlink_and_set_readonly_refuses_symlink() {
+    let mut share = Share::new();
+    let target_dir = share.dir.join("real_dir");
+    fs::create_dir(&target_dir).unwrap();
+    fs::write(target_dir.join("keep.txt"), "safe").unwrap();
+    let link_dir = share.dir.join("dir_link");
+    std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+
+    // 直接插入句柄模拟目录符号链接在 delete_on_close 时必须只删除符号链接而不删目标目录
+    let fid = share
+        .backend
+        .insert(link_dir.clone(), Node::Dir { pending: None }, true);
+    assert_eq!(share.close(fid), NtStatus::SUCCESS);
+    assert!(fs::symlink_metadata(&link_dir).is_err());
+    assert!(target_dir.join("keep.txt").exists());
+
+    // set_readonly 必须拒绝符号链接
+    let file_target = share.dir.join("orig.txt");
+    fs::write(&file_target, "data").unwrap();
+    let file_link = share.dir.join("file_link");
+    std::os::unix::fs::symlink(&file_target, &file_link).unwrap();
+    assert!(set_readonly(&file_link, true).is_err());
+}

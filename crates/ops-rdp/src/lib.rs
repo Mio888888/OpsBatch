@@ -19,6 +19,9 @@ mod rdpevor;
 mod tests;
 mod types;
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use dashmap::DashMap;
 use rusqlite::params;
 use serde::Deserialize;
@@ -90,7 +93,10 @@ pub(crate) enum RdpSessionCommand {
     UploadFiles(Vec<String>, Option<(u16, u16)>),
 }
 
+static NEXT_SESSION_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
 struct RdpSessionHandle {
+    instance_id: u64,
     sender: mpsc::UnboundedSender<RdpSessionCommand>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -103,7 +109,7 @@ impl Drop for RdpSessionHandle {
 
 #[derive(Default)]
 pub struct RdpManager {
-    sessions: DashMap<String, RdpSessionHandle>,
+    sessions: Arc<DashMap<String, RdpSessionHandle>>,
 }
 
 impl Drop for RdpManager {
@@ -168,15 +174,26 @@ impl RdpManager {
         let (command_tx, command_rx) = mpsc::unbounded_channel();
         let (ready_tx, ready_rx) = oneshot::channel();
         let session_id = options.session_id.clone();
-        let task = ops_core::rt::spawn(protocol::run_rdp_session(
-            app,
-            options,
-            credentials,
-            command_tx.clone(),
-            command_rx,
-            ready_tx,
-            frame_channel,
-        ));
+        let instance_id = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let sessions_weak = Arc::downgrade(&self.sessions);
+        let cleanup_sid = session_id.clone();
+        let task_command_tx = command_tx.clone();
+        let task = ops_core::rt::spawn(async move {
+            protocol::run_rdp_session(
+                app,
+                options,
+                credentials,
+                task_command_tx,
+                command_rx,
+                ready_tx,
+                frame_channel,
+            )
+            .await;
+            // 会话退出时自动清理自身句柄，防止僵尸条目滞留在 sessions 映射中。
+            if let Some(sessions) = sessions_weak.upgrade() {
+                sessions.remove_if(&cleanup_sid, |_, handle| handle.instance_id == instance_id);
+            }
+        });
 
         let ready = match tokio::time::timeout(RDP_CONNECT_TIMEOUT, ready_rx).await {
             Ok(Ok(Ok(ready))) => ready,
@@ -194,13 +211,19 @@ impl RdpManager {
             }
         };
 
+        let already_finished = task.is_finished();
         self.sessions.insert(
-            session_id,
+            session_id.clone(),
             RdpSessionHandle {
+                instance_id,
                 sender: command_tx,
                 task,
             },
         );
+        if already_finished {
+            self.sessions
+                .remove_if(&session_id, |_, handle| handle.instance_id == instance_id);
+        }
         Ok(ready)
     }
 
@@ -286,9 +309,11 @@ impl RdpManager {
                 }
             }
         });
+        let instance_id = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
         self.sessions.insert(
             session_id.to_string(),
             RdpSessionHandle {
+                instance_id,
                 sender: command_tx,
                 task,
             },
@@ -297,7 +322,9 @@ impl RdpManager {
     }
 
     pub fn has_session(&self, session_id: &str) -> bool {
-        self.sessions.contains_key(session_id)
+        self.sessions
+            .get(session_id)
+            .is_some_and(|entry| !entry.task.is_finished())
     }
 }
 

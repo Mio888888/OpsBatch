@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 use md5::{Digest, Md5};
 use num_bigint::BigUint;
 use rand::Rng;
+use zeroize::{Zeroize, Zeroizing};
 
 /// ARD / MS-Logon DH 参数最小模数长度（128 字节 = 1024 bit），拒绝弱素数与截断参数。
 pub const MIN_DH_KEY_BYTES: usize = 128;
@@ -21,6 +22,7 @@ pub fn vnc_auth_response(password: &str, challenge: &[u8; 16]) -> [u8; 16] {
         key[i] = b.reverse_bits();
     }
     let cipher = des::Des::new(&key.into());
+    key.zeroize();
     let mut out = *challenge;
     for chunk in out.as_chunks_mut::<8>().0 {
         cipher.encrypt_block(chunk.into());
@@ -103,7 +105,7 @@ pub fn ard_client_response_with_key(
     let p_minus_one = &p - &one;
     let p_minus_three = &p - BigUint::from(3u32);
 
-    let mut priv_bytes = vec![0u8; key_len];
+    let mut priv_bytes = Zeroizing::new(vec![0u8; key_len]);
     rand::rng().fill_bytes(&mut priv_bytes);
     let private = (BigUint::from_bytes_be(&priv_bytes) % &p_minus_three) + &two;
 
@@ -117,8 +119,8 @@ pub fn ard_client_response_with_key(
     }
 
     let client_public = pad_be(&client_pub_val, key_len);
-    let shared = pad_be(&shared_val, key_len);
-    let aes_key: [u8; 16] = Md5::digest(&shared).into();
+    let shared = Zeroizing::new(pad_be(&shared_val, key_len));
+    let mut aes_key: [u8; 16] = Md5::digest(shared.as_slice()).into();
 
     let mut creds = [0u8; 128];
     fill_field(&mut creds[..64], username);
@@ -127,7 +129,11 @@ pub fn ard_client_response_with_key(
     for block in creds.as_chunks_mut::<16>().0 {
         cipher.encrypt_block(block.into());
     }
-    Ok((creds.to_vec(), client_public, aes_key))
+    let encrypted = creds.to_vec();
+    creds.zeroize();
+    let key_out = aes_key;
+    aes_key.zeroize();
+    Ok((encrypted, client_public, key_out))
 }
 
 /// Client side of ARD authentication. Returns `(encrypted_credentials[128], client_public[keylen])`.
@@ -136,7 +142,9 @@ pub fn ard_client_response(
     username: &str,
     password: &str,
 ) -> Result<(Vec<u8>, Vec<u8>)> {
-    let (creds, client_public, _) = ard_client_response_with_key(hello, username, password)?;
+    let (creds, client_public, mut ard_key) =
+        ard_client_response_with_key(hello, username, password)?;
+    ard_key.zeroize();
     Ok((creds, client_public))
 }
 

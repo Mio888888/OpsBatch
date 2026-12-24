@@ -804,3 +804,154 @@ fn rdp_manager_drop_cleans_up_background_sessions() {
     }
     panic!("dropping RdpManager did not terminate background session");
 }
+
+#[test]
+fn config_disables_autologon_when_credentials_are_empty() {
+    let options = test_rdp_options(false, false);
+    let empty_user = RdpCredentials {
+        username: "   ".to_string(),
+        password: "secret".to_string(),
+    };
+    let empty_pass = RdpCredentials {
+        username: "Administrator".to_string(),
+        password: String::new(),
+    };
+    assert!(
+        !build_ironrdp_config(&options, &empty_user)
+            .unwrap()
+            .autologon
+    );
+    assert!(
+        !build_ironrdp_config(&options, &empty_pass)
+            .unwrap()
+            .autologon
+    );
+}
+
+#[test]
+fn rdp_tls_tofu_pins_first_cert_and_blocks_fingerprint_change() {
+    let endpoint = super::protocol::rdp_tls_pin_key(
+        &format!("Test-RDP-{}.local", uuid::Uuid::new_v4().simple()),
+        3389,
+    );
+    assert!(endpoint.starts_with("rdp-tls:test-rdp-"));
+    assert!(endpoint.ends_with(":3389"));
+
+    let cert_a = b"mock-rdp-cert-der-alpha";
+    let cert_b = b"mock-rdp-cert-der-beta";
+    let fp_a = super::protocol::cert_sha256_hex(cert_a);
+    let fp_b = super::protocol::cert_sha256_hex(cert_b);
+
+    // 首次连接（TOFU）成功并保存指纹
+    super::protocol::verify_tofu_fingerprint(&endpoint, cert_a).expect("first TOFU should pin");
+    assert_eq!(
+        ops_core::keychain::get_ssh_host_key(&endpoint).unwrap(),
+        fp_a
+    );
+
+    // 相同证书再次连接通过
+    super::protocol::verify_tofu_fingerprint(&endpoint, cert_a).expect("matching cert should pass");
+
+    // 指纹变更必须立即拒绝并返回包含新旧指纹摘要的错误
+    let err = super::protocol::verify_tofu_fingerprint(&endpoint, cert_b)
+        .expect_err("changed fingerprint must be rejected")
+        .to_string();
+    assert!(err.contains("中间人"), "unexpected error: {err}");
+    assert!(
+        err.contains(&fp_a[..12]),
+        "missing old fingerprint prefix: {err}"
+    );
+    assert!(
+        err.contains(&fp_b[..12]),
+        "missing new fingerprint prefix: {err}"
+    );
+
+    let _ = ops_core::keychain::delete_ssh_host_key(&endpoint);
+}
+
+#[test]
+fn rdp_tls_verifier_uses_aws_lc_rs_signature_algorithms() {
+    use rustls::client::danger::ServerCertVerifier as _;
+    use rustls::SignatureScheme;
+
+    let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let expected_schemes = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    let verifier = super::protocol::RdpTlsCertVerifier::new_tofu_only(
+        "rdp-tls:sig-test:3389".into(),
+        provider,
+    );
+    let schemes = verifier.supported_verify_schemes();
+    assert_eq!(schemes, expected_schemes);
+    assert!(schemes.contains(&SignatureScheme::RSA_PSS_SHA256));
+    assert!(schemes.contains(&SignatureScheme::ECDSA_NISTP256_SHA256));
+    assert!(schemes.contains(&SignatureScheme::ED25519));
+}
+
+#[test]
+fn extract_subject_public_key_bytes_parses_minimal_x509_der() {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(2 + body.len());
+        out.push(tag);
+        assert!(body.len() < 128);
+        out.push(body.len() as u8);
+        out.extend_from_slice(body);
+        out
+    }
+
+    let pub_key = vec![0x04, 0x11, 0x22, 0x33, 0x44];
+    let mut bit_string = vec![0x00]; // unused_bits = 0
+    bit_string.extend_from_slice(&pub_key);
+    let spki = {
+        let mut b = tlv(0x30, &[0x06, 0x01, 0x00]); // alg
+        b.extend_from_slice(&tlv(0x03, &bit_string));
+        tlv(0x30, &b)
+    };
+    let mut tbs_body = Vec::new();
+    tbs_body.extend_from_slice(&tlv(0xA0, &[0x02, 0x01, 0x02])); // version v3
+    tbs_body.extend_from_slice(&tlv(0x02, &[0x01])); // serial
+    tbs_body.extend_from_slice(&tlv(0x30, &[])); // signature
+    tbs_body.extend_from_slice(&tlv(0x30, &[])); // issuer
+    tbs_body.extend_from_slice(&tlv(0x30, &[])); // validity
+    tbs_body.extend_from_slice(&tlv(0x30, &[])); // subject
+    tbs_body.extend_from_slice(&spki);
+    let mut cert_body = tlv(0x30, &tbs_body);
+    cert_body.extend_from_slice(&tlv(0x30, &[]));
+    cert_body.extend_from_slice(&tlv(0x03, &[0x00, 0xAA]));
+    let cert_der = tlv(0x30, &cert_body);
+
+    assert_eq!(
+        super::protocol::extract_subject_public_key_bytes(&cert_der),
+        Some(pub_key)
+    );
+    assert_eq!(
+        super::protocol::extract_subject_public_key_bytes(b"not-a-cert"),
+        None
+    );
+}
+
+#[test]
+fn session_download_dir_is_lazy_and_has_session_checks_task_completion() {
+    let sid = format!("lazy-{}", uuid::Uuid::new_v4().simple());
+    let path = super::file_transfer::session_download_dir(&sid);
+    assert!(!path.exists(), "仅计算下载路径时不应提前创建空目录");
+
+    let manager = RdpManager::new();
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let _guard = rt.enter();
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let finished_task = tokio::spawn(async {});
+    while !finished_task.is_finished() {
+        std::thread::yield_now();
+    }
+    manager.sessions.insert(
+        "done-session".to_string(),
+        RdpSessionHandle {
+            instance_id: 999_999,
+            sender: tx,
+            task: finished_task,
+        },
+    );
+    assert!(!manager.has_session("done-session"));
+}

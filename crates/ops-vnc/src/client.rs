@@ -10,6 +10,7 @@ use flate2::{Compress, Compression, Decompress, FlushCompress, FlushDecompress, 
 use tokio::io::{
     AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadHalf, WriteHalf,
 };
+use zeroize::Zeroizing;
 
 use crate::auth::{
     ard_client_response_with_key, ard_key_event_block, vnc_auth_response, ArdServerHello,
@@ -110,6 +111,33 @@ pub enum ServerEvent {
     ColorMap,
 }
 
+/// VNC 桌面单边最大分辨率与总 RGBA 缓冲上限（防恶意服务端触发 16 GiB 级 OOM）。
+pub const MAX_FRAMEBUFFER_DIMENSION: u16 = 8192;
+pub const MAX_FRAMEBUFFER_RGBA_BYTES: usize = 128 * 1024 * 1024;
+
+/// 校验服务端下发的桌面分辨率是否安全（1..=8192 且 RGBA 缓冲不超过 128 MiB）。
+pub fn validate_framebuffer_dimensions(width: u16, height: u16) -> Result<usize> {
+    if width == 0
+        || height == 0
+        || width > MAX_FRAMEBUFFER_DIMENSION
+        || height > MAX_FRAMEBUFFER_DIMENSION
+    {
+        bail!(
+            "invalid framebuffer dimensions {width}x{height} (expected 1..={MAX_FRAMEBUFFER_DIMENSION})"
+        );
+    }
+    let bytes = usize::from(width)
+        .checked_mul(usize::from(height))
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| anyhow!("framebuffer dimensions overflow: {width}x{height}"))?;
+    if bytes > MAX_FRAMEBUFFER_RGBA_BYTES {
+        bail!(
+            "framebuffer size {bytes} bytes exceeds limit {MAX_FRAMEBUFFER_RGBA_BYTES} ({width}x{height})"
+        );
+    }
+    Ok(bytes)
+}
+
 /// BGRA framebuffer (matches GPUI's `RenderImage` byte order).
 pub struct Framebuffer {
     pub width: u16,
@@ -119,10 +147,12 @@ pub struct Framebuffer {
 
 impl Framebuffer {
     pub fn new(width: u16, height: u16) -> Self {
+        let len = validate_framebuffer_dimensions(width, height)
+            .expect("framebuffer dimensions must be validated before allocation");
         Self {
             width,
             height,
-            data: vec![0; width as usize * height as usize * 4],
+            data: vec![0; len],
         }
     }
 }
@@ -305,7 +335,8 @@ pub const CLIP_ACTION_NOTIFY: u32 = 1 << 27;
 pub const CLIP_ACTION_PROVIDE: u32 = 1 << 28;
 pub const CLIP_MAX_UTF8_BYTES: u32 = 1024 * 1024;
 const MAX_CLIPBOARD_WIRE_BYTES: usize = 16 << 20;
-const MAX_APPLE_CLIPBOARD_BYTES: usize = 100 * 1024 * 1024;
+const MAX_APPLE_CLIPBOARD_BYTES: usize = 16 * 1024 * 1024;
+const APPLE_CLIPBOARD_GROW_STEP: usize = 64 * 1024;
 const APPLE_TEXT_FLAVOR: &[u8] = b"public.utf8-plain-text";
 const APPLE_MSG_REQUEST: u8 = 0x0b;
 const APPLE_MSG_MISC_STATUS: u8 = 0x14;
@@ -390,7 +421,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
         ));
     }
 
-    let mut ard_key: Option<[u8; 16]> = None;
+    let mut ard_key: Option<Zeroizing<[u8; 16]>> = None;
     let auth_stage = || {
         format!(
             "握手第 3 步: 认证({}, 服务器 {server_version})时连接被对端关闭",
@@ -428,7 +459,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
                 username,
                 opts.password.as_deref().unwrap_or(""),
             )?;
-            ard_key = Some(key);
+            ard_key = Some(Zeroizing::new(key));
             s.write_all(&enc).await.with_context(auth_stage)?;
             s.write_all(&cpub).await.with_context(auth_stage)?;
         }
@@ -469,6 +500,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
     s.write_all(&[init_byte]).await.with_context(init_stage)?;
     let width = s.read_u16().await.with_context(init_stage)?;
     let height = s.read_u16().await.with_context(init_stage)?;
+    validate_framebuffer_dimensions(width, height).with_context(init_stage)?;
     let mut _pf = [0u8; 16];
     s.read_exact(&mut _pf).await.with_context(init_stage)?;
     let name_bytes = {
@@ -527,7 +559,7 @@ pub async fn connect<S: AsyncRead + AsyncWrite + Unpin>(
             version: (cm, cn),
             apple,
             apple_pasteboard,
-            ard_key,
+            ard_key: ard_key.map(|k| *k),
             width,
             height,
         },
@@ -629,12 +661,19 @@ fn normalize_clipboard_text(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-/// 构造标准 RFB `ClientCutText` (type=6) 帧（大端无符号长度）。
+/// 构造标准 RFB `ClientCutText` (type=6) 帧（大端无符号长度，发送侧受上限保护）。
 fn build_cut_text_frame(bytes: &[u8]) -> Vec<u8> {
-    let mut m = Vec::with_capacity(8 + bytes.len());
+    let clamped = if bytes.len() > MAX_CLIPBOARD_WIRE_BYTES {
+        &bytes[..MAX_CLIPBOARD_WIRE_BYTES]
+    } else {
+        bytes
+    };
+    let len = u32::try_from(clamped.len()).unwrap_or(0);
+    let safe_len = len as usize;
+    let mut m = Vec::with_capacity(8 + safe_len);
     m.extend_from_slice(&[6u8, 0, 0, 0]);
-    m.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
-    m.extend_from_slice(bytes);
+    m.extend_from_slice(&len.to_be_bytes());
+    m.extend_from_slice(&clamped[..safe_len]);
     m
 }
 
@@ -642,17 +681,34 @@ fn build_cut_text_frame(bytes: &[u8]) -> Vec<u8> {
 pub fn cut_text_message(text: &str) -> Vec<u8> {
     let normalized = normalize_clipboard_text(text);
     if normalized.chars().all(|c| (c as u32) < 256) {
-        let bytes: Vec<u8> = normalized.chars().map(|c| c as u8).collect();
+        let bytes: Vec<u8> = normalized
+            .chars()
+            .take(MAX_CLIPBOARD_WIRE_BYTES)
+            .map(|c| c as u8)
+            .collect();
         build_cut_text_frame(&bytes)
     } else {
-        build_cut_text_frame(normalized.as_bytes())
+        let bytes = truncate_utf8_bytes(normalized.as_str(), MAX_CLIPBOARD_WIRE_BYTES);
+        build_cut_text_frame(bytes.as_bytes())
     }
 }
 
 /// Apple Screen Sharing（`RFB 003.889`）经典 `ClientCutText` 始终按 UTF-8 解析，发送前同样统一为 `\n`。
 pub fn cut_text_message_utf8(text: &str) -> Vec<u8> {
     let normalized = normalize_clipboard_text(text);
-    build_cut_text_frame(normalized.as_bytes())
+    let truncated = truncate_utf8_bytes(normalized.as_str(), MAX_CLIPBOARD_WIRE_BYTES);
+    build_cut_text_frame(truncated.as_bytes())
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 /// 解码经典 `ServerCutText`：优先按 UTF-8 解码（兼容 Apple Screen Sharing 与现代 Linux VNC），非合法 UTF-8 时回退至 Latin-1。
@@ -664,14 +720,21 @@ pub fn decode_legacy_cut_text(bytes: &[u8]) -> String {
     normalize_clipboard_text(&decoded)
 }
 
-/// 构造 Extended Clipboard 消息（`length` 为负数 `-(4 + payload.len())`）。
+/// 构造 Extended Clipboard 消息（`length` 为负数 `-(4 + payload.len())`，发送侧受上限与溢出保护）。
 pub fn extended_clipboard_message(flags: u32, payload: &[u8]) -> Vec<u8> {
-    let total = (4 + payload.len()) as i32;
-    let mut m = Vec::with_capacity(8 + 4 + payload.len());
+    let max_payload = MAX_CLIPBOARD_WIRE_BYTES.saturating_sub(4);
+    let clamped = if payload.len() > max_payload {
+        &payload[..max_payload]
+    } else {
+        payload
+    };
+    let total = i32::try_from(4usize.saturating_add(clamped.len())).unwrap_or(4);
+    let safe_payload_len = (total as usize).saturating_sub(4);
+    let mut m = Vec::with_capacity(8 + 4 + safe_payload_len);
     m.extend_from_slice(&[6u8, 0, 0, 0]);
     m.extend_from_slice(&(-total).to_be_bytes());
     m.extend_from_slice(&flags.to_be_bytes());
-    m.extend_from_slice(payload);
+    m.extend_from_slice(&clamped[..safe_payload_len]);
     m
 }
 
@@ -699,12 +762,23 @@ pub fn extended_clipboard_request_utf8_message() -> Vec<u8> {
 
 /// 使用 zlib 压缩打包 Extended Clipboard UTF-8 `PROVIDE` 数据（`4 字节长度 + UTF-8 内容 + NUL`）。
 pub fn extended_clipboard_provide_utf8_message(text: &str) -> Result<Vec<u8>> {
-    let len_with_nul = (text.len() + 1) as u32;
+    if text.len() >= MAX_CLIPBOARD_WIRE_BYTES {
+        bail!("extended clipboard text too large: {} bytes", text.len());
+    }
+    let len_with_nul = u32::try_from(
+        text.len()
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("length overflow"))?,
+    )
+    .map_err(|_| anyhow!("extended clipboard text exceeds u32 length"))?;
     let mut encoder = ZlibEncoder::new(Vec::new(), Compression::fast());
     encoder.write_all(&len_with_nul.to_be_bytes())?;
     encoder.write_all(text.as_bytes())?;
     encoder.write_all(&[0u8])?;
     let compressed = encoder.finish()?;
+    if compressed.len() > MAX_CLIPBOARD_WIRE_BYTES.saturating_sub(4) {
+        bail!("extended clipboard compressed payload too large");
+    }
     Ok(extended_clipboard_message(
         CLIP_ACTION_PROVIDE | CLIP_FORMAT_UTF8,
         &compressed,
@@ -750,18 +824,22 @@ pub fn encode_apple_packed_text(text: &str) -> Result<Vec<u8>> {
         if data.len() > MAX_APPLE_CLIPBOARD_BYTES - fixed {
             bail!("apple clipboard text too large");
         }
+        let flavor_len = u32::try_from(APPLE_TEXT_FLAVOR.len())
+            .map_err(|_| anyhow!("apple clipboard flavor length overflow"))?;
+        let data_len = u32::try_from(data.len())
+            .map_err(|_| anyhow!("apple clipboard data length overflow"))?;
         let mut s = Vec::with_capacity(fixed + data.len());
         s.extend_from_slice(&1u32.to_be_bytes());
-        s.extend_from_slice(&(APPLE_TEXT_FLAVOR.len() as u32).to_be_bytes());
+        s.extend_from_slice(&flavor_len.to_be_bytes());
         s.extend_from_slice(APPLE_TEXT_FLAVOR);
         s.extend_from_slice(&0u32.to_be_bytes()); // translation flag
         s.extend_from_slice(&0u32.to_be_bytes()); // no UTI tags
-        s.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        s.extend_from_slice(&data_len.to_be_bytes());
         s.extend_from_slice(data);
         s
     };
 
-    let mut zbytes = Vec::with_capacity(scrap.len() + 64);
+    let mut zbytes = Vec::with_capacity(scrap.len().min(APPLE_CLIPBOARD_GROW_STEP) + 64);
     let mut comp = Compress::new(Compression::best(), true);
     let mut consumed = 0usize;
     loop {
@@ -770,6 +848,9 @@ pub fn encode_apple_packed_text(text: &str) -> Result<Vec<u8>> {
         let prev_in = comp.total_in();
         let status = comp.compress_vec(&scrap[consumed..], &mut zbytes, FlushCompress::Sync)?;
         consumed += (comp.total_in() - prev_in) as usize;
+        if zbytes.len() > MAX_APPLE_CLIPBOARD_BYTES {
+            bail!("apple clipboard compressed payload too large");
+        }
         if consumed >= scrap.len()
             && (zbytes.len() < cap_before || matches!(status, Status::StreamEnd))
         {
@@ -780,15 +861,19 @@ pub fn encode_apple_packed_text(text: &str) -> Result<Vec<u8>> {
         bail!("apple clipboard compressed payload too large");
     }
 
+    let scrap_len =
+        u32::try_from(scrap.len()).map_err(|_| anyhow!("apple clipboard scrap length overflow"))?;
+    let zbytes_len = u32::try_from(zbytes.len())
+        .map_err(|_| anyhow!("apple clipboard compressed length overflow"))?;
     let mut msg = Vec::with_capacity(16 + zbytes.len());
     msg.extend_from_slice(&[APPLE_MSG_PACKED_SCRAP, 0, 0, 0, 0, 0, 0, 0]);
-    msg.extend_from_slice(&(scrap.len() as u32).to_be_bytes());
-    msg.extend_from_slice(&(zbytes.len() as u32).to_be_bytes());
+    msg.extend_from_slice(&scrap_len.to_be_bytes());
+    msg.extend_from_slice(&zbytes_len.to_be_bytes());
     msg.extend_from_slice(&zbytes);
     Ok(msg)
 }
 
-/// 解压并解析 Apple PackedScrap (`0x1f`) 载荷中的首个纯文本 flavor（忽略非文本及多余富文本格式）。
+/// 解压并解析 Apple PackedScrap (`0x1f`) 载荷中的首个纯文本 flavor（小容量渐进扩容，忽略非文本及多余富文本格式）。
 pub fn decode_apple_packed_text(
     compressed: &[u8],
     uncompressed_size: usize,
@@ -802,11 +887,16 @@ pub fn decode_apple_packed_text(
     {
         bail!("apple clipboard size out of range");
     }
-    let mut scrap = Vec::with_capacity(uncompressed_size);
+    // 使用小容量初始分配并按需渐进扩容，避免恶意服务端仅凭头部声明 16 MiB 触发瞬时大块分配。
+    let mut scrap = Vec::with_capacity(uncompressed_size.min(APPLE_CLIPBOARD_GROW_STEP));
     let mut decomp = Decompress::new(true);
     let mut consumed = 0usize;
     while scrap.len() < uncompressed_size {
-        scrap.reserve(uncompressed_size - scrap.len());
+        let remaining = uncompressed_size - scrap.len();
+        let step = remaining.min(APPLE_CLIPBOARD_GROW_STEP);
+        if scrap.capacity() - scrap.len() < step {
+            scrap.reserve(step);
+        }
         let prev_in = decomp.total_in();
         let prev_out = scrap.len();
         let status =
@@ -1011,6 +1101,7 @@ impl<R: AsyncRead + Unpin> RfbReader<R> {
                             5 => self.read_hextile(r).await?,
                             16 => self.read_zrle(r).await?,
                             -223 => {
+                                validate_framebuffer_dimensions(r.w, r.h)?;
                                 self.fb = Framebuffer::new(r.w, r.h);
                                 resized = Some((r.w, r.h));
                             }

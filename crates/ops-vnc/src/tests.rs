@@ -2117,3 +2117,59 @@ async fn decode_speed_over_a_real_socket() {
     m.extend(comp);
     decode_bench("zrle mixed", w, h, 1, m).await;
 }
+
+#[test]
+fn framebuffer_dimension_validation_blocks_oom_sizes() {
+    use crate::client::{
+        validate_framebuffer_dimensions, MAX_FRAMEBUFFER_DIMENSION, MAX_FRAMEBUFFER_RGBA_BYTES,
+    };
+
+    assert_eq!(
+        validate_framebuffer_dimensions(1280, 720).unwrap(),
+        1280 * 720 * 4
+    );
+    assert!(validate_framebuffer_dimensions(0, 720).is_err());
+    assert!(validate_framebuffer_dimensions(1280, 0).is_err());
+    assert!(validate_framebuffer_dimensions(MAX_FRAMEBUFFER_DIMENSION + 1, 100).is_err());
+    assert!(validate_framebuffer_dimensions(100, MAX_FRAMEBUFFER_DIMENSION + 1).is_err());
+    // 8192x8192*4 = 256 MiB > 128 MiB
+    assert!(validate_framebuffer_dimensions(8192, 8192).is_err());
+    // 8192x4096*4 = 128 MiB == 上限
+    assert_eq!(
+        validate_framebuffer_dimensions(8192, 4096).unwrap(),
+        MAX_FRAMEBUFFER_RGBA_BYTES
+    );
+}
+
+#[tokio::test]
+async fn desktop_size_oversized_update_is_rejected_without_allocating() {
+    // FramebufferUpdate(0), pad(0), n_rects=1, x=0,y=0,w=8192,h=8192, enc=-223 (DesktopSize)
+    let mut payload = vec![0u8, 0u8, 0u8, 1u8];
+    payload.extend(rect_header(0, 0, 8192, 8192, -223));
+
+    let (cs, ss) = tokio::io::duplex(1 << 16);
+    tokio::spawn(simple_server(ss, payload));
+    let (_info, mut reader, mut writer) = connect(cs, &opts("", "")).await.unwrap();
+    writer.request_update(false).await.unwrap();
+
+    let err = reader.next_event().await.unwrap_err().to_string();
+    assert!(
+        err.contains("exceeds limit") || err.contains("framebuffer"),
+        "{err}"
+    );
+    assert_eq!((reader.fb.width, reader.fb.height), (32, 32));
+}
+
+#[test]
+fn type_text_limit_and_clipboard_send_limits_are_enforced() {
+    use crate::client::{decode_apple_packed_text, extended_clipboard_provide_utf8_message};
+    use crate::session::{limit_type_text, MAX_TYPE_TEXT_CHARS};
+
+    let long_input = "中".repeat(MAX_TYPE_TEXT_CHARS + 500);
+    let limited = limit_type_text(&long_input);
+    assert_eq!(limited.chars().count(), MAX_TYPE_TEXT_CHARS);
+
+    let oversized_clip = "a".repeat(17 * 1024 * 1024);
+    assert!(extended_clipboard_provide_utf8_message(&oversized_clip).is_err());
+    assert!(decode_apple_packed_text(&[0x78, 0x9c], 17 * 1024 * 1024).is_err());
+}

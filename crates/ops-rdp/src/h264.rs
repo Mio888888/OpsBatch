@@ -10,7 +10,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use super::frame::{encode_frame_header, FRAME_HEADER_LEN};
 #[cfg(test)]
 use super::types::RdpBitmapFrame;
-use super::types::{RdpEncodedVideoCodec, RdpEncodedVideoFrame};
+use super::types::{RdpEncodedVideoCodec, RdpEncodedVideoFrame, RectRegion};
 
 const START_CODE: [u8; 4] = [0, 0, 0, 1];
 /// 解码线程输入队列有界上限，防慢解码时编码帧无限堆积导致 OOM。
@@ -18,13 +18,12 @@ const H264_DECODE_QUEUE_CAPACITY: usize = 64;
 /// 发往 UI 的 FrameChannel 积压上限，慢 UI 时暂停发帧并保留 diff 基线防 OOM。
 pub(super) const MAX_UI_FRAME_BACKLOG: usize = 32;
 
-/// 解码写入复用缓冲区后借出的单帧画面切片：`(width, height, rgba_slice)`。
-pub(super) type DecodedRgbaFrame<'a> = (u16, u16, &'a [u8]);
-
 pub(super) struct H264Decoder {
     decoder: Option<Decoder>,
     /// 复用 RGBA 像素解码缓冲区，避免每帧重新分配与零初始化整屏内存。
     rgba_scratch: Vec<u8>,
+    /// 复用裁剪宏块填充边后的 RGBA 输出缓冲区。
+    crop_scratch: Vec<u8>,
     /// 复用 AVC->AnnexB 转换缓冲区，减少每帧编码数据堆分配。
     annex_b_scratch: Vec<u8>,
 }
@@ -34,6 +33,7 @@ impl H264Decoder {
         Self {
             decoder: None,
             rgba_scratch: Vec::new(),
+            crop_scratch: Vec::new(),
             annex_b_scratch: Vec::new(),
         }
     }
@@ -69,11 +69,11 @@ impl H264Decoder {
         Ok(())
     }
 
-    /// 解码一帧并写入复用缓冲区，返回 `(width, height, rgba_slice)`，零整屏中间克隆。
-    pub(super) fn decode_into_scratch(
+    /// 解码一帧并写入复用缓冲区；若携带 `destination_rect` 则按需裁剪宏块对齐边。
+    fn decode_to_buffer(
         &mut self,
         frame: &RdpEncodedVideoFrame,
-    ) -> Result<Option<DecodedRgbaFrame<'_>>, String> {
+    ) -> Result<Option<(u16, u16, bool)>, String> {
         let annex_b = Self::prepare_annex_b(&mut self.annex_b_scratch, frame)?;
         if self.decoder.is_none() {
             self.decoder =
@@ -100,7 +100,117 @@ impl H264Decoder {
             self.rgba_scratch.resize(rgba_len, 0);
         }
         yuv.write_rgba8(&mut self.rgba_scratch);
-        Ok(Some((width, height, &self.rgba_scratch)))
+        if let Some(dest) = frame.destination_rect {
+            if dest.width > 0
+                && dest.height > 0
+                && (dest.width != width || dest.height != height)
+                && dest.width <= width
+                && dest.height <= height
+            {
+                crop_rgba_into(
+                    &self.rgba_scratch,
+                    width,
+                    height,
+                    dest,
+                    &mut self.crop_scratch,
+                )?;
+                return Ok(Some((dest.width, dest.height, true)));
+            }
+        }
+        Ok(Some((width, height, false)))
+    }
+}
+
+/// 从宏块对齐的 H.264 RGBA 画面中裁剪出逻辑 `destination_rect`（消除右侧/底部绿边或黑边）。
+pub(super) fn crop_rgba_into(
+    src: &[u8],
+    src_width: u16,
+    src_height: u16,
+    dest: RectRegion,
+    out: &mut Vec<u8>,
+) -> Result<(), String> {
+    const BPP: usize = 4;
+    if dest.width == 0 || dest.height == 0 {
+        return Err("H.264 裁剪目标矩形尺寸非法".to_string());
+    }
+    if dest.width > src_width || dest.height > src_height {
+        return Err(format!(
+            "H.264 解码尺寸 {}x{} 小于目标矩形 {}x{}",
+            src_width, src_height, dest.width, dest.height
+        ));
+    }
+    let src_stride = usize::from(src_width) * BPP;
+    let dst_stride = usize::from(dest.width) * BPP;
+    let expected_src = src_stride
+        .checked_mul(usize::from(src_height))
+        .ok_or("H.264 源缓冲大小溢出")?;
+    if src.len() != expected_src {
+        return Err("H.264 源 RGBA 缓冲长度不匹配".to_string());
+    }
+    let needed = dst_stride
+        .checked_mul(usize::from(dest.height))
+        .ok_or("H.264 裁剪缓冲大小溢出")?;
+    out.clear();
+    out.reserve(needed.saturating_sub(out.capacity()));
+    for row in 0..usize::from(dest.height) {
+        let start = row * src_stride;
+        out.extend_from_slice(&src[start..start + dst_stride]);
+    }
+    Ok(())
+}
+
+/// 判断 Annex-B H.264 码流中是否包含 IDR 关键帧（NAL unit type == 5）。
+pub(super) fn annex_b_contains_idr(data: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 3 < data.len() {
+        let sc_len = if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
+            3
+        } else if i + 4 < data.len()
+            && data[i] == 0
+            && data[i + 1] == 0
+            && data[i + 2] == 0
+            && data[i + 3] == 1
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let nal_start = i + sc_len;
+        if nal_start < data.len() && (data[nal_start] & 0x1F) == 5 {
+            return true;
+        }
+        i = nal_start + 1;
+    }
+    false
+}
+
+/// 判断 AVC 4 字节大端长度前缀码流中是否包含 IDR 关键帧（NAL unit type == 5）。
+pub(super) fn avc_contains_idr(data: &[u8]) -> bool {
+    let mut pos = 0usize;
+    while let Some(header) = data.get(pos..pos + 4) {
+        let len = u32::from_be_bytes([header[0], header[1], header[2], header[3]]) as usize;
+        pos += 4;
+        let Some(nal) = data.get(pos..pos + len) else {
+            return false;
+        };
+        if let Some(&first) = nal.first() {
+            if (first & 0x1F) == 5 {
+                return true;
+            }
+        }
+        pos += len;
+    }
+    false
+}
+
+fn frame_is_idr(frame: &RdpEncodedVideoFrame) -> bool {
+    if frame.is_keyframe {
+        return true;
+    }
+    match frame.codec {
+        RdpEncodedVideoCodec::H264AnnexB => annex_b_contains_idr(&frame.bytes),
+        RdpEncodedVideoCodec::H264AvcLengthPrefixed => avc_contains_idr(&frame.bytes),
     }
 }
 
@@ -308,6 +418,8 @@ pub(super) struct H264Pipeline {
     error: Arc<Mutex<Option<String>>>,
     /// 队列满时作为无损兜底重置信号，避免 ResetGraphics 时丢失重置。
     reset_pending: Arc<std::sync::atomic::AtomicBool>,
+    /// 队列满丢弃帧后置位，强制解码线程丢弃后续 P 帧直至下一个 IDR 关键帧到达。
+    awaiting_keyframe: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl H264Pipeline {
@@ -316,12 +428,19 @@ impl H264Pipeline {
         let counters = Arc::new(H264Counters::default());
         let error = Arc::new(Mutex::new(None));
         let reset_pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (c, e, r) = (counters.clone(), error.clone(), reset_pending.clone());
+        let awaiting_keyframe = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (c, e, r, k) = (
+            counters.clone(),
+            error.clone(),
+            reset_pending.clone(),
+            awaiting_keyframe.clone(),
+        );
         std::thread::Builder::new()
             .name("rdp-h264".into())
             .spawn(move || {
                 let mut decoder = H264Decoder::new();
                 let mut diff = DiffState::default();
+                let mut waiting_for_idr = false;
                 while let Ok(first) = rx.recv() {
                     let mut batch = vec![first];
                     while let Ok(next) = rx.try_recv() {
@@ -336,22 +455,31 @@ impl H264Pipeline {
                         .iter()
                         .rposition(|cmd| matches!(cmd, H264Command::Reset));
                     let force_reset = r.swap(false, Ordering::AcqRel);
+                    let dropped_frames = k.swap(false, Ordering::AcqRel);
                     let start_idx = last_reset_idx.unwrap_or(0);
-                    if last_reset_idx.is_some() || force_reset {
+                    if last_reset_idx.is_some() || force_reset || dropped_frames {
                         decoder.reset();
                         diff.reset();
+                        // 满队列丢弃帧或分辨率重置后，等待下一个 IDR 关键帧恢复，避免参考帧断裂花屏。
+                        waiting_for_idr = true;
                     }
 
-                    let mut latest: Option<(u16, u16)> = None;
+                    let mut latest: Option<(u16, u16, bool)> = None;
                     let ui_overloaded = frames.len() >= MAX_UI_FRAME_BACKLOG;
                     for (idx, cmd) in batch.into_iter().enumerate().skip(start_idx) {
                         let H264Command::Frame(sample) = cmd else {
                             continue;
                         };
+                        if waiting_for_idr {
+                            if !frame_is_idr(&sample) {
+                                continue;
+                            }
+                            waiting_for_idr = false;
+                        }
                         let should_convert = !ui_overloaded && last_frame_idx == Some(idx);
                         if should_convert {
-                            match decoder.decode_into_scratch(&sample) {
-                                Ok(Some((w, h, _))) => latest = Some((w, h)),
+                            match decoder.decode_to_buffer(&sample) {
+                                Ok(Some(info)) => latest = Some(info),
                                 Ok(None) => {}
                                 Err(error) => {
                                     *e.lock().unwrap() = Some(error);
@@ -364,10 +492,15 @@ impl H264Pipeline {
                         }
                     }
 
-                    let Some((w, h)) = latest else {
+                    let Some((w, h, use_crop)) = latest else {
                         continue;
                     };
-                    match diff.diff_to_message(w, h, &decoder.rgba_scratch) {
+                    let rgba = if use_crop {
+                        decoder.crop_scratch.as_slice()
+                    } else {
+                        decoder.rgba_scratch.as_slice()
+                    };
+                    match diff.diff_to_message(w, h, rgba) {
                         Ok(Some(message)) => {
                             c.sent.fetch_add(1, Ordering::Relaxed);
                             c.sent_bytes
@@ -390,6 +523,7 @@ impl H264Pipeline {
             counters,
             error,
             reset_pending,
+            awaiting_keyframe,
         }
     }
 
@@ -398,7 +532,8 @@ impl H264Pipeline {
         match self.tx.try_send(H264Command::Frame(frame)) {
             Ok(()) => Ok(()),
             Err(mpsc::TrySendError::Full(_)) => {
-                // 有界队列已满，丢弃以避免慢消费 OOM
+                // 有界队列满导致丢帧时标记等待下一个 IDR 关键帧，防止后续 P 帧产生参考帧断裂花屏。
+                self.awaiting_keyframe.store(true, Ordering::Release);
                 Ok(())
             }
             Err(mpsc::TrySendError::Disconnected(_)) => Err(self
@@ -587,5 +722,41 @@ mod tests {
         assert!(avc_to_annex_b(&[0, 0, 0, 9, 1]).is_err());
         assert!(avc_to_annex_b(&[0, 0]).is_err());
         assert!(avc_to_annex_b(&[]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn idr_detection_handles_annex_b_and_avc() {
+        // Annex-B SPS + PPS + IDR (0x65 & 0x1F == 5)
+        assert!(annex_b_contains_idr(&[
+            0, 0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x68, 0xCE, 0, 0, 0, 1, 0x65, 0x88
+        ]));
+        // Annex-B non-IDR P-frame (0x41 & 0x1F == 1)
+        assert!(!annex_b_contains_idr(&[0, 0, 0, 1, 0x41, 0x9A]));
+        // AVC length-prefixed IDR
+        assert!(avc_contains_idr(&[
+            0, 0, 0, 2, 0x67, 0x42, 0, 0, 0, 2, 0x65, 0x88
+        ]));
+        // AVC non-IDR
+        assert!(!avc_contains_idr(&[0, 0, 0, 2, 0x41, 0x9A]));
+    }
+
+    #[test]
+    fn crop_rgba_removes_macroblock_padding() {
+        // 4x2 源图，裁剪到 3x2（移除每行末尾填充像素）
+        let src: Vec<u8> = vec![
+            1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 99, 99, 99, 255, // row 0
+            10, 11, 12, 255, 13, 14, 15, 255, 16, 17, 18, 255, 88, 88, 88, 255, // row 1
+        ];
+        let mut out = Vec::new();
+        crop_rgba_into(&src, 4, 2, RectRegion::new(0, 0, 3, 2), &mut out).unwrap();
+        assert_eq!(out.len(), 3 * 2 * 4);
+        assert_eq!(
+            out,
+            vec![
+                1, 2, 3, 255, 4, 5, 6, 255, 7, 8, 9, 255, 10, 11, 12, 255, 13, 14, 15, 255, 16, 17,
+                18, 255,
+            ]
+        );
+        assert!(crop_rgba_into(&src, 4, 2, RectRegion::new(0, 0, 5, 2), &mut out).is_err());
     }
 }

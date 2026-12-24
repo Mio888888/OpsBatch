@@ -40,11 +40,13 @@ use ironrdp::svc::{impl_as_any, SvcMessage};
 pub(crate) const DRIVE_DEVICE_ID: u32 = 1;
 
 const STATUS_INVALID_HANDLE: u32 = 0xC000_0008;
+const STATUS_INVALID_PARAMETER: u32 = 0xC000_000D;
 const STATUS_OBJECT_NAME_INVALID: u32 = 0xC000_0033;
 const STATUS_OBJECT_PATH_NOT_FOUND: u32 = 0xC000_003A;
 const STATUS_DISK_FULL: u32 = 0xC000_007F;
 const STATUS_FILE_IS_A_DIRECTORY: u32 = 0xC000_00BA;
 const STATUS_TOO_MANY_OPENED_FILES: u32 = 0xC000_011F;
+const STATUS_FILE_TOO_LARGE: u32 = 0xC000_0904;
 
 /// MS-RDPEFS 2.2.1.5.1 `Information` values missing from ironrdp-rdpdr constants.
 const INFO_FILE_CREATED: u8 = 0x02;
@@ -53,6 +55,8 @@ const INFO_FILE_DOES_NOT_EXIST: u8 = 0x05;
 
 /// 单会话允许同时打开的最大文件/目录句柄数量，防句柄泄漏与 fd 耗尽。
 const MAX_OPEN_HANDLES: usize = 1024;
+/// 单文件最大写入/截断上限（4 GiB），防恶意远端写满本地磁盘。
+const MAX_FILE_SIZE: u64 = 4 * 1024 * 1024 * 1024;
 
 /// One read never returns more than this (the remote machine asks for what its application wants, up to 4 GiB).
 const MAX_READ: u32 = 1 << 20;
@@ -112,6 +116,9 @@ impl DriveBackend {
         if !root.is_dir() {
             return Err(format!("共享路径不是目录: {}", root.display()));
         }
+        if is_filesystem_root(&root) {
+            return Err(format!("禁止直接共享系统根目录: {}", root.display()));
+        }
         let label = root
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -151,7 +158,7 @@ impl DriveBackend {
             ServerDriveIoRequest::ServerDriveSetInformationRequest(r) => {
                 vec![self.set_information(r)]
             }
-            ServerDriveIoRequest::ServerDriveLockControlRequest(r) => vec![lock_control(r)],
+            ServerDriveIoRequest::ServerDriveLockControlRequest(_) => Vec::new(),
         }
     }
 
@@ -164,7 +171,12 @@ impl DriveBackend {
             match part {
                 "" | "." => continue,
                 ".." => return Err(NtStatus::ACCESS_DENIED),
-                p if p.contains(':') || p.contains('\0') => {
+                p if p.contains(':')
+                    || p.contains('\0')
+                    || p.ends_with(' ')
+                    || p.ends_with('.')
+                    || is_windows_reserved_name(p) =>
+                {
                     return Err(NtStatus::from(STATUS_OBJECT_NAME_INVALID))
                 }
                 _ => {}
@@ -386,12 +398,24 @@ impl DriveBackend {
                 // the file has to be closed before it can be removed (Windows)
                 drop(node);
                 if delete_on_close && path != self.root {
-                    let result = if is_dir {
-                        fs::remove_dir(&path)
+                    // 删除前强制复核路径仍在共享目录内，避免 TOCTOU 或软链越界删除。
+                    if !self.inside_root(&path) {
+                        NtStatus::ACCESS_DENIED
                     } else {
-                        fs::remove_file(&path)
-                    };
-                    result.err().map_or(NtStatus::SUCCESS, |e| status_of(&e))
+                        match fs::symlink_metadata(&path) {
+                            Ok(meta) => {
+                                let result = if meta.file_type().is_symlink() || !meta.is_dir() {
+                                    // 目录符号链接在 Unix 下也必须用 remove_file 移除链接本身。
+                                    fs::remove_file(&path)
+                                } else {
+                                    let _ = is_dir;
+                                    fs::remove_dir(&path)
+                                };
+                                result.err().map_or(NtStatus::SUCCESS, |e| status_of(&e))
+                            }
+                            Err(e) => status_of(&e),
+                        }
+                    }
                 } else {
                     NtStatus::SUCCESS
                 }
@@ -436,6 +460,11 @@ impl DriveBackend {
                 length,
             })
         };
+        let end = match r.offset.checked_add(r.write_data.len() as u64) {
+            Some(end) if end <= MAX_FILE_SIZE => end,
+            _ => return reply(NtStatus::from(STATUS_FILE_TOO_LARGE), 0),
+        };
+        let _ = end;
         let Some(Open {
             node: Node::File(file),
             ..
@@ -625,6 +654,11 @@ impl DriveBackend {
         if let FileInformationClass::Rename(rename) = &r.set_buffer {
             return self.rename(id, rename);
         }
+        let open_path = match self.open.get(&id) {
+            Some(open) => open.path.clone(),
+            None => return NtStatus::from(STATUS_INVALID_HANDLE),
+        };
+        let inside = self.inside_root(&open_path);
         let Some(open) = self.open.get_mut(&id) else {
             return NtStatus::from(STATUS_INVALID_HANDLE);
         };
@@ -633,6 +667,9 @@ impl DriveBackend {
                 let mut status = NtStatus::SUCCESS;
                 let attributes = b.file_attributes.bits();
                 if attributes != 0 {
+                    if !inside {
+                        return NtStatus::ACCESS_DENIED;
+                    }
                     let readonly = attributes & FileAttributes::FILE_ATTRIBUTE_READONLY.bits() != 0;
                     if let Err(e) = set_readonly(&open.path, readonly) {
                         status = status_of(&e);
@@ -647,10 +684,17 @@ impl DriveBackend {
                 status
             }
             FileInformationClass::EndOfFile(e) => match &open.node {
-                Node::File(file) => file
-                    .set_len(e.end_of_file.max(0) as u64)
-                    .err()
-                    .map_or(NtStatus::SUCCESS, |e| status_of(&e)),
+                Node::File(file) => {
+                    let Ok(len) = u64::try_from(e.end_of_file) else {
+                        return NtStatus::from(STATUS_INVALID_PARAMETER);
+                    };
+                    if len > MAX_FILE_SIZE {
+                        return NtStatus::from(STATUS_FILE_TOO_LARGE);
+                    }
+                    file.set_len(len)
+                        .err()
+                        .map_or(NtStatus::SUCCESS, |e| status_of(&e))
+                }
                 Node::Dir { .. } => NtStatus::ACCESS_DENIED,
             },
             FileInformationClass::Allocation(_) => NtStatus::SUCCESS,
@@ -681,18 +725,28 @@ impl DriveBackend {
             Ok(t) => t,
             Err(status) => return status,
         };
+        let open_path = match self.open.get(&id) {
+            Some(open) => open.path.clone(),
+            None => return NtStatus::from(STATUS_INVALID_HANDLE),
+        };
+        // 重命名前强制复核源路径与目标路径均位于共享根目录内。
+        if !self.inside_root(&open_path) || !self.inside_root(&target) {
+            return NtStatus::ACCESS_DENIED;
+        }
+        if open_path == self.root || target == self.root {
+            return NtStatus::ACCESS_DENIED;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&target) {
+            if target != open_path {
+                let replace = rename.replace_if_exists == Boolean::True;
+                if !replace || (!meta.file_type().is_symlink() && meta.is_dir()) {
+                    return NtStatus::OBJECT_NAME_COLLISION;
+                }
+            }
+        }
         let Some(open) = self.open.get_mut(&id) else {
             return NtStatus::from(STATUS_INVALID_HANDLE);
         };
-        if open.path == self.root || target == self.root {
-            return NtStatus::ACCESS_DENIED;
-        }
-        if target.exists() && target != open.path {
-            let replace = rename.replace_if_exists == Boolean::True;
-            if !replace || target.is_dir() {
-                return NtStatus::OBJECT_NAME_COLLISION;
-            }
-        }
         match fs::rename(&open.path, &target) {
             Ok(()) => {
                 open.path = target;
@@ -720,6 +774,9 @@ impl RdpdrBackend for DriveBackend {
     }
 
     fn handle_drive_io_request(&mut self, req: ServerDriveIoRequest) -> PduResult<Vec<SvcMessage>> {
+        if let ServerDriveIoRequest::ServerDriveLockControlRequest(r) = req {
+            return Ok(vec![SvcMessage::from(lock_control_response(r))]);
+        }
         Ok(self.handle(req).into_iter().map(SvcMessage::from).collect())
     }
 }
@@ -729,11 +786,63 @@ fn device_control(r: DeviceControlRequest<ironrdp::rdpdr::pdu::efs::AnyIoCtlCode
     RdpdrPdu::DeviceControlResponse(DeviceControlResponse::new(r, NtStatus::SUCCESS, None))
 }
 
-/// File locks are not enforced; the lock request is answered as done.
-fn lock_control(r: ServerDriveLockControlRequest) -> RdpdrPdu {
-    RdpdrPdu::DeviceCloseResponse(DeviceCloseResponse {
-        device_io_response: DeviceIoResponse::new(r.device_io_request, NtStatus::SUCCESS),
-    })
+/// 构造合规的 21 字节 `[MS-RDPEFS] Client Drive Lock Control Response`（16B `DeviceIoResponse` + 5B padding）。
+fn lock_control_response(r: ServerDriveLockControlRequest) -> Vec<u8> {
+    let io = r.device_io_request;
+    let mut out = Vec::with_capacity(21);
+    // SharedHeader: Component = RDPDR_CTYP_CORE (0x4472), PacketId = PAKID_CORE_DEVICE_IOCOMPLETION (0x4943)
+    out.extend_from_slice(&[0x72, 0x44, 0x43, 0x49]);
+    out.extend_from_slice(&io.device_id.to_le_bytes());
+    out.extend_from_slice(&io.completion_id.to_le_bytes());
+    out.extend_from_slice(&u32::from(NtStatus::SUCCESS).to_le_bytes());
+    // Padding (5 bytes)
+    out.extend_from_slice(&[0u8; 5]);
+    out
+}
+
+/// 判断规范化后的路径是否为文件系统根目录（如 Unix `/` 或 Windows `C:\` / `\\?\C:\`）。
+fn is_filesystem_root(path: &Path) -> bool {
+    if path.parent().is_none() {
+        return true;
+    }
+    let raw = path.to_string_lossy();
+    let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    stripped == "/"
+        || (stripped.len() == 3
+            && stripped.as_bytes()[0].is_ascii_alphabetic()
+            && stripped.as_bytes()[1] == b':'
+            && matches!(stripped.as_bytes()[2], b'\\' | b'/'))
+}
+
+/// 判断路径段（扩展名前主干去尾随空格后）是否命中 Windows 保留设备名。
+fn is_windows_reserved_name(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
 }
 
 // ---- helpers ----
@@ -794,7 +903,15 @@ fn filetime_to_system(filetime: i64) -> Option<SystemTime> {
 }
 
 fn set_readonly(path: &Path, readonly: bool) -> io::Result<()> {
-    let mut permissions = fs::metadata(path)?.permissions();
+    let meta = fs::symlink_metadata(path)?;
+    // 禁止通过符号链接修改共享目录外目标的权限。
+    if meta.file_type().is_symlink() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing to modify symlink permissions",
+        ));
+    }
+    let mut permissions = meta.permissions();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

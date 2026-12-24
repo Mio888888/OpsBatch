@@ -1,5 +1,6 @@
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
+use alloc::format;
 use alloc::string::{String, ToString as _};
 use alloc::vec::Vec;
 use core::any::TypeId;
@@ -18,6 +19,24 @@ use crate::pdu::{
     DrdynvcDataPdu, DrdynvcServerPdu,
 };
 use crate::{DvcProcessor, DynamicChannelId, DynamicChannelName, DynamicVirtualChannel, encode_dvc_messages};
+
+/// 单会话允许同时打开的活跃动态虚拟通道（DVC）数量上限，防止服务端洪水创建通道耗尽内存。
+const MAX_ACTIVE_DYNAMIC_CHANNELS: usize = 64;
+
+/// 转义日志中的控制字符（换行、回车及 ANSI 转义等），避免恶意通道名造成日志注入。
+fn sanitize_log_value(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    for ch in value.chars() {
+        match ch {
+            '\r' => out.push_str("\\r"),
+            '\n' => out.push_str("\\n"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{{{:04x}}}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out
+}
 
 pub trait DvcClientProcessor: DvcProcessor {}
 
@@ -261,9 +280,10 @@ impl SvcProcessor for DrdynvcClient {
                 let channel_id = create_request.channel_id();
                 let channel_name = create_request.into_channel_name();
                 let listener_available = self.dynamic_channels.has_listener(&channel_name);
+                let safe_channel_name = sanitize_log_value(&channel_name);
                 self.log_diagnostics(format_args!(
                     "drdynvc_create_request channel_id={} name={} listener={}",
-                    channel_id, channel_name, listener_available,
+                    channel_id, safe_channel_name, listener_available,
                 ));
 
                 if !self.cap_handshake_done {
@@ -273,7 +293,7 @@ impl SvcProcessor for DrdynvcClient {
                     );
                     self.log_diagnostics(format_args!(
                         "drdynvc_create_before_capabilities channel_id={} name={}",
-                        channel_id, channel_name,
+                        channel_id, safe_channel_name,
                     ));
                     responses.push(self.create_capabilities_response(CapsVersion::V2));
                 }
@@ -300,7 +320,7 @@ impl SvcProcessor for DrdynvcClient {
                 self.log_diagnostics(format_args!(
                     "drdynvc_create_response channel_id={} name={} status={} start_messages={}",
                     channel_id,
-                    channel_name,
+                    safe_channel_name,
                     Self::creation_status_name(creation_status),
                     start_messages.len(),
                 ));
@@ -348,7 +368,7 @@ impl SvcProcessor for DrdynvcClient {
                         "drdynvc_data count={} channel_id={} name={} kind={} chunk_bytes={} total_bytes={}",
                         self.diagnostics_data_pdus_seen,
                         channel_id,
-                        channel_name.as_deref().unwrap_or("unknown"),
+                        sanitize_log_value(channel_name.as_deref().unwrap_or("unknown")),
                         kind,
                         chunk_bytes,
                         total_bytes,
@@ -420,6 +440,11 @@ impl DynamicChannelSet {
         name: &DynamicChannelName,
         channel_id: DynamicChannelId,
     ) -> Option<&mut DynamicVirtualChannel> {
+        // 限制同时活跃的动态通道数，避免恶意服务端无限制创建通道耗尽资源。
+        if !self.active_channels.contains_key(&channel_id) && self.active_channels.len() >= MAX_ACTIVE_DYNAMIC_CHANNELS
+        {
+            return None;
+        }
         let entry = self.listeners.get_mut(name)?;
         let processor = entry.listener.create()?;
 

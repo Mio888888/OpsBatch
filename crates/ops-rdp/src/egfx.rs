@@ -326,12 +326,22 @@ impl GraphicsPipelineHandler for RdpEgfxBridge {
     }
 
     fn on_encoded_avc420(&mut self, frame: &EncodedAvc420Frame) {
+        let dest = &frame.destination_rectangle;
+        let dest_w = dest.right.saturating_sub(dest.left);
+        let dest_h = dest.bottom.saturating_sub(dest.top);
+        let destination_rect = (dest_w > 0 && dest_h > 0).then_some(super::types::RectRegion {
+            x: dest.left,
+            y: dest.top,
+            width: dest_w,
+            height: dest_h,
+        });
         let _ = self.encoded_tx.try_send(RdpEncodedVideoFrame {
             session_id: self.session_id.clone(),
             codec: RdpEncodedVideoCodec::H264AvcLengthPrefixed,
             frame_id: frame.frame_id.unwrap_or(0),
             timestamp_ms: Self::timestamp_ms(frame),
             is_keyframe: false,
+            destination_rect,
             bytes: frame.data.clone(),
         });
     }

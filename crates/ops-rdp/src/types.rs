@@ -46,6 +46,13 @@ pub(super) struct RdpCredentials {
     pub password: String,
 }
 
+impl Drop for RdpCredentials {
+    fn drop(&mut self) {
+        use zeroize::Zeroize as _;
+        self.password.zeroize();
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdpStatusPayload {
@@ -100,6 +107,8 @@ pub(super) struct RdpEncodedVideoFrame {
     pub frame_id: u32,
     pub timestamp_ms: u64,
     pub is_keyframe: bool,
+    /// 目标显示矩形（EGFX 携带，用于裁剪 H.264 宏块对齐产生的右侧/底部填充边）。
+    pub destination_rect: Option<RectRegion>,
     pub bytes: Vec<u8>,
 }
 

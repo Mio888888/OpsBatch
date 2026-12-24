@@ -1,4 +1,5 @@
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::Arc;
 use std::time::Duration;
 
 use ironrdp::cliprdr::CliprdrClient;
@@ -14,20 +15,27 @@ use ironrdp::session::image::DecodedImage;
 use ironrdp::session::{ActiveStage, ActiveStageOutput, GracefulDisconnectReason};
 use ironrdp_tokio::reqwest::ReqwestNetworkClient;
 use ironrdp_tokio::{FramedWrite as _, MovableTokioFramed, TokioFramed};
+use ops_core::keychain::{get_ssh_host_key, store_ssh_host_key, SecretError};
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
+use rustls::pki_types::{CertificateDer, ServerName as TlsServerName, UnixTime};
+use rustls::{DigitallySignedStruct, RootCertStore, SignatureScheme};
+use sha2::{Digest as _, Sha256};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot};
 
 use super::audio::PcmAudioHandler;
 use super::clipboard::{
-    text_clipboard_formats, ClipboardAction, ClipboardBridge, TextClipboardBackend,
+    build_local_text_response, text_clipboard_formats, write_clipboard_text, ClipboardAction,
+    ClipboardBridge, FormatListKind, TextClipboardBackend,
 };
 use super::config::build_ironrdp_config;
 use super::drive::{DriveBackend, DRIVE_DEVICE_ID};
 use super::dynamic_channels::{display_control_client, geometry_sink, input_sink};
 use super::egfx::{LatestResizeReceiver, RdpEgfxBridge};
 use super::file_transfer::{
-    build_file_descriptors, collect_upload_files, create_session_download_dir,
-    read_upload_file_chunk, DownloadProgress, FileTransferState,
+    build_file_descriptors, collect_upload_files, read_upload_file_chunk, session_download_dir,
+    DownloadProgress, FileTransferState,
 };
 use super::frame::{
     build_frame_message, build_region_frame_message_owned, FramePacer, QueuedFrame,
@@ -41,7 +49,311 @@ use super::types::{
 };
 use super::{RdpSessionCommand, RDP_CONNECT_TIMEOUT};
 
-type RdpFramed = MovableTokioFramed<ironrdp_tls::TlsStream<TcpStream>>;
+type RdpTlsStream = tokio_rustls::client::TlsStream<TcpStream>;
+type RdpFramed = MovableTokioFramed<RdpTlsStream>;
+
+/// 随宿主结构体析构自动取消后台任务（如自动粘贴延时按键任务）。
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// 构造 RDP TLS 指纹在本地 Vault 中的唯一键。
+pub(super) fn rdp_tls_pin_key(host: &str, port: u16) -> String {
+    format!("rdp-tls:{}:{}", host.trim().to_ascii_lowercase(), port)
+}
+
+/// 计算叶子证书 DER 的 SHA-256 小写十六进制指纹。
+pub(super) fn cert_sha256_hex(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    let mut out = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{byte:02x}");
+    }
+    out
+}
+
+fn fingerprint_summary(hex: &str) -> String {
+    let trimmed = hex.trim();
+    if trimmed.len() <= 20 {
+        trimmed.to_string()
+    } else {
+        format!("{}…{}", &trimmed[..12], &trimmed[trimmed.len() - 8..])
+    }
+}
+
+/// 校验服务端自签名/非系统 CA 证书的 SHA-256 指纹（TOFU 钉扎）。
+pub(super) fn verify_tofu_fingerprint(
+    endpoint_key: &str,
+    cert_der: &[u8],
+) -> Result<(), rustls::Error> {
+    let current = cert_sha256_hex(cert_der);
+    match get_ssh_host_key(endpoint_key) {
+        Ok(pinned) => {
+            if pinned.trim().eq_ignore_ascii_case(&current) {
+                Ok(())
+            } else {
+                Err(rustls::Error::General(format!(
+                    "RDP TLS 证书指纹变更，疑似中间人攻击（{}）：已钉扎指纹={}，当前指纹={}；如确认服务器重装或更换证书，请在主机安全设置中重置指纹",
+                    endpoint_key,
+                    fingerprint_summary(&pinned),
+                    fingerprint_summary(&current)
+                )))
+            }
+        }
+        Err(SecretError::Missing) => {
+            store_ssh_host_key(endpoint_key, &current).map_err(|e| {
+                rustls::Error::General(format!(
+                    "无法保存 RDP TLS 证书指纹（{}）: {e}",
+                    endpoint_key
+                ))
+            })?;
+            Ok(())
+        }
+        Err(SecretError::Locked) => Err(rustls::Error::General(
+            "本地加密 Vault 未解锁，无法校验 RDP TLS 证书指纹，请先解锁后重试".to_string(),
+        )),
+        Err(SecretError::Backend(msg)) => Err(rustls::Error::General(format!(
+            "读取已钉扎 RDP TLS 证书指纹失败（{}）: {msg}",
+            endpoint_key
+        ))),
+    }
+}
+
+/// 自定义 RDP TLS 证书校验器：
+/// 1. 优先尝试系统根证书 WebPKI 校验；
+/// 2. 自签名/私有 CA 证书走基于 Vault 的 SHA-256 指纹 TOFU 钉扎；
+/// 3. 严格通过 `aws_lc_rs::default_provider().signature_verification_algorithms` 执行
+///    TLS 1.2 / TLS 1.3 握手签名验证，杜绝被动伪造证书 MITM。
+pub(super) struct RdpTlsCertVerifier {
+    endpoint_key: String,
+    webpki_verifier: Option<Arc<dyn ServerCertVerifier>>,
+    provider: Arc<rustls::crypto::CryptoProvider>,
+}
+
+impl std::fmt::Debug for RdpTlsCertVerifier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RdpTlsCertVerifier")
+            .field("endpoint_key", &self.endpoint_key)
+            .field("has_webpki", &self.webpki_verifier.is_some())
+            .finish()
+    }
+}
+
+impl RdpTlsCertVerifier {
+    fn new(endpoint_key: String, provider: Arc<rustls::crypto::CryptoProvider>) -> Self {
+        let webpki_verifier = build_system_webpki_verifier(&provider);
+        Self {
+            endpoint_key,
+            webpki_verifier,
+            provider,
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn new_tofu_only(
+        endpoint_key: String,
+        provider: Arc<rustls::crypto::CryptoProvider>,
+    ) -> Self {
+        Self {
+            endpoint_key,
+            webpki_verifier: None,
+            provider,
+        }
+    }
+}
+
+fn build_system_webpki_verifier(
+    provider: &Arc<rustls::crypto::CryptoProvider>,
+) -> Option<Arc<dyn ServerCertVerifier>> {
+    let mut roots = RootCertStore::empty();
+    let native = rustls_native_certs::load_native_certs();
+    for cert in native.certs {
+        let _ = roots.add(cert);
+    }
+    if roots.is_empty() {
+        return None;
+    }
+    rustls::client::WebPkiServerVerifier::builder_with_provider(Arc::new(roots), provider.clone())
+        .build()
+        .ok()
+        .map(|v| v as Arc<dyn ServerCertVerifier>)
+}
+
+impl ServerCertVerifier for RdpTlsCertVerifier {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &TlsServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        if let Some(verifier) = &self.webpki_verifier {
+            if let Ok(verified) = verifier.verify_server_cert(
+                end_entity,
+                intermediates,
+                server_name,
+                ocsp_response,
+                now,
+            ) {
+                return Ok(verified);
+            }
+        }
+        verify_tofu_fingerprint(&self.endpoint_key, end_entity.as_ref())?;
+        Ok(ServerCertVerified::assertion())
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls12_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature(
+            message,
+            cert,
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.provider
+            .signature_verification_algorithms
+            .supported_schemes()
+    }
+}
+
+/// 解析 DER TLV 元素，返回 `(tag, value, remaining)`。
+fn read_der_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first_len, rest) = rest.split_first()?;
+    let (len, rest) = if first_len & 0x80 == 0 {
+        (usize::from(first_len), rest)
+    } else {
+        let count = usize::from(first_len & 0x7F);
+        if count == 0 || count > std::mem::size_of::<usize>() {
+            return None;
+        }
+        let len_bytes = rest.get(..count)?;
+        let mut len = 0usize;
+        for &b in len_bytes {
+            len = len.checked_mul(256)?.checked_add(usize::from(b))?;
+        }
+        (len, &rest[count..])
+    };
+    let value = rest.get(..len)?;
+    Some((tag, value, &rest[len..]))
+}
+
+/// 从 X.509 DER 证书中提取 `SubjectPublicKeyInfo.subjectPublicKey` 原始字节（与 `ironrdp_tls::extract_tls_server_public_key` 等价）。
+pub(super) fn extract_subject_public_key_bytes(cert_der: &[u8]) -> Option<Vec<u8>> {
+    // Certificate ::= SEQUENCE { tbsCertificate, signatureAlgorithm, signatureValue }
+    let (cert_tag, cert_body, _) = read_der_tlv(cert_der)?;
+    if cert_tag != 0x30 {
+        return None;
+    }
+    // TBSCertificate ::= SEQUENCE { [0] version?, serialNumber, signature, issuer, validity, subject, subjectPublicKeyInfo, ... }
+    let (tbs_tag, mut tbs, _) = read_der_tlv(cert_body)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    let (tag, _, rest) = read_der_tlv(tbs)?;
+    tbs = if tag == 0xA0 { rest } else { tbs };
+    // 跳过 serialNumber, signature, issuer, validity, subject 共 5 个字段
+    for _ in 0..5 {
+        let (_, _, rest) = read_der_tlv(tbs)?;
+        tbs = rest;
+    }
+    // SubjectPublicKeyInfo ::= SEQUENCE { algorithm, subjectPublicKey BIT STRING }
+    let (spki_tag, spki_body, _) = read_der_tlv(tbs)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    let (_, _, after_alg) = read_der_tlv(spki_body)?;
+    let (bit_tag, bit_value, _) = read_der_tlv(after_alg)?;
+    if bit_tag != 0x03 {
+        return None;
+    }
+    let (&unused_bits, key_bytes) = bit_value.split_first()?;
+    if unused_bits != 0 {
+        return None;
+    }
+    Some(key_bytes.to_vec())
+}
+
+fn parse_tls_server_name(host: &str) -> Result<TlsServerName<'static>, String> {
+    let trimmed = host.trim();
+    if let Ok(ip) = trimmed.parse::<IpAddr>() {
+        return Ok(TlsServerName::IpAddress(ip.into()));
+    }
+    TlsServerName::try_from(trimmed.to_string())
+        .map_err(|e| format!("RDP TLS 主机名非法 {trimmed:?}: {e}"))
+}
+
+/// 使用 `tokio-rustls` 自建连接器升级 RDP TLS（绝不启用 `KeyLogFile`，严格执行握手签名验证与 TOFU 指纹钉扎）。
+async fn upgrade_rdp_tls<S>(
+    stream: S,
+    host: &str,
+    port: u16,
+) -> Result<(tokio_rustls::client::TlsStream<S>, Vec<u8>), String>
+where
+    S: Unpin + AsyncRead + AsyncWrite,
+{
+    ops_core::tls::install_default_crypto_provider();
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let endpoint_key = rdp_tls_pin_key(host, port);
+    let verifier = Arc::new(RdpTlsCertVerifier::new(endpoint_key, provider.clone()));
+    let mut config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("初始化 RDP TLS 协议版本失败: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier)
+        .with_no_client_auth();
+    // CredSSP 规范明确禁止 TLS session resumption，且绝不配置 KeyLogFile。
+    config.resumption = rustls::client::Resumption::disabled();
+
+    let server_name = parse_tls_server_name(host)?;
+    let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut tls_stream = connector
+        .connect(server_name, stream)
+        .await
+        .map_err(|e| format!("RDP TLS 握手失败: {e}"))?;
+    tls_stream
+        .flush()
+        .await
+        .map_err(|e| format!("刷新 RDP TLS 流失败: {e}"))?;
+    let leaf_der = tls_stream
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or_else(|| "RDP TLS 服务端未提供证书".to_string())?
+        .as_ref()
+        .to_vec();
+    let server_public_key = extract_subject_public_key_bytes(&leaf_der)
+        .ok_or_else(|| "RDP TLS 证书缺少 server public key".to_string())?;
+    Ok((tls_stream, server_public_key))
+}
 const RDP_FRAME_INTERVAL: Duration = Duration::from_millis(16);
 /// Input events encoded into one write at most.
 const MAX_INPUT_BATCH: usize = 256;
@@ -55,11 +367,16 @@ struct ConnectedRdpSession {
     input: InputDatabase,
     clipboard: Option<ClipboardBridge>,
     command_tx: mpsc::UnboundedSender<RdpSessionCommand>,
-    encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    egfx_encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    rdpevor_encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
     bitmap_rx: Vec<mpsc::Receiver<RdpBitmapFrame>>,
     status_rx: Vec<mpsc::Receiver<RdpStatusDetail>>,
     resize_rx: Vec<LatestResizeReceiver>,
-    h264: Option<H264Pipeline>,
+    /// EGFX 与 RDPEVOR 使用各自独立的 H.264 解码器实例，防止 SPS/PPS 与参考帧交叉污染。
+    egfx_h264: Option<H264Pipeline>,
+    rdpevor_h264: Option<H264Pipeline>,
+    /// 自动粘贴异步任务句柄，随会话析构或重新触发自动终止。
+    auto_paste_task: Option<AbortOnDrop>,
     /// per-phase connect timings for the diagnostics log
     connect_timings: String,
     width: u16,
@@ -69,7 +386,8 @@ struct ConnectedRdpSession {
 
 struct ConnectorBundle {
     connector: ClientConnector,
-    encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    egfx_encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
+    rdpevor_encoded_video_rx: Vec<mpsc::Receiver<RdpEncodedVideoFrame>>,
     bitmap_rx: Vec<mpsc::Receiver<RdpBitmapFrame>>,
     status_rx: Vec<mpsc::Receiver<RdpStatusDetail>>,
     resize_rx: Vec<LatestResizeReceiver>,
@@ -351,16 +669,14 @@ async fn connect_rdp_session(
         .map_err(|e| format!("获取本地 RDP 地址失败: {e}"))?;
     let config = build_ironrdp_config(options, credentials)?;
     let clipboard = options.enable_clipboard.then(ClipboardBridge::new);
-    let file_transfer = if options.enable_clipboard {
-        let download_dir = create_session_download_dir(&options.session_id)?;
-        Some(FileTransferState::new(download_dir))
-    } else {
-        None
-    };
+    let file_transfer = options
+        .enable_clipboard
+        .then(|| FileTransferState::new(session_download_dir(&options.session_id)));
     let mut framed = TokioFramed::new(tcp);
     let ConnectorBundle {
         mut connector,
-        encoded_video_rx,
+        egfx_encoded_video_rx,
+        rdpevor_encoded_video_rx,
         bitmap_rx,
         status_rx,
         resize_rx,
@@ -375,18 +691,14 @@ async fn connect_rdp_session(
 
     let negotiate_ms = phase_started.elapsed().as_millis();
     let stream = framed.into_inner_no_leftover();
-    let (tls_stream, tls_cert) = tokio::time::timeout(
+    let (tls_stream, server_public_key) = tokio::time::timeout(
         RDP_CONNECT_TIMEOUT,
-        ironrdp_tls::upgrade(stream, &options.host),
+        upgrade_rdp_tls(stream, &options.host, options.port),
     )
     .await
-    .map_err(|_| "RDP TLS 握手超时".to_string())?
-    .map_err(|e| format!("RDP TLS 握手失败: {e}"))?;
+    .map_err(|_| "RDP TLS 握手超时".to_string())??;
 
     let tls_ms = phase_started.elapsed().as_millis();
-    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&tls_cert)
-        .ok_or_else(|| "RDP TLS 证书缺少 server public key".to_string())?
-        .to_vec();
     let upgraded = ironrdp_tokio::mark_as_upgraded(should_upgrade, &mut connector);
     let mut framed = MovableTokioFramed::new(tls_stream);
     let mut network_client = ReqwestNetworkClient::new();
@@ -426,11 +738,14 @@ async fn connect_rdp_session(
         image,
         input: InputDatabase::new(),
         clipboard,
-        encoded_video_rx,
+        egfx_encoded_video_rx,
+        rdpevor_encoded_video_rx,
         bitmap_rx,
         status_rx,
         resize_rx,
-        h264: None,
+        egfx_h264: None,
+        rdpevor_h264: None,
+        auto_paste_task: None,
         connect_timings,
         width,
         height,
@@ -456,7 +771,7 @@ pub(super) fn h264_direct_encoded_video_receiver_count_for_tests(
     options: &RdpConnectionOptions,
 ) -> Result<usize, String> {
     build_client_connector_with_clipboard(config, client_addr, options, None)
-        .map(|bundle| bundle.encoded_video_rx.len())
+        .map(|bundle| bundle.egfx_encoded_video_rx.len() + bundle.rdpevor_encoded_video_rx.len())
 }
 
 fn build_client_connector_with_clipboard(
@@ -466,7 +781,8 @@ fn build_client_connector_with_clipboard(
     clipboard: Option<ClipboardBridge>,
 ) -> Result<ConnectorBundle, String> {
     let mut connector = ClientConnector::new(config, client_addr);
-    let mut encoded_video_rx = Vec::new();
+    let mut egfx_encoded_video_rx = Vec::new();
+    let mut rdpevor_encoded_video_rx = Vec::new();
     let mut bitmap_rx = Vec::new();
     let mut status_rx = Vec::new();
     let mut resize_rx = Vec::new();
@@ -502,15 +818,16 @@ fn build_client_connector_with_clipboard(
                 .with_listener(geometry_sink(options.session_id.clone()))
                 .with_listener(input_sink(options.session_id.clone())),
         );
-        encoded_video_rx.push(egfx_receiver);
-        encoded_video_rx.push(rdpevor_receiver);
+        egfx_encoded_video_rx.push(egfx_receiver);
+        rdpevor_encoded_video_rx.push(rdpevor_receiver);
         bitmap_rx.push(egfx_bitmap_rx);
         status_rx.push(egfx_status_rx);
         resize_rx.push(egfx_resize_rx);
     }
     Ok(ConnectorBundle {
         connector,
-        encoded_video_rx,
+        egfx_encoded_video_rx,
+        rdpevor_encoded_video_rx,
         bitmap_rx,
         status_rx,
         resize_rx,
@@ -643,7 +960,10 @@ fn apply_egfx_resizes(session: &mut ConnectedRdpSession, frame_pacer: &mut Frame
                 session.height = h;
                 session.image = DecodedImage::new(PixelFormat::RgbA32, w, h);
                 frame_pacer.reset();
-                if let Some(h264) = session.h264.as_ref() {
+                if let Some(h264) = session.egfx_h264.as_ref() {
+                    h264.reset();
+                }
+                if let Some(h264) = session.rdpevor_h264.as_ref() {
                     h264.reset();
                 }
             }
@@ -730,28 +1050,45 @@ fn forward_encoded_video_frames(
     session: &mut ConnectedRdpSession,
     metrics: &mut RdpMetrics,
 ) -> Result<(), String> {
-    if session.encoded_video_rx.is_empty() {
+    forward_video_stream(
+        frame_channel,
+        &mut session.egfx_encoded_video_rx,
+        &mut session.egfx_h264,
+        metrics,
+    )?;
+    forward_video_stream(
+        frame_channel,
+        &mut session.rdpevor_encoded_video_rx,
+        &mut session.rdpevor_h264,
+        metrics,
+    )
+}
+
+fn forward_video_stream(
+    frame_channel: &super::FrameChannel,
+    receivers: &mut [mpsc::Receiver<RdpEncodedVideoFrame>],
+    pipeline_slot: &mut Option<H264Pipeline>,
+    metrics: &mut RdpMetrics,
+) -> Result<(), String> {
+    if receivers.is_empty() {
         return Ok(());
     }
 
     let mut frames = Vec::new();
-    for encoded_video_rx in &mut session.encoded_video_rx {
+    for encoded_video_rx in receivers {
         while let Ok(frame) = encoded_video_rx.try_recv() {
             frames.push(frame);
         }
     }
 
-    // Decoding runs on its own thread (see `H264Pipeline`): every sample is submitted in order, the thread sends
-    // only what changed, and its counters feed the metrics below.
+    // 每条视频流（EGFX / RDPEVOR）使用各自独立的解码线程与参考帧状态，防止流间交叉污染。
     if frames.is_empty() {
-        return match session.h264.as_ref() {
+        return match pipeline_slot.as_ref() {
             Some(pipeline) => sync_h264_metrics(pipeline, metrics),
             None => Ok(()),
         };
     }
-    let pipeline = session
-        .h264
-        .get_or_insert_with(|| H264Pipeline::spawn(frame_channel.clone()));
+    let pipeline = pipeline_slot.get_or_insert_with(|| H264Pipeline::spawn(frame_channel.clone()));
     for frame in frames {
         pipeline.submit(frame)?;
     }
@@ -805,83 +1142,144 @@ async fn flush_clipboard_actions(
     };
 
     for action in actions {
-        let messages = {
-            let cliprdr = session
-                .active_stage
-                .get_svc_processor_mut::<CliprdrClient>()
-                .ok_or_else(|| "RDP 剪贴板通道不可用".to_string())?;
-            match action {
-                ClipboardAction::AdvertiseText(enabled) => cliprdr
-                    .initiate_copy(&text_clipboard_formats(enabled))
-                    .map_err(|e| format!("生成 RDP 剪贴板格式列表失败: {e}"))?,
-                ClipboardAction::RequestRemoteText(format) => cliprdr
-                    .initiate_paste(format)
-                    .map_err(|e| format!("生成 RDP 剪贴板粘贴请求失败: {e}"))?,
-                ClipboardAction::SendTextResponse(response) => cliprdr
-                    .submit_format_data(response)
-                    .map_err(|e| format!("生成 RDP 剪贴板文本响应失败: {e}"))?,
-                ClipboardAction::InitiateFileCopy(descriptors) => cliprdr
-                    .initiate_file_copy(descriptors)
-                    .map_err(|e| format!("生成 RDP 文件剪贴板格式列表失败: {e}"))?,
-                ClipboardAction::ServeFileContentsRequest(request) => {
-                    let upload_files = session
-                        .file_transfer
-                        .as_ref()
-                        .map(|ft| ft.upload_files.as_slice())
-                        .unwrap_or(&[]);
-                    let response = read_upload_file_chunk(&request, upload_files);
-                    cliprdr
-                        .submit_file_contents(response)
-                        .map_err(|e| format!("生成 RDP 文件内容响应失败: {e}"))?
+        // 先在 blocking 线程完成系统剪贴板 I/O，避免阻塞协议主循环。
+        let messages = match action {
+            ClipboardAction::RequestInitialFormatList => {
+                let text = tokio::task::spawn_blocking(super::clipboard::read_clipboard_text)
+                    .await
+                    .ok()
+                    .flatten();
+                let enabled = text.is_some();
+                if let Some(clipboard) = session.clipboard.as_ref() {
+                    clipboard.set_last_local_text(text);
+                    clipboard.note_format_list_sent(FormatListKind::Text);
                 }
-                ClipboardAction::RequestRemoteFileList(format) => cliprdr
-                    .initiate_paste(format)
-                    .map_err(|e| format!("生成 RDP 远程文件列表请求失败: {e}"))?,
-                ClipboardAction::StartFileDownload {
-                    files,
-                    clip_data_id,
-                } => {
-                    if let Some(ft) = session.file_transfer.as_mut() {
-                        ft.download_progress = Some(DownloadProgress::new(files, clip_data_id));
-                        if let Some(dp) = ft.download_progress.as_mut() {
-                            let nsid = &mut ft.next_stream_id;
-                            if let Some(req) = dp.build_size_request(nsid) {
-                                cliprdr
-                                    .request_file_contents(req)
-                                    .map_err(|e| format!("生成 RDP 文件下载请求失败: {e}"))?
+                let cliprdr = session
+                    .active_stage
+                    .get_svc_processor_mut::<CliprdrClient>()
+                    .ok_or_else(|| "RDP 剪贴板通道不可用".to_string())?;
+                cliprdr
+                    .initiate_copy(&text_clipboard_formats(enabled))
+                    .map_err(|e| format!("生成 RDP 剪贴板格式列表失败: {e}"))?
+            }
+            ClipboardAction::ServeLocalTextRequest(request) => {
+                let response =
+                    tokio::task::spawn_blocking(move || build_local_text_response(request))
+                        .await
+                        .unwrap_or_else(|_| {
+                            ironrdp::cliprdr::pdu::OwnedFormatDataResponse::new_error()
+                        });
+                let cliprdr = session
+                    .active_stage
+                    .get_svc_processor_mut::<CliprdrClient>()
+                    .ok_or_else(|| "RDP 剪贴板通道不可用".to_string())?;
+                cliprdr
+                    .submit_format_data(response)
+                    .map_err(|e| format!("生成 RDP 剪贴板文本响应失败: {e}"))?
+            }
+            ClipboardAction::WriteRemoteText(text) => {
+                let to_write = text.clone();
+                let wrote = tokio::task::spawn_blocking(move || write_clipboard_text(&to_write))
+                    .await
+                    .is_ok_and(|res| res.is_ok());
+                if wrote {
+                    if let Some(clipboard) = session.clipboard.as_ref() {
+                        clipboard.set_last_local_text(Some(text));
+                    }
+                }
+                continue;
+            }
+            other => {
+                let clipboard_ref = session.clipboard.clone();
+                let cliprdr = session
+                    .active_stage
+                    .get_svc_processor_mut::<CliprdrClient>()
+                    .ok_or_else(|| "RDP 剪贴板通道不可用".to_string())?;
+                match other {
+                    ClipboardAction::AdvertiseText(enabled) => {
+                        if let Some(cb) = clipboard_ref.as_ref() {
+                            cb.note_format_list_sent(FormatListKind::Text);
+                        }
+                        cliprdr
+                            .initiate_copy(&text_clipboard_formats(enabled))
+                            .map_err(|e| format!("生成 RDP 剪贴板格式列表失败: {e}"))?
+                    }
+                    ClipboardAction::RequestRemoteText(format) => cliprdr
+                        .initiate_paste(format)
+                        .map_err(|e| format!("生成 RDP 剪贴板粘贴请求失败: {e}"))?,
+                    ClipboardAction::InitiateFileCopy(descriptors) => {
+                        if let Some(cb) = clipboard_ref.as_ref() {
+                            cb.note_format_list_sent(FormatListKind::File);
+                        }
+                        cliprdr
+                            .initiate_file_copy(descriptors)
+                            .map_err(|e| format!("生成 RDP 文件剪贴板格式列表失败: {e}"))?
+                    }
+                    ClipboardAction::ServeFileContentsRequest(request) => {
+                        let upload_files = session
+                            .file_transfer
+                            .as_ref()
+                            .map(|ft| ft.upload_files.as_slice())
+                            .unwrap_or(&[]);
+                        let response = read_upload_file_chunk(&request, upload_files);
+                        cliprdr
+                            .submit_file_contents(response)
+                            .map_err(|e| format!("生成 RDP 文件内容响应失败: {e}"))?
+                    }
+                    ClipboardAction::RequestRemoteFileList(format) => cliprdr
+                        .initiate_paste(format)
+                        .map_err(|e| format!("生成 RDP 远程文件列表请求失败: {e}"))?,
+                    ClipboardAction::StartFileDownload {
+                        files,
+                        clip_data_id,
+                    } => {
+                        if let Some(ft) = session.file_transfer.as_mut() {
+                            ft.download_progress = Some(DownloadProgress::new(files, clip_data_id));
+                            if let Some(dp) = ft.download_progress.as_mut() {
+                                let nsid = &mut ft.next_stream_id;
+                                if let Some(req) = dp.build_size_request(nsid) {
+                                    cliprdr
+                                        .request_file_contents(req)
+                                        .map_err(|e| format!("生成 RDP 文件下载请求失败: {e}"))?
+                                } else {
+                                    Vec::new().into()
+                                }
                             } else {
                                 Vec::new().into()
                             }
                         } else {
                             Vec::new().into()
                         }
-                    } else {
-                        Vec::new().into()
                     }
-                }
-                ClipboardAction::ProcessFileContentsResponse(response) => {
-                    let Some(ft) = session.file_transfer.as_mut() else {
-                        continue;
-                    };
-                    let Some(dp) = ft.download_progress.as_mut() else {
-                        continue;
-                    };
-                    let ddir = ft.download_dir.clone();
-                    let nsid = &mut ft.next_stream_id;
-                    match dp.handle_response(&response, &ddir, nsid) {
-                        Ok(Some(req)) => cliprdr
-                            .request_file_contents(req)
-                            .map_err(|e| format!("生成 RDP 文件下载续传请求失败: {e}"))?,
-                        Ok(None) => {
-                            emit_download_complete(app, session_id, ft);
-                            Vec::new().into()
-                        }
-                        Err(e) => {
-                            eprintln!("[RDP][backend][{session_id}] file_download_error error={e}");
-                            emit_download_complete(app, session_id, ft);
-                            return Err(e);
+                    ClipboardAction::ProcessFileContentsResponse(response) => {
+                        let Some(ft) = session.file_transfer.as_mut() else {
+                            continue;
+                        };
+                        let Some(dp) = ft.download_progress.as_mut() else {
+                            continue;
+                        };
+                        let ddir = ft.download_dir.clone();
+                        let nsid = &mut ft.next_stream_id;
+                        match dp.handle_response(&response, &ddir, nsid) {
+                            Ok(Some(req)) => cliprdr
+                                .request_file_contents(req)
+                                .map_err(|e| format!("生成 RDP 文件下载续传请求失败: {e}"))?,
+                            Ok(None) => {
+                                emit_download_complete(app, session_id, ft);
+                                Vec::new().into()
+                            }
+                            Err(e) => {
+                                eprintln!(
+                                    "[RDP][backend][{session_id}] file_download_error error={e}"
+                                );
+                                emit_download_complete(app, session_id, ft);
+                                return Err(e);
+                            }
                         }
                     }
+                    ClipboardAction::RequestInitialFormatList
+                    | ClipboardAction::ServeLocalTextRequest(_)
+                    | ClipboardAction::WriteRemoteText(_) => unreachable!(),
                 }
             }
         };
@@ -951,11 +1349,11 @@ async fn flush_clipboard_timeouts(session: &mut ConnectedRdpSession) -> Result<(
 /// 下载完成时发送事件到前端
 /// 检查是否可以触发自动粘贴：远程已确认 FormatList + 有待粘贴位置
 async fn try_trigger_auto_paste(session: &mut ConnectedRdpSession) -> Result<(), String> {
-    // 检查条件：format list accepted + 有 position
+    // 检查条件：文件格式列表已获远端确认 + 有待粘贴位置
     let accepted = session
         .clipboard
         .as_ref()
-        .is_some_and(|cb| cb.take_format_list_accepted());
+        .is_some_and(|cb| cb.take_file_format_list_accepted());
 
     let position = session
         .file_transfer
@@ -972,9 +1370,9 @@ async fn try_trigger_auto_paste(session: &mut ConnectedRdpSession) -> Result<(),
         ft.auto_paste_position = None;
     }
 
-    // 通过 command channel 排定时输入事件：先点击定位，再 Ctrl+V
+    // 通过 command channel 排定时输入事件，并纳入 AbortOnDrop 防止会话结束后悬空发送。
     let tx = session.command_tx.clone();
-    tokio::spawn(async move {
+    session.auto_paste_task = Some(AbortOnDrop(tokio::spawn(async move {
         // 移动到释放位置
         let _ = tx.send(RdpSessionCommand::Input(
             super::types::RdpInputEvent::MouseMove { x: pos.0, y: pos.1 },
@@ -1032,7 +1430,7 @@ async fn try_trigger_auto_paste(session: &mut ConnectedRdpSession) -> Result<(),
                 down: false,
             },
         ));
-    });
+    })));
 
     Ok(())
 }

@@ -1,11 +1,13 @@
 //! One live VNC session: connect (optionally through the host's proxy), then run the RFB reader in its own task and
 //! translate UI commands into RFB messages. The UI talks to it with two channels.
 
+use std::collections::VecDeque;
 use std::time::Duration;
 
 use tokio::io::WriteHalf;
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
+use zeroize::Zeroize;
 
 use crate::client::{
     ard_fetch_pasteboard_message, ard_key_message, connect, cut_text_message,
@@ -102,6 +104,10 @@ impl Drop for VncSession {
 const VNC_EVENT_CHANNEL_CAPACITY: usize = 64;
 const VNC_READER_CHANNEL_CAPACITY: usize = 64;
 const CLOSED_EVENT_SEND_TIMEOUT: Duration = Duration::from_secs(5);
+/// 单次 `TypeText` 允许的最大字符数，防超大文本长时间占用按键队列。
+pub(crate) const MAX_TYPE_TEXT_CHARS: usize = 4096;
+const MAX_PENDING_TYPE_EVENTS: usize = MAX_TYPE_TEXT_CHARS * 4;
+const TYPE_TEXT_KEY_INTERVAL: Duration = Duration::from_millis(6);
 
 pub(crate) async fn send_closed_event(
     event_tx: &flume::Sender<VncEvent>,
@@ -180,6 +186,15 @@ struct KeyEncoder {
     clock: tokio::time::Instant,
 }
 
+impl Drop for KeyEncoder {
+    fn drop(&mut self) {
+        // 析构时清零内存中的 ARD AES-128 会话密钥。
+        if let Some(key) = &mut self.ard_key {
+            key.zeroize();
+        }
+    }
+}
+
 impl KeyEncoder {
     fn new(ard_key: Option<[u8; 16]>) -> Self {
         Self {
@@ -228,7 +243,7 @@ impl ClipboardState {
             }
         }
         if self.extended && (self.server_caps & CLIP_FORMAT_UTF8) != 0 {
-            let need_bytes = (text.len() + 1) as u32;
+            let need_bytes = u32::try_from(text.len().saturating_add(1)).unwrap_or(u32::MAX);
             if self.server_utf8_max > 0
                 && need_bytes <= self.server_utf8_max
                 && (self.server_caps & CLIP_ACTION_PROVIDE) != 0
@@ -504,6 +519,10 @@ async fn run(
     let mut clip = ClipboardState::new(apple, apple_pasteboard);
     let mut clipboard_settle_until: Option<tokio::time::Instant> = None;
     let mut clipboard_waiting_request = false;
+    // TypeText 待发按键队列：由顶层 select 的 6ms 定时器驱动，保证发键期间 read_rx 与 Disconnect 正常响应。
+    let mut pending_type_keys: VecDeque<(u32, bool)> = VecDeque::new();
+    let mut type_interval = tokio::time::interval(TYPE_TEXT_KEY_INTERVAL);
+    type_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let result = loop {
         tokio::select! {
             msg = read_rx.recv() => {
@@ -511,6 +530,13 @@ async fn run(
                     Ok((true, _)) => {}
                     Ok((false, _)) => break Ok(()),
                     Err(e) => break Err(e),
+                }
+            },
+            _ = type_interval.tick(), if !pending_type_keys.is_empty() => {
+                if let Some((sym, down)) = pending_type_keys.pop_front() {
+                    if let Err(e) = writer.send_raw(&key_encoder.encode(sym, down)).await {
+                        break Err(e.to_string());
+                    }
                 }
             },
             Some(()) = want_rx.recv() => {
@@ -668,18 +694,14 @@ async fn run(
                             }
                         }
                         VncCommand::TypeText(text) if !view_only => {
-                            for sym in keys::keysyms_for_text(text) {
-                                if let Err(e) = writer.send_raw(&key_encoder.encode(sym, true)).await
+                            let limited = limit_type_text(text);
+                            for sym in keys::keysyms_for_text(limited) {
+                                if pending_type_keys.len().saturating_add(2) > MAX_PENDING_TYPE_EVENTS
                                 {
-                                    return Err(e.to_string());
+                                    break;
                                 }
-                                tokio::time::sleep(Duration::from_millis(6)).await;
-                                if let Err(e) =
-                                    writer.send_raw(&key_encoder.encode(sym, false)).await
-                                {
-                                    return Err(e.to_string());
-                                }
-                                tokio::time::sleep(Duration::from_millis(6)).await;
+                                pending_type_keys.push_back((sym, true));
+                                pending_type_keys.push_back((sym, false));
                             }
                         }
                         _ => {}
@@ -693,6 +715,14 @@ async fn run(
         }
     };
     result
+}
+
+/// 将单次 `TypeText` 输入安全截断至 `MAX_TYPE_TEXT_CHARS` 个字符（按字符边界）。
+pub(crate) fn limit_type_text(text: &str) -> &str {
+    match text.char_indices().nth(MAX_TYPE_TEXT_CHARS) {
+        Some((byte_idx, _)) => &text[..byte_idx],
+        None => text,
+    }
 }
 
 /// 按默认标准 RFB 模式序列化一批 UI 命令（供现有单元测试调用）。

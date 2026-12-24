@@ -238,9 +238,7 @@ pub(super) fn dispatch(
                 Status::Failed
             };
             let detail = detail_of(&tool, &outcome);
-            let _ = cx.update(|cx| {
-                activity_run.update(cx, |a, cx| a.finish(&id_run, status, detail, cx))
-            });
+            cx.update(|cx| activity_run.update(cx, |a, cx| a.finish(&id_run, status, detail, cx)));
             let _ = outcome_tx.send(outcome);
         })
         .detach();

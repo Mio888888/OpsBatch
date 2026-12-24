@@ -782,7 +782,7 @@ fn dispatch(call: BridgeCall, cx: &mut App) {
                     } else {
                         Status::Done
                     };
-                    let _ = cx.update(|cx| {
+                    cx.update(|cx| {
                         activity_exec.update(cx, |a, cx| {
                             a.finish(
                                 &id_exec,
@@ -833,7 +833,7 @@ pub(super) fn record_audit(
     assessment: ops_ai::client::AiActionAssessment,
 ) {
     let event = event.to_string();
-    let _ = ops_core::rt::spawn_blocking(move || {
+    drop(ops_core::rt::spawn_blocking(move || {
         let _ = ops_ai::client::ai_record_action_event(
             &core.db,
             ops_ai::client::AiActionAuditEvent {
@@ -846,7 +846,7 @@ pub(super) fn record_audit(
                 assessment,
             },
         );
-    });
+    }));
 }
 
 /// 等待审批决策，并联动调用方断连 (`cancel_rx`) 与最大等待超时 (`APPROVAL_TIMEOUT`)。

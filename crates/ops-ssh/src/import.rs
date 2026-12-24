@@ -326,19 +326,63 @@ pub fn import_hosts_csv_with_registry(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| e.to_string())?;
 
-    let old_host_endpoints: Vec<(String, String, i32)> = if mode == "overwrite" {
+    let old_host_scopes: Vec<(String, String)> = if mode == "overwrite" {
         let mut stmt = tx
-            .prepare("SELECT id, ip, port FROM hosts")
+            .prepare("SELECT id, ip, port, COALESCE(jump_chain, '[]') FROM hosts")
             .map_err(|e| e.to_string())?;
         let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i32>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })
             .map_err(|e| e.to_string())?
             .collect::<Result<Vec<_>, _>>()
             .map_err(|e| e.to_string())?;
         drop(stmt);
+        // 在删库前用内存索引计算旧主机的端点/跳板作用域 HostKey 键名
+        let endpoint_by_id: std::collections::HashMap<&str, (&str, u16)> = rows
+            .iter()
+            .filter_map(|(hid, ip, port, _)| {
+                u16::try_from(*port)
+                    .ok()
+                    .filter(|&p| p > 0)
+                    .map(|p| (hid.as_str(), (ip.as_str(), p)))
+            })
+            .collect();
+        let scopes = rows
+            .iter()
+            .map(|(old_id, old_ip, old_port, jc)| {
+                let port_u16 = (*old_port).clamp(0, u16::MAX as i32) as u16;
+                let chain: Vec<String> = serde_json::from_str(jc).unwrap_or_default();
+                let scope = if chain.is_empty() {
+                    crate::ssh::endpoint_host_key_id(old_ip, port_u16)
+                } else {
+                    let mut jump_eps = Vec::with_capacity(chain.len());
+                    let mut resolved = true;
+                    for jid in &chain {
+                        if let Some(&(jip, jport)) = endpoint_by_id.get(jid.as_str()) {
+                            jump_eps.push((jip.to_string(), jport));
+                        } else {
+                            resolved = false;
+                            break;
+                        }
+                    }
+                    if resolved {
+                        crate::ssh::scoped_host_key_id(&jump_eps, old_ip, port_u16)
+                    } else {
+                        crate::ssh::endpoint_host_key_id(old_ip, port_u16)
+                    }
+                };
+                (old_id.clone(), scope)
+            })
+            .collect();
         tx.execute("DELETE FROM hosts", [])
             .map_err(|e| e.to_string())?;
-        rows
+        scopes
     } else {
         Vec::new()
     };
@@ -359,6 +403,7 @@ pub fn import_hosts_csv_with_registry(
         HashSet::new()
     };
 
+    let mut new_scopes: HashSet<String> = HashSet::new();
     {
         let mut insert_stmt = tx
             .prepare(
@@ -382,7 +427,13 @@ pub fn import_hosts_csv_with_registry(
                 row.group_id,
                 row.remark
             ]) {
-                Ok(_) => result.imported += 1,
+                Ok(_) => {
+                    result.imported += 1;
+                    if mode == "overwrite" {
+                        new_scopes
+                            .insert(crate::ssh::endpoint_host_key_id(&row.ip, row.port as u16));
+                    }
+                }
                 Err(e) => {
                     result.errors.push(format!("line {}: {}", row.line_no, e));
                     result.skipped += 1;
@@ -393,13 +444,14 @@ pub fn import_hosts_csv_with_registry(
 
     tx.commit().map_err(|e| e.to_string())?;
 
-    for (old_id, old_ip, old_port) in old_host_endpoints {
+    for (old_id, old_scope) in old_host_scopes {
         if let Some(reg) = registry {
             reg.remove_connections_for_host(&old_id);
             reg.forget_config(&old_id);
         }
-        let ep_key = crate::ssh::endpoint_host_key_id(&old_ip, old_port as u16);
-        let _ = ops_core::keychain::delete_host_secrets(&old_id, Some(&ep_key));
+        // 仅当旧端点/跳板作用域不再被新导入主机集合引用时才删除 HostKey，防止 TOFU 降级
+        let ep_to_delete = (!new_scopes.contains(&old_scope)).then_some(old_scope.as_str());
+        let _ = ops_core::keychain::delete_host_secrets(&old_id, ep_to_delete);
     }
 
     Ok(result)
@@ -507,5 +559,68 @@ mod tests {
             "\u{FEFF}name,ip,port,auth_type\nweb1,10.3.0.1,2201,password\nweb2,10.3.0.1,2202,key\n";
         let r = import_hosts_csv(&core.db, bom_multi_port.into(), "incremental".into()).unwrap();
         assert_eq!(r.imported, 2, "同 IP 不同端口与 BOM 应成功导入");
+    }
+
+    #[test]
+    fn overwrite_preserves_host_keys_for_retained_endpoints_and_cleans_removed_ones() {
+        let core = ops_core::Core::open_temp("csv-host-key-preserve").unwrap();
+        let kept_ip = "10.99.0.1";
+        let removed_ip = "10.99.0.2";
+        let jump_target_ip = "10.99.0.3";
+        let bastion_id = "bastion-csv-test";
+        let target_id = "target-csv-test";
+
+        {
+            let conn = core.db.pool.get().unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, name, ip, port, auth_type, os, tags, remark, jump_chain) VALUES (?1, 'bastion', ?2, 22, 'password', 'linux', '[]', '', '[]')",
+                params![bastion_id, kept_ip],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, name, ip, port, auth_type, os, tags, remark, jump_chain) VALUES (?1, 'removed', ?2, 22, 'password', 'linux', '[]', '', '[]')",
+                params!["removed-csv-test", removed_ip],
+            )
+            .unwrap();
+            let jc = serde_json::to_string(&[bastion_id]).unwrap();
+            conn.execute(
+                "INSERT INTO hosts (id, name, ip, port, auth_type, os, tags, remark, jump_chain) VALUES (?1, 'inner', ?2, 22, 'password', 'linux', '[]', '', ?3)",
+                params![target_id, jump_target_ip, jc],
+            )
+            .unwrap();
+        }
+
+        let kept_ep = crate::ssh::endpoint_host_key_id(kept_ip, 22);
+        let removed_ep = crate::ssh::endpoint_host_key_id(removed_ip, 22);
+        let scoped_ep = crate::ssh::scoped_host_key_id(&[(kept_ip.into(), 22)], jump_target_ip, 22);
+        ops_core::keychain::store_ssh_host_key(&kept_ep, "SHA256:kept").unwrap();
+        ops_core::keychain::store_ssh_host_key(&removed_ep, "SHA256:removed").unwrap();
+        ops_core::keychain::store_ssh_host_key(&scoped_ep, "SHA256:scoped").unwrap();
+        ops_core::keychain::store_host_password(bastion_id, "old-pass").unwrap();
+
+        let csv = format!(
+            "name,ip,port,auth_type,os,tags,group_id,remark\nbastion-new,{kept_ip},22,password,linux,[],,ok\n"
+        );
+        import_hosts_csv(&core.db, csv, "overwrite".into()).unwrap();
+
+        assert_eq!(
+            ops_core::keychain::get_ssh_host_key(&kept_ep).unwrap(),
+            "SHA256:kept",
+            "被新导入主机集合引用的端点 HostKey 必须保留"
+        );
+        assert!(
+            ops_core::keychain::get_ssh_host_key(&removed_ep).is_err(),
+            "不再被引用的直连端点 HostKey 应被删除"
+        );
+        assert!(
+            ops_core::keychain::get_ssh_host_key(&scoped_ep).is_err(),
+            "不再被引用的跳板作用域 HostKey 应被删除"
+        );
+        assert!(
+            ops_core::keychain::get_host_password(bastion_id).is_err(),
+            "旧主机 ID 的密码凭据应被清理"
+        );
+
+        let _ = ops_core::keychain::delete_ssh_host_key(&kept_ep);
     }
 }

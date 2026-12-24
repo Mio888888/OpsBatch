@@ -64,9 +64,20 @@ pub fn local_authorize_directory(manager: &LocalFsManager, path: &Path) -> Resul
 
 const MAX_SYMLINK_DEPTH: usize = 40;
 
+/// 校验本地传输路径基础安全性：结合 `reject_suspicious_local_path` 与
+/// `canonicalize_existing_or_parent` 防御控制字符、悬空软链环路及路径穿越逃逸。
+pub(crate) fn validate_local_path_safety(path: &str) -> Result<PathBuf, String> {
+    reject_suspicious_local_path(path)?;
+    let raw = Path::new(path);
+    if raw.components().any(|c| matches!(c, Component::ParentDir)) {
+        return Err("path traversal is not allowed".to_string());
+    }
+    canonicalize_existing_or_parent(raw)
+}
+
 /// 逐段解析本地路径（使用 `symlink_metadata` 识别真实/悬空符号链接、限制最多 40 跳防环路，
 /// 并递归展开目标链接后重构标准路径），彻底防止悬空符号链接逃逸授权根目录。
-fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
+pub(crate) fn canonicalize_existing_or_parent(path: &Path) -> Result<PathBuf, String> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
     } else {

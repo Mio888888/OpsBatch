@@ -57,6 +57,7 @@ struct SshSessionHandle {
 }
 
 struct LocalSessionHandle {
+    instance_id: u64,
     sender: mpsc::SyncSender<TerminalCommand>,
     cancel: Arc<AtomicBool>,
     actor_thread: Option<std::thread::JoinHandle<()>>,
@@ -718,11 +719,13 @@ fn spawn_ssh_reader(
 fn spawn_local_reader(
     app_handle: Arc<Ctx>,
     session_id: String,
+    instance_id: u64,
     mut reader: Box<dyn Read + Send>,
+    child: Arc<Mutex<Box<dyn portable_pty::Child + Send + Sync>>>,
     cancel: Arc<AtomicBool>,
 ) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
-        let emitter = create_terminal_output_emitter(app_handle, session_id.clone());
+        let emitter = create_terminal_output_emitter(app_handle.clone(), session_id.clone());
         let (tx, rx) = mpsc::sync_channel::<Option<Vec<u8>>>(LOCAL_READER_CHANNEL_CAPACITY);
 
         let reader_handle = std::thread::spawn(move || {
@@ -801,6 +804,26 @@ fn spawn_local_reader(
         flush_terminal_batch_blocking(&emitter, &mut batch, &mut batch_started_at, true, &cancel);
         emitter.emit_eof_blocking();
         let _ = reader_handle.join();
+        // 按实例代次移除已退出的本地会话句柄
+        app_handle.terminals_mgr.sessions.remove_if(
+            &session_id,
+            |_, handle| matches!(handle, SessionHandle::Local(l) if l.instance_id == instance_id),
+        );
+        // 回收已退出的本地子进程以消除僵尸进程（睡眠时不持锁，避免阻塞并发关闭流程）
+        for attempt in 0..40 {
+            let reaped = if let Ok(mut c) = child.lock() {
+                match c.try_wait() {
+                    Ok(Some(_)) | Err(_) => true,
+                    Ok(None) => false,
+                }
+            } else {
+                true
+            };
+            if reaped || cancel.load(Ordering::Acquire) || attempt == 39 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
     })
 }
 
@@ -1046,6 +1069,7 @@ pub fn terminal_connect_local(
         Ok(reader) => reader,
         Err(e) => {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("初始化本机终端输出失败: {}", e));
         }
     };
@@ -1054,6 +1078,7 @@ pub fn terminal_connect_local(
         Ok(writer) => writer,
         Err(e) => {
             let _ = child.kill();
+            let _ = child.wait();
             return Err(format!("初始化本机终端输入失败: {}", e));
         }
     };
@@ -1061,20 +1086,28 @@ pub fn terminal_connect_local(
     drop(pair.slave);
 
     let session_id = uuid::Uuid::new_v4().to_string();
+    let instance_id = NEXT_SESSION_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
     app.terminals.open(&session_id);
     let cancel = Arc::new(AtomicBool::new(false));
-    let _reader_handle =
-        spawn_local_reader(app.clone(), session_id.clone(), reader, Arc::clone(&cancel));
+    let child = Arc::new(Mutex::new(child));
+    let _reader_handle = spawn_local_reader(
+        app.clone(),
+        session_id.clone(),
+        instance_id,
+        reader,
+        Arc::clone(&child),
+        Arc::clone(&cancel),
+    );
 
     let writer = Arc::new(Mutex::new(writer));
     let master = Arc::new(Mutex::new(pair.master));
 
     let (actor_sender, actor_thread) = spawn_local_actor(writer, Arc::clone(&cancel));
-    let child = Arc::new(Mutex::new(child));
 
     if let Some(old) = manager.sessions.insert(
         session_id.clone(),
         SessionHandle::Local(LocalSessionHandle {
+            instance_id,
             sender: actor_sender,
             cancel,
             actor_thread: Some(actor_thread),
@@ -1146,29 +1179,49 @@ pub async fn terminal_write(
 
     match target {
         WriteTarget::Ssh(sender, host_id) => {
-            sender
-                .try_send(TerminalCommand::Write(data.into_bytes()))
-                .map_err(|err| match err {
-                    async_mpsc::error::TrySendError::Full(_) => {
-                        "session write channel busy".to_string()
+            let cmd = TerminalCommand::Write(data.into_bytes());
+            match sender.try_send(cmd) {
+                Ok(()) => {}
+                Err(async_mpsc::error::TrySendError::Full(cmd)) => {
+                    // 通道短暂繁忙时提供异步背压等待，避免快速粘贴直接报错丢输入
+                    match tokio::time::timeout(Duration::from_millis(200), sender.send(cmd)).await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(_)) => {
+                            let _ = manager.sessions.remove(&session_id);
+                            return Err("session write channel closed".to_string());
+                        }
+                        Err(_) => return Err("session write channel busy".to_string()),
                     }
-                    async_mpsc::error::TrySendError::Closed(_) => {
-                        let _ = manager.sessions.remove(&session_id);
-                        "session write channel closed".to_string()
-                    }
-                })?;
+                }
+                Err(async_mpsc::error::TrySendError::Closed(_)) => {
+                    let _ = manager.sessions.remove(&session_id);
+                    return Err("session write channel closed".to_string());
+                }
+            }
             touch_terminal_connection(pool, Some(&host_id));
         }
         WriteTarget::Local(sender) => {
-            sender
-                .try_send(TerminalCommand::Write(data.into_bytes()))
-                .map_err(|err| match err {
-                    mpsc::TrySendError::Full(_) => "session write channel busy".to_string(),
-                    mpsc::TrySendError::Disconnected(_) => {
-                        let _ = manager.sessions.remove(&session_id);
-                        "session write channel closed".to_string()
+            let mut pending = TerminalCommand::Write(data.into_bytes());
+            let mut sent = false;
+            for _ in 0..20 {
+                match sender.try_send(pending) {
+                    Ok(()) => {
+                        sent = true;
+                        break;
                     }
-                })?;
+                    Err(mpsc::TrySendError::Full(returned)) => {
+                        pending = returned;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Err(mpsc::TrySendError::Disconnected(_)) => {
+                        let _ = manager.sessions.remove(&session_id);
+                        return Err("session write channel closed".to_string());
+                    }
+                }
+            }
+            if !sent {
+                return Err("session write channel busy".to_string());
+            }
         }
     }
     Ok(())

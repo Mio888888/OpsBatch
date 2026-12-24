@@ -953,6 +953,18 @@ fn empty_monitor_snapshot(
     }
 }
 
+const LINUX_MONITOR_SCRIPT: &str = r#"
+printf '__UPTIME__\n'; uptime -p 2>/dev/null || awk '{print int($1/86400) " 天"}' /proc/uptime 2>/dev/null
+printf '__LOAD__\n'; awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null
+printf '__CPU__\n'; head -n1 /proc/stat 2>/dev/null | awk '{t=0; for(i=2;i<=9&&i<=NF;i++) t+=$i; u=t-$5-$6; printf "%.0f %.0f\n", u, t}'
+printf '__MEMORY__\n'; free -m 2>/dev/null | awk '/^Mem:/ {print "mem_used "$3; print "mem_total "$2} /^Swap:/ {print "swap_used "$3; print "swap_total "$2}'
+printf '__OS__\n'; . /etc/os-release 2>/dev/null; printf '%s\n' "${PRETTY_NAME:-$(uname -s)}"
+printf '__KERNEL__\n'; uname -r 2>/dev/null
+printf '__NETWORK__\n'; awk '/:/ {sub(/:/, " "); if ($1 != "lo") print $1, $2, $10}' /proc/net/dev 2>/dev/null
+printf '__PROCESSES__\n'; ps -eo rss=,pcpu=,comm= --sort=-rss 2>/dev/null | head -n 6
+printf '__FILESYSTEMS__\n'; df -hP 2>/dev/null | awk 'NR>1 {print $6 "|" $3 "|" $4 "|" $2 "|" $5}' | head -n 8
+"#;
+
 fn inner_get_host_monitor_snapshot(
     db: &Database,
     pool: &SshConnectionRegistry,
@@ -979,22 +991,16 @@ fn inner_get_host_monitor_snapshot(
         ));
     }
 
-    let command = r#"
-printf '__UPTIME__\n'; uptime -p 2>/dev/null || awk '{print int($1/86400) " 天"}' /proc/uptime 2>/dev/null
-printf '__LOAD__\n'; awk '{print $1", "$2", "$3}' /proc/loadavg 2>/dev/null
-printf '__CPU__\n'; head -n1 /proc/stat 2>/dev/null | awk '{u=$2+$4; t=0; for(i=2;i<=NF;i++) t+=$i; printf "%d %d\n", u, t}'
-printf '__MEMORY__\n'; free -m 2>/dev/null | awk '/^Mem:/ {print "mem_used "$3; print "mem_total "$2} /^Swap:/ {print "swap_used "$3; print "swap_total "$2}'
-printf '__OS__\n'; . /etc/os-release 2>/dev/null; printf '%s\n' "${PRETTY_NAME:-$(uname -s)}"
-printf '__KERNEL__\n'; uname -r 2>/dev/null
-printf '__NETWORK__\n'; awk '$1 ~ /:/ {iface=$1; gsub(":", "", iface); if (iface != "lo") print iface, $2, $10}' /proc/net/dev 2>/dev/null
-printf '__PROCESSES__\n'; ps -eo rss=,pcpu=,comm= --sort=-rss 2>/dev/null | head -n 6
-printf '__FILESYSTEMS__\n'; df -hP 2>/dev/null | awk 'NR>1 {print $6 "|" $3 "|" $4 "|" $2 "|" $5}' | head -n 8
-"#;
+    // 使用 /bin/sh -c 包裹采集脚本，避免目标主机默认 shell 为 fish/csh 等导致语法报错
+    let command = format!(
+        "/bin/sh -c {}",
+        ops_core::security::shell_quote_unchecked(LINUX_MONITOR_SCRIPT)
+    );
     // 并发执行本地 ICMP ping 与远端 SSH 采样，避免目标主机禁 ping 时额外串行阻塞 3 秒。
     let (ping_ms, output) = std::thread::scope(|s| {
         let ping_handle = should_ping.then(|| s.spawn(|| measure_ping_ms(&config.host)));
         let ssh_output = pool
-            .execute_with_jump(id, &config, &jump_configs, command, 10)
+            .execute_with_jump(id, &config, &jump_configs, &command, 10)
             .unwrap_or_default();
         let ping = ping_handle.and_then(|h| h.join().ok().flatten());
         (ping, ssh_output)
@@ -1430,20 +1436,70 @@ pub async fn delete_host(
     .await?
 }
 pub fn check_host_status(db: &Database, id: String) -> Result<String, String> {
-    let (ip, port, rdp_settings) = {
+    let (ip, port, rdp_settings, proxy_settings, jump_configs) = {
         let conn = db.pool.get().map_err(|e| e.to_string())?;
-        let result: (String, i32, String) = conn
+        let (ip, port, rdp_settings, proxy_settings, jump_chain_json): (
+            String,
+            i32,
+            String,
+            Option<String>,
+            String,
+        ) = conn
             .query_row(
-                "SELECT ip, port, COALESCE(rdp_settings, '{}') FROM hosts WHERE id=?1",
+                "SELECT ip, port, COALESCE(rdp_settings, '{}'), COALESCE(proxy_settings, '{}'), COALESCE(jump_chain, '[]') FROM hosts WHERE id=?1",
                 params![id],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
             )
             .map_err(|e| e.to_string())?;
-        result
+        let chain: Vec<String> = serde_json::from_str(&jump_chain_json).unwrap_or_default();
+        let jumps = if !chain.is_empty() {
+            crate::proxyjump::validate_jump_chain_acyclic(&id, &chain)?;
+            let jump_map = fetch_raw_hosts_by_ids(&conn, &chain)?;
+            let mut out = Vec::with_capacity(chain.len());
+            for jid in chain {
+                let row = jump_map
+                    .get(&jid)
+                    .ok_or_else(|| format!("跳板机 {} 未找到", jid))?;
+                let password = resolve_host_password(&row.id, row.password.clone())?;
+                let private_key = resolve_host_private_key(&row.id, row.private_key.clone())?;
+                let proxy = resolve_host_proxy_settings(&row.id, row.proxy_settings.clone())?;
+                out.push((
+                    jid,
+                    ssh::SshConfig {
+                        host: row.ip.clone(),
+                        port: row.port as u16,
+                        username: row.username.clone(),
+                        auth_type: row.auth_type.clone(),
+                        password,
+                        private_key,
+                        proxy,
+                    },
+                ));
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        (ip, port, rdp_settings, proxy_settings, jumps)
     };
 
     let probe_port = host_status_probe_port(port, &rdp_settings);
+    let proxy = resolve_host_proxy_settings(&id, proxy_settings)?;
     let status = match u16::try_from(probe_port).ok().filter(|&p| p > 0) {
+        Some(p) if !jump_configs.is_empty() => {
+            if ssh::probe_tcp_via_jump(ip.trim(), p, &jump_configs, 5).is_ok() {
+                "online"
+            } else {
+                "offline"
+            }
+        }
+        Some(p) if proxy.is_some() => {
+            if ssh::connect_tcp_stream(ip.trim(), p, proxy, 5).is_ok() {
+                "online"
+            } else {
+                "offline"
+            }
+        }
         Some(p) => match (ip.trim(), p).to_socket_addrs() {
             Ok(addrs) => {
                 let deadline = std::time::Instant::now() + Duration::from_secs(5);
@@ -1594,5 +1650,58 @@ mod tests {
         .expect_err("missing vault entry should fail");
 
         assert!(error.contains("代理密码未在本地加密存储中找到"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linux_monitor_awk_handles_large_cpu_counters_and_colon_attached_net_dev() {
+        // 超过 i32::MAX 的 /proc/stat 计数值（旧 %d 在 mawk 下会溢出为负数），并附带 guest/guest_nice
+        let stat_line =
+            "cpu 3000000000 100 500000000 4000000000 200 300 400 500 999999999 888888888\n";
+        let cpu_out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "awk '{t=0; for(i=2;i<=9&&i<=NF;i++) t+=$i; u=t-$5-$6; printf \"%.0f %.0f\\n\", u, t}'",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(stat_line.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        let cpu_text = String::from_utf8(cpu_out.stdout).unwrap();
+        let nums: Vec<u64> = cpu_text
+            .split_whitespace()
+            .map(|s| s.parse().unwrap())
+            .collect();
+        let expected_total: u64 = 3000000000 + 100 + 500000000 + 4000000000 + 200 + 300 + 400 + 500;
+        let expected_used: u64 = expected_total - 4000000000 - 200;
+        assert_eq!(nums, vec![expected_used, expected_total]);
+
+        // /proc/net/dev 冒号紧贴 RX 字节（无空格粘连）
+        let net_data = "Inter-| Receive\n lo:100 1 0 0 0 0 0 0 200 1\neth0:123456789012 10 0 0 0 0 0 0 987654321098 20\n";
+        let net_out = std::process::Command::new("/bin/sh")
+            .args([
+                "-c",
+                "awk '/:/ {sub(/:/, \" \"); if ($1 != \"lo\") print $1, $2, $10}'",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                child.stdin.take().unwrap().write_all(net_data.as_bytes())?;
+                child.wait_with_output()
+            })
+            .unwrap();
+        let net_text = String::from_utf8(net_out.stdout).unwrap();
+        let parsed = parse_networks(&net_text.lines().collect::<Vec<_>>());
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].interface, "eth0");
+        assert_eq!(parsed[0].rx_bytes, 123456789012);
+        assert_eq!(parsed[0].tx_bytes, 987654321098);
     }
 }

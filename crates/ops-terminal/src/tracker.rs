@@ -23,7 +23,7 @@ const FRESH_LINE_PRINTF: &str = "\\033]7777;opsbatch-fresh-line\\007";
 fn done_marker_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]+__:-?\d+__")
+        Regex::new(r"__OPSBATCH_AI_DONE_[A-Za-z0-9_-]+__:-?\d+__")
             .expect("valid static done_marker regex")
     })
 }
@@ -32,7 +32,7 @@ fn artifact_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r#"(?m)^.*(?:__opsbatch_ai_status=\$\?|printf ['"][^\r\n]*__OPSBATCH_AI_DONE_[a-f0-9]+__|__OPSBATCH_AI_DONE_[a-f0-9]+__:-?\d+__).*(?:\r?\n)?"#,
+            r#"(?m)^.*(?:__opsbatch_ai_status=\$\?|printf ['"][^\r\n]*__OPSBATCH_AI_DONE_[A-Za-z0-9_-]+__|__OPSBATCH_AI_DONE_[A-Za-z0-9_-]+__:-?\d+__).*(?:\r?\n)?"#,
         )
         .expect("valid static artifact_line regex")
     })
@@ -41,17 +41,18 @@ fn artifact_line_re() -> &'static Regex {
 fn partial_done_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{4,}").expect("valid static partial_done regex")
+        Regex::new(r"__OPSBATCH_AI_DONE_[A-Za-z0-9_-]{4,}")
+            .expect("valid static partial_done regex")
     })
 }
 
-/// `__OPSBATCH_AI_DONE_` plus 0-3 hex digits at the very end of the text: a marker cut off inside its first hex
-/// digits. (The TS original only held back an exact prefix or >=4 hex digits, leaking `__OPSBATCH_AI_DONE_a` when a
-/// chunk boundary fell in that window.)
+/// `__OPSBATCH_AI_DONE_` plus 0-3 id characters at the very end of the text: a marker cut off inside its first
+/// id characters. (The TS original only held back an exact prefix or >=4 id characters, leaking
+/// `__OPSBATCH_AI_DONE_a` when a chunk boundary fell in that window.)
 fn trailing_done_prefix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
-        Regex::new(r"__OPSBATCH_AI_DONE_[a-f0-9]{0,3}\z")
+        Regex::new(r"__OPSBATCH_AI_DONE_[A-Za-z0-9_-]{0,3}\z")
             .expect("valid static trailing_done_prefix regex")
     })
 }
@@ -70,12 +71,37 @@ pub struct TrackedCommand {
     pub hidden_tracker: String,
 }
 
+/// 清洗 `done_prefix` 仅保留安全字符集 `[A-Za-z0-9_:-]`，防止注入单引号/控制字符逃逸 shell `printf`。
+fn sanitize_done_prefix(done_prefix: &str) -> String {
+    let cleaned: String = done_prefix
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | ':'))
+        .collect();
+    if cleaned.is_empty() {
+        format!("{TRACKER_DONE_PREFIX}invalid__:")
+    } else {
+        cleaned
+    }
+}
+
+/// 切断命令末尾孤立的奇数个反斜杠续行符，防止后续注入的追踪行被当作续行吞并。
+fn strip_trailing_unescaped_backslash(command: &str) -> &str {
+    let trimmed = command.trim_end();
+    let trailing_backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    if trailing_backslashes % 2 == 1 {
+        &trimmed[..trimmed.len() - 1]
+    } else {
+        trimmed
+    }
+}
+
 /// `done_prefix` is `__OPSBATCH_AI_DONE_<execution id>__:`; the shell prints `<prefix><exit code>__`.
 pub fn create_tracked_command(command: &str, done_prefix: &str) -> TrackedCommand {
+    let safe_prefix = sanitize_done_prefix(done_prefix);
     TrackedCommand {
-        visible_command: command.trim_end().to_string(),
+        visible_command: strip_trailing_unescaped_backslash(command).to_string(),
         hidden_tracker: format!(
-            "\n__opsbatch_ai_status=$?; printf '{FRESH_LINE_PRINTF}'; printf '{done_prefix}%s__\\n' \"$__opsbatch_ai_status\""
+            "\n__opsbatch_ai_status=$?; printf '{FRESH_LINE_PRINTF}'; printf '{safe_prefix}%s__\\n' \"$__opsbatch_ai_status\""
         ),
     }
 }
@@ -521,5 +547,28 @@ mod tests {
             run_cleaner(&[split_osc_first, split_osc_second]),
             "line\r\n"
         );
+    }
+
+    #[test]
+    fn supports_uppercase_and_hyphenated_ids_sanitizes_prefix_and_cuts_trailing_backslash() {
+        let t = create_tracked_command("echo hi \\  ", "__OPSBATCH_AI_DONE_Job-ABC-123__:';id;'");
+        assert_eq!(t.visible_command, "echo hi ");
+        assert!(
+            !t.hidden_tracker.contains("';id;'"),
+            "illegal chars must be stripped: {}",
+            t.hidden_tracker
+        );
+        // 偶数个反斜杠是已转义字面量，不能误截断
+        let escaped = create_tracked_command("echo \\\\", "__OPSBATCH_AI_DONE_Job-ABC-123__:");
+        assert_eq!(escaped.visible_command, "echo \\\\");
+
+        let full = "out\r\n__OPSBATCH_AI_DONE_Job-ABC-123__:0__\r\nnext";
+        for split in 1..full.len() {
+            if !full.is_char_boundary(split) {
+                continue;
+            }
+            let (a, b) = full.split_at(split);
+            assert_eq!(run_cleaner(&[a, b]), "out\r\nnext", "split at {split}");
+        }
     }
 }

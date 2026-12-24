@@ -9,7 +9,7 @@ use dashmap::DashMap;
 use russh::{client, ChannelMsg, ChannelReadHalf, ChannelWriteHalf};
 use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::sync::watch;
+use tokio::sync::{watch, Semaphore};
 use tokio::task::JoinSet;
 use tokio::time::Instant;
 
@@ -20,6 +20,7 @@ const FORWARD_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const FORWARD_CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const FORWARD_BUFFER_SIZE: usize = 64 * 1024;
+const MAX_FORWARD_CONCURRENT_STREAMS: usize = 128;
 
 // ---------------------------------------------------------------------------
 // Types
@@ -68,6 +69,7 @@ pub struct ForwardEntry {
 struct ForwardSession {
     cancel_tx: watch::Sender<bool>,
     abort_handle: tokio::task::AbortHandle,
+    _stream_limiter: Arc<Semaphore>,
 }
 
 impl ForwardSession {
@@ -242,6 +244,52 @@ fn parse_addr(addr: &str) -> Result<(String, u16), String> {
     }
 }
 
+/// 严格解析远程转发绑定地址（`-R`）：允许 `host:0`、`[ipv6]:0` 或 `host:1..=65535`，
+/// 禁止将裸 IPv6 地址（如 `2001:db8::0`）误截断为动态端口绑定。
+fn parse_remote_bind_addr(addr: &str) -> Result<(String, u32), String> {
+    let trimmed = addr.trim();
+    if trimmed.is_empty() {
+        return Err("地址不能为空".to_string());
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let end = rest
+            .find(']')
+            .ok_or_else(|| format!("IPv6 地址缺少闭合括号: {}", trimmed))?;
+        let host = rest[..end].trim();
+        if host.is_empty() {
+            return Err(format!("主机名不能为空: {}", trimmed));
+        }
+        let after = &rest[end + 1..];
+        let port_str = after
+            .strip_prefix(':')
+            .ok_or_else(|| format!("转发地址缺少端口: {}", trimmed))?;
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("无效端口号: {}", port_str))?;
+        return Ok((host.to_string(), port as u32));
+    }
+
+    if let Some(idx) = trimmed.rfind(':') {
+        if trimmed[..idx].contains(':') {
+            return Err(format!(
+                "IPv6 转发地址必须采用 [ipv6]:port 格式: {}",
+                trimmed
+            ));
+        }
+        let host = trimmed[..idx].trim();
+        if host.is_empty() {
+            return Err(format!("主机名不能为空: {}", trimmed));
+        }
+        let port_str = &trimmed[idx + 1..];
+        let port = port_str
+            .parse::<u16>()
+            .map_err(|_| format!("无效端口号: {}", port_str))?;
+        Ok((host.to_string(), port as u32))
+    } else {
+        Err(format!("转发地址缺少端口号（格式 host:port）: {}", trimmed))
+    }
+}
+
 fn emit_status(app: &Arc<Ctx>, host_id: &str, entry: ForwardEntry) {
     app.forwards.latest.insert(entry.id.clone(), entry.clone());
     app.emit(&format!("forward-status:{}", host_id), entry);
@@ -251,6 +299,7 @@ fn emit_status(app: &Arc<Ctx>, host_id: &str, entry: ForwardEntry) {
 // Bi-directional relay between TCP and SSH channel (with full TCP half-close & cancellation)
 // ---------------------------------------------------------------------------
 
+#[allow(clippy::too_many_arguments)]
 async fn relay_pair(
     (mut tcp_read, mut tcp_write): (
         tokio::net::tcp::OwnedReadHalf,
@@ -260,10 +309,12 @@ async fn relay_pair(
     app: Arc<Ctx>,
     host_id: String,
     forward_id: String,
+    shared_conn: ssh::SharedSshConnection,
     tracker: Arc<ForwardActivityTracker>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
     let _conn_guard = ActiveConnGuard::enter(tracker.clone());
+    shared_conn.touch();
     let mut buf_up = bytes::BytesMut::with_capacity(FORWARD_BUFFER_SIZE);
     let mut sent: u64 = 0;
     let mut received: u64 = 0;
@@ -284,6 +335,7 @@ async fn relay_pair(
                 Err(_) => break,
                 Ok(n) => {
                     tracker.touch();
+                    shared_conn.touch();
                     sent += n as u64;
                     let payload = buf_up.split_to(n).freeze();
                     if ch_write.data_bytes(payload).await.is_err() {
@@ -294,6 +346,7 @@ async fn relay_pair(
             msg = ch_read.wait(), if !remote_eof => match msg {
                 Some(ChannelMsg::Data { data }) => {
                     tracker.touch();
+                    shared_conn.touch();
                     received += data.len() as u64;
                     if tcp_write.write_all(&data).await.is_err() {
                         break;
@@ -314,6 +367,7 @@ async fn relay_pair(
         }
     }
 
+    shared_conn.touch();
     app.emit(
         &format!("forward-stats:{}", host_id),
         serde_json::json!({
@@ -339,30 +393,36 @@ fn spawn_local_forward(
 ) -> ForwardSession {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx_loop = cancel_tx.clone();
+    let stream_limiter = Arc::new(Semaphore::new(MAX_FORWARD_CONCURRENT_STREAMS));
     let join = ops_core::rt::spawn(local_forward_loop(
         app,
         forward_id,
         host_id,
         config,
         shared_conn,
+        Arc::clone(&stream_limiter),
         cancel_tx_loop,
         cancel_rx,
     ));
     ForwardSession {
         cancel_tx,
         abort_handle: join.abort_handle(),
+        _stream_limiter: stream_limiter,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn local_forward_loop(
     app: Arc<Ctx>,
     forward_id: String,
     host_id: String,
     config: ForwardConfig,
     shared_conn: ssh::SharedSshConnection,
+    stream_limiter: Arc<Semaphore>,
     cancel_tx: watch::Sender<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let _activity_guard = shared_conn.acquire_activity_guard();
     let _session_guard = SessionCleanupGuard {
         app: app.clone(),
         forward_id: forward_id.clone(),
@@ -431,7 +491,12 @@ async fn local_forward_loop(
         tokio::select! {
             result = listener.accept() => match result {
                 Ok((tcp, _)) => {
+                    let Ok(permit) = Arc::clone(&stream_limiter).try_acquire_owned() else {
+                        drop(tcp);
+                        continue;
+                    };
                     tracker.touch();
+                    shared_conn.touch();
                     idle_sleep.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
                     let conn = shared_conn.clone();
                     let rh = remote_host.clone();
@@ -441,6 +506,7 @@ async fn local_forward_loop(
                     let trk = tracker.clone();
                     let rx = cancel_rx.clone();
                     relays.spawn(async move {
+                        let _permit = permit;
                         let channel = match tokio::time::timeout(
                             FORWARD_CONNECT_TIMEOUT,
                             conn.open_direct_tcpip_channel_async(&rh, remote_port as u32),
@@ -452,7 +518,7 @@ async fn local_forward_loop(
                         };
                         let (ch_read, ch_write) = channel.split();
                         let (tcp_read, tcp_write) = tcp.into_split();
-                        relay_pair((tcp_read, tcp_write), (ch_read, ch_write), app_c, hid, fid, trk, rx).await;
+                        relay_pair((tcp_read, tcp_write), (ch_read, ch_write), app_c, hid, fid, conn, trk, rx).await;
                     });
                 }
                 Err(_) => break,
@@ -505,30 +571,36 @@ fn spawn_dynamic_forward(
 ) -> ForwardSession {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx_loop = cancel_tx.clone();
+    let stream_limiter = Arc::new(Semaphore::new(MAX_FORWARD_CONCURRENT_STREAMS));
     let join = ops_core::rt::spawn(dynamic_forward_loop(
         app,
         forward_id,
         host_id,
         config,
         shared_conn,
+        Arc::clone(&stream_limiter),
         cancel_tx_loop,
         cancel_rx,
     ));
     ForwardSession {
         cancel_tx,
         abort_handle: join.abort_handle(),
+        _stream_limiter: stream_limiter,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn dynamic_forward_loop(
     app: Arc<Ctx>,
     forward_id: String,
     host_id: String,
     config: ForwardConfig,
     shared_conn: ssh::SharedSshConnection,
+    stream_limiter: Arc<Semaphore>,
     cancel_tx: watch::Sender<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let _activity_guard = shared_conn.acquire_activity_guard();
     let _session_guard = SessionCleanupGuard {
         app: app.clone(),
         forward_id: forward_id.clone(),
@@ -598,14 +670,23 @@ async fn dynamic_forward_loop(
         tokio::select! {
             result = listener.accept() => match result {
                 Ok((tcp, _)) => {
+                    let Ok(permit) = Arc::clone(&stream_limiter).try_acquire_owned() else {
+                        drop(tcp);
+                        continue;
+                    };
                     tracker.touch();
+                    shared_conn.touch();
                     idle_sleep.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
                     let conn = shared_conn.clone();
                     let trk = tracker.clone();
                     let rx = cancel_rx.clone();
-                    relays.spawn(socks5_connect_and_relay(
-                        tcp, conn, app.clone(), forward_id.clone(), host_id.clone(), trk, rx,
-                    ));
+                    let app_c = app.clone();
+                    let fid = forward_id.clone();
+                    let hid = host_id.clone();
+                    relays.spawn(async move {
+                        let _permit = permit;
+                        socks5_connect_and_relay(tcp, conn, app_c, fid, hid, trk, rx).await;
+                    });
                 }
                 Err(_) => break,
             },
@@ -788,6 +869,7 @@ async fn socks5_connect_and_relay(
         app,
         host_id,
         forward_id,
+        shared_conn,
         tracker,
         cancel_rx,
     )
@@ -807,67 +889,55 @@ fn spawn_remote_forward(
 ) -> ForwardSession {
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let cancel_tx_loop = cancel_tx.clone();
+    let stream_limiter = Arc::new(Semaphore::new(MAX_FORWARD_CONCURRENT_STREAMS));
     let join = ops_core::rt::spawn(remote_forward_loop(
         app,
         forward_id,
         host_id,
         config,
         shared_conn,
+        Arc::clone(&stream_limiter),
         cancel_tx_loop,
         cancel_rx,
     ));
     ForwardSession {
         cancel_tx,
         abort_handle: join.abort_handle(),
+        _stream_limiter: stream_limiter,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn remote_forward_loop(
     app: Arc<Ctx>,
     forward_id: String,
     host_id: String,
     config: ForwardConfig,
     shared_conn: ssh::SharedSshConnection,
+    stream_limiter: Arc<Semaphore>,
     cancel_tx: watch::Sender<bool>,
     mut cancel_rx: watch::Receiver<bool>,
 ) {
+    let _activity_guard = shared_conn.acquire_activity_guard();
     let _session_guard = SessionCleanupGuard {
         app: app.clone(),
         forward_id: forward_id.clone(),
         cancel_tx,
     };
 
-    // 远程绑定地址允许 host:0（动态端口分配）或 host:1..=65535
-    let (remote_host, remote_port): (String, u32) = {
-        let trimmed = config.remote_addr.trim();
-        if let Some(host_only) = trimmed.strip_suffix(":0") {
-            let clean = host_only
-                .trim_start_matches('[')
-                .trim_end_matches(']')
-                .trim();
-            if clean.is_empty() {
+    // 远程绑定地址允许 host:0、`[ipv6]:0` 或 `host:1..=65535`，严格拒绝裸 IPv6 地址
+    let (remote_host, remote_port): (String, u32) =
+        match parse_remote_bind_addr(&config.remote_addr) {
+            Ok(parsed) => parsed,
+            Err(e) => {
                 emit_status(
                     &app,
                     &host_id,
-                    err_entry(&forward_id, &host_id, &config, "远端绑定主机名不能为空"),
+                    err_entry(&forward_id, &host_id, &config, &e),
                 );
                 return;
             }
-            (clean.to_string(), 0)
-        } else {
-            match parse_addr(trimmed) {
-                Ok((h, p)) => (h, p as u32),
-                Err(e) => {
-                    emit_status(
-                        &app,
-                        &host_id,
-                        err_entry(&forward_id, &host_id, &config, &e),
-                    );
-                    return;
-                }
-            }
-        }
-    };
+        };
 
     let (bound_port, mut incoming_rx) = match shared_conn
         .register_remote_forward_async(&remote_host, remote_port)
@@ -916,15 +986,22 @@ async fn remote_forward_loop(
         tokio::select! {
             incoming = incoming_rx.recv() => match incoming {
                 Some(channel) => {
+                    let Ok(permit) = Arc::clone(&stream_limiter).try_acquire_owned() else {
+                        let _ = channel.close().await;
+                        continue;
+                    };
                     tracker.touch();
+                    shared_conn.touch();
                     idle_sleep.as_mut().reset(Instant::now() + FORWARD_IDLE_TIMEOUT);
                     let target = local_target.clone();
                     let app_c = app.clone();
                     let hid = host_id.clone();
                     let fid = forward_id.clone();
+                    let conn = shared_conn.clone();
                     let trk = tracker.clone();
                     let rx = cancel_rx.clone();
                     relays.spawn(async move {
+                        let _permit = permit;
                         let tcp = match tokio::time::timeout(
                             FORWARD_CONNECT_TIMEOUT,
                             tokio::net::TcpStream::connect(&target),
@@ -939,7 +1016,7 @@ async fn remote_forward_loop(
                         };
                         let (ch_read, ch_write) = channel.split();
                         let (tcp_read, tcp_write) = tcp.into_split();
-                        relay_pair((tcp_read, tcp_write), (ch_read, ch_write), app_c, hid, fid, trk, rx).await;
+                        relay_pair((tcp_read, tcp_write), (ch_read, ch_write), app_c, hid, fid, conn, trk, rx).await;
                     });
                 }
                 None => break,
@@ -1042,10 +1119,7 @@ pub fn forward_add(
             }
         }
         ForwardType::Remote => {
-            let trimmed = config.remote_addr.trim();
-            if !trimmed.ends_with(":0") {
-                parse_addr(trimmed)?;
-            }
+            parse_remote_bind_addr(&config.remote_addr)?;
             parse_addr(&config.local_addr)?;
         }
     }
@@ -1166,6 +1240,30 @@ mod tests {
         assert!(parse_addr("127.0.0.1:0").is_err());
         assert!(parse_addr("127.0.0.1:99999").is_err());
         assert!(parse_addr("db:abc").is_err());
+    }
+
+    #[test]
+    fn parse_remote_bind_addr_supports_port_zero_and_rejects_bare_ipv6() {
+        assert_eq!(
+            parse_remote_bind_addr("0.0.0.0:0").unwrap(),
+            ("0.0.0.0".into(), 0)
+        );
+        assert_eq!(
+            parse_remote_bind_addr("[::1]:0").unwrap(),
+            ("::1".into(), 0)
+        );
+        assert_eq!(
+            parse_remote_bind_addr("[::]:8080").unwrap(),
+            ("::".into(), 8080)
+        );
+        assert_eq!(
+            parse_remote_bind_addr("127.0.0.1:9000").unwrap(),
+            ("127.0.0.1".into(), 9000)
+        );
+        // 裸 IPv6 地址（即使以 :0 结尾）必须被拒绝，不能误截断
+        assert!(parse_remote_bind_addr("2001:db8::0").is_err());
+        assert!(parse_remote_bind_addr("::0").is_err());
+        assert!(parse_remote_bind_addr("::1").is_err());
     }
 
     #[test]

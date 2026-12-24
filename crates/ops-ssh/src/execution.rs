@@ -265,10 +265,17 @@ pub fn execute_command(
                 let host_start = Instant::now();
                 let pool = app_spawn.registry.clone();
 
-                // Hosts that have already started finish on their own; cancellation only skips
-                // queued/unstarted hosts (matching `vault_stop_script_run` and UI semantics).
+                // 若已收到取消信号则立即中断等待并关闭远端执行通道
+                let mut exec_cancel_rx = host_cancel_rx.clone();
                 match pool
-                    .execute_with_result_async(&hid, &config, &jump_configs, &cmd_spawn, timeout)
+                    .execute_with_result_cancellable_async(
+                        &hid,
+                        &config,
+                        &jump_configs,
+                        &cmd_spawn,
+                        timeout,
+                        Some(&mut exec_cancel_rx),
+                    )
                     .await
                 {
                     Ok(exec_res) => {
@@ -284,6 +291,19 @@ pub fn execute_command(
                             exit_code: exec_res.exit_code,
                             duration_ms: exec_res.duration_ms,
                             record_asciinema: true,
+                        };
+                        emit_host_output(&app_spawn, &task_id_spawn, &outcome);
+                        outcome
+                    }
+                    Err(err) if err == "[已取消]" => {
+                        let outcome = HostExecOutcome {
+                            host_id: hid,
+                            host_name,
+                            status: "failed",
+                            output: err,
+                            exit_code: -1,
+                            duration_ms: host_start.elapsed().as_millis() as u64,
+                            record_asciinema: false,
                         };
                         emit_host_output(&app_spawn, &task_id_spawn, &outcome);
                         outcome
@@ -373,6 +393,10 @@ pub fn execute_command(
                     let _ = tx.execute(
                         "UPDATE execution_history SET success_count=?1, fail_count=?2, completed_at=datetime('now','localtime'), duration=?3 WHERE id=?4",
                         params![success_count, fail_count, duration_ms, &task_id_db],
+                    );
+                    let _ = tx.execute(
+                        "DELETE FROM execution_cancellations WHERE task_id=?1",
+                        params![&task_id_db],
                     );
                     if let Some(ref qa_id) = qa_db {
                         let qa_status = if fail_count == 0 {

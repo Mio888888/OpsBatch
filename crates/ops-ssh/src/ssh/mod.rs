@@ -116,6 +116,7 @@ pub struct ClientHandler {
 }
 
 impl ClientHandler {
+    #[cfg(test)]
     fn new(
         endpoint_key: impl Into<String>,
         legacy_host_id: Option<String>,
@@ -319,8 +320,12 @@ fn establish_http_proxy_tunnel(
     let mut response = Vec::with_capacity(256);
     let mut byte = [0u8; 1];
     let mut complete = false;
+    // 循环前设置一次套接字超时，避免逐字节读取反复调用 setsockopt
+    apply_proxy_io_deadline(tcp, deadline)?;
     while response.len() < 8192 {
-        apply_proxy_io_deadline(tcp, deadline)?;
+        if Instant::now() >= deadline {
+            return Err("代理握手超时".to_string());
+        }
         tcp.read_exact(&mut byte)
             .map_err(|e| format!("HTTP 代理响应读取失败: {}", e))?;
         response.push(byte[0]);
@@ -341,6 +346,37 @@ fn establish_http_proxy_tunnel(
         return Err(format!("HTTP 代理 CONNECT 失败: {}", status_line));
     }
     Ok(())
+}
+
+/// 依据 RFC 1928 构建 SOCKS5 CONNECT 请求：IPv4 使用 `ATYP=0x01`，IPv6 使用 `ATYP=0x04`，域名使用 `ATYP=0x03`。
+fn build_socks5_connect_request(host: &str, port: u16) -> Result<Vec<u8>, String> {
+    let trimmed = host.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("目标主机名包含非法字符".to_string());
+    }
+    let bare_host = trimmed
+        .strip_prefix('[')
+        .and_then(|s| s.strip_suffix(']'))
+        .unwrap_or(trimmed);
+    let mut request = Vec::with_capacity(7 + bare_host.len());
+    request.extend_from_slice(&[0x05, 0x01, 0x00]);
+    if let Ok(ipv4) = bare_host.parse::<std::net::Ipv4Addr>() {
+        request.push(0x01);
+        request.extend_from_slice(&ipv4.octets());
+    } else if let Ok(ipv6) = bare_host.parse::<std::net::Ipv6Addr>() {
+        request.push(0x04);
+        request.extend_from_slice(&ipv6.octets());
+    } else {
+        let host_bytes = bare_host.as_bytes();
+        if host_bytes.len() > u8::MAX as usize {
+            return Err("目标主机名过长，SOCKS5 无法连接".to_string());
+        }
+        request.push(0x03);
+        request.push(host_bytes.len() as u8);
+        request.extend_from_slice(host_bytes);
+    }
+    request.extend_from_slice(&port.to_be_bytes());
+    Ok(request)
 }
 
 fn establish_socks5_proxy_tunnel(
@@ -397,14 +433,7 @@ fn establish_socks5_proxy_tunnel(
         return Err(format!("SOCKS5 不支持的认证方式: {}", method[1]));
     }
 
-    let host_bytes = config.host.as_bytes();
-    if host_bytes.len() > u8::MAX as usize {
-        return Err("目标主机名过长，SOCKS5 无法连接".to_string());
-    }
-    let mut request = Vec::with_capacity(7 + host_bytes.len());
-    request.extend_from_slice(&[0x05, 0x01, 0x00, 0x03, host_bytes.len() as u8]);
-    request.extend_from_slice(host_bytes);
-    request.extend_from_slice(&config.port.to_be_bytes());
+    let request = build_socks5_connect_request(&config.host, config.port)?;
     apply_proxy_io_deadline(tcp, deadline)?;
     tcp.write_all(&request)
         .map_err(|e| format!("SOCKS5 CONNECT 请求失败: {}", e))?;
@@ -442,11 +471,11 @@ impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     async fn check_server_key(&mut self, key: &ssh_key::PublicKey) -> Result<bool, Self::Error> {
-        let fingerprint = key.fingerprint(ssh_key::HashAlg::Sha256).to_string();
+        let key_owned = key.clone();
         let verifier = self.verifier.clone();
-        // 在阻塞线程池中校验与持久化指纹，避免同步全局锁与 Keychain/Vault I/O 阻塞 tokio worker
+        // 在阻塞线程池中校验与持久化指纹（含只读检索 ~/.ssh/known_hosts），避免阻塞 tokio worker
         // 初次密钥交换时 russh 会将回调错误传给 connect_stream，不能把本地校验失败当成对端断开。
-        tokio::task::spawn_blocking(move || verifier.verify_fingerprint(&fingerprint))
+        tokio::task::spawn_blocking(move || verifier.verify_public_key(&key_owned))
             .await
             .map_err(|_| std::io::Error::other("SSH 主机密钥校验任务异常"))?
             .map_err(|reason| russh::Error::IO(std::io::Error::other(reason)))
@@ -466,7 +495,11 @@ impl client::Handler for ClientHandler {
             .get(&(connected_address.to_string(), connected_port))
             .map(|entry| entry.value().clone());
         if let Some(tx) = tx {
-            let _ = tx.try_send(channel);
+            if let Err(err) = tx.try_send(channel) {
+                let _ = err.into_inner().close().await;
+            }
+        } else {
+            let _ = channel.close().await;
         }
         Ok(())
     }
@@ -478,15 +511,43 @@ struct SharedSshConnectionInner {
     /// Keep intermediate jump handles alive for the lifetime of the target transport.
     _jump_handles: Vec<client::Handle<ClientHandler>>,
     remote_forwards: RemoteForwardTable,
+    /// 距离单调纪元的毫秒时间戳，由 SFTP、转发、终端等所有共享通道共同更新。
+    last_activity_ms: std::sync::atomic::AtomicU64,
+    /// 当前活跃的租约/转发会话数，>0 时跳过空闲驱逐与耗费 MaxSessions 的主动探测。
+    active_sessions: std::sync::atomic::AtomicUsize,
+}
+
+/// 活跃会话计数守卫（供端口转发等长生命周期通道持有）。
+pub struct SharedSshActivityGuard {
+    inner: Arc<SharedSshConnectionInner>,
+}
+
+impl Drop for SharedSshActivityGuard {
+    fn drop(&mut self) {
+        self.inner
+            .last_activity_ms
+            .store(monotonic_millis_now(), std::sync::atomic::Ordering::Relaxed);
+        self.inner
+            .active_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 /// Keeps one shared SSH transport alive for the lifetime of an opened channel.
-#[derive(Clone)]
 pub struct SharedSshChannelLease {
     connection: SharedSshConnection,
 }
 
 impl SharedSshChannelLease {
+    fn new(connection: SharedSshConnection) -> Self {
+        connection
+            .inner
+            .active_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        connection.touch();
+        Self { connection }
+    }
+
     pub fn block_on<F: Future>(&self, future: F) -> F::Output {
         self.connection.block_on(future)
     }
@@ -495,11 +556,32 @@ impl SharedSshChannelLease {
         self.connection.is_closed()
     }
 
+    pub fn touch(&self) {
+        self.connection.touch();
+    }
+
     /// 在已持有的共享传输上开辟一条独立的 SFTP 通道（带 30s 超时），避免大文件传输阻塞目录浏览会话。
     pub async fn open_sftp_session(&self) -> Result<russh_sftp::client::SftpSession, String> {
+        self.connection.touch();
         tokio::time::timeout(Duration::from_secs(30), self.connection.open_sftp_session())
             .await
             .map_err(|_| "打开独立 SFTP 通道超时".to_string())?
+    }
+}
+
+impl Clone for SharedSshChannelLease {
+    fn clone(&self) -> Self {
+        Self::new(self.connection.clone())
+    }
+}
+
+impl Drop for SharedSshChannelLease {
+    fn drop(&mut self) {
+        self.connection.touch();
+        self.connection
+            .inner
+            .active_sessions
+            .fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
     }
 }
 
@@ -522,7 +604,44 @@ impl SharedSshConnection {
                 handle,
                 _jump_handles: jump_handles,
                 remote_forwards,
+                last_activity_ms: std::sync::atomic::AtomicU64::new(monotonic_millis_now()),
+                active_sessions: std::sync::atomic::AtomicUsize::new(0),
             }),
+        }
+    }
+
+    #[inline]
+    pub fn touch(&self) {
+        self.inner
+            .last_activity_ms
+            .store(monotonic_millis_now(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[inline]
+    pub fn idle_duration(&self) -> Duration {
+        let last_ms = self
+            .inner
+            .last_activity_ms
+            .load(std::sync::atomic::Ordering::Relaxed);
+        Duration::from_millis(monotonic_millis_now().saturating_sub(last_ms))
+    }
+
+    #[inline]
+    pub fn has_active_sessions(&self) -> bool {
+        self.inner
+            .active_sessions
+            .load(std::sync::atomic::Ordering::Acquire)
+            > 0
+            || !self.inner.remote_forwards.is_empty()
+    }
+
+    pub fn acquire_activity_guard(&self) -> SharedSshActivityGuard {
+        self.inner
+            .active_sessions
+            .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        self.touch();
+        SharedSshActivityGuard {
+            inner: Arc::clone(&self.inner),
         }
     }
 
@@ -786,11 +905,16 @@ async fn connect_via_jump_handle_async(
         let mut handle = client::connect_stream(
             Arc::new(ssh_config),
             tcp,
-            ClientHandler::new(
-                endpoint_host_key_id(&first_config.host, first_config.port),
-                Some(first_id.clone()),
-                first_rf,
-            ),
+            ClientHandler {
+                verifier: HostKeyVerifier::for_hop(
+                    endpoint_host_key_id(&first_config.host, first_config.port),
+                    Some(first_id.clone()),
+                    Some(target_host_id.to_string()),
+                    &first_config.host,
+                    first_config.port,
+                ),
+                remote_forwards: first_rf,
+            },
         )
         .await
         .map_err(|e| format!("跳板机 {} SSH握手失败: {}", first_config.host, e))?;
@@ -834,7 +958,16 @@ async fn connect_via_jump_handle_async(
             let mut handle = client::connect_stream(
                 Arc::new(ssh_config),
                 stream,
-                ClientHandler::new(scoped_key, hop_id.map(str::to_string), Arc::clone(&hop_rf)),
+                ClientHandler {
+                    verifier: HostKeyVerifier::for_hop(
+                        scoped_key,
+                        hop_id.map(str::to_string),
+                        Some(target_host_id.to_string()),
+                        &hop.host,
+                        hop.port,
+                    ),
+                    remote_forwards: Arc::clone(&hop_rf),
+                },
             )
             .await
             .map_err(|e| format!("{} {}:{} SSH握手失败: {}", label, hop.host, hop.port, e))?;
@@ -858,6 +991,96 @@ async fn connect_via_jump_handle_async(
     }
 
     Ok((current_handle, retained_handles, final_remote_forwards))
+}
+
+/// 经代理或跳板机链路探测目标 TCP 端口可达性（供 `check_host_status` 复用）。
+pub fn probe_tcp_via_jump(
+    target_host: &str,
+    target_port: u16,
+    jump_configs: &[(String, SshConfig)],
+    timeout_secs: u64,
+) -> Result<(), String> {
+    let target_host = target_host.to_string();
+    let jumps = jump_configs.to_vec();
+    ops_core::rt::block_on(async move {
+        let timeout_dur = Duration::from_secs(timeout_secs.max(1));
+        let (first_id, first_cfg) = jumps.first().ok_or_else(|| "跳板机配置为空".to_string())?;
+        let first_tcp_cfg = first_cfg.clone();
+        let tcp =
+            tokio::task::spawn_blocking(move || connect_tcp_for_ssh(&first_tcp_cfg, timeout_secs))
+                .await
+                .map_err(|e| format!("跳板机连接任务异常: {}", e))??;
+        tcp.set_nonblocking(true)
+            .map_err(|e| format!("设置非阻塞失败: {}", e))?;
+        let tcp = tokio::net::TcpStream::from_std(tcp)
+            .map_err(|e| format!("TcpStream转换失败: {}", e))?;
+
+        let mut current = tokio::time::timeout(timeout_dur, async {
+            let mut h = client::connect_stream(
+                Arc::new(build_ssh_client_config()),
+                tcp,
+                ClientHandler {
+                    verifier: HostKeyVerifier::for_hop(
+                        endpoint_host_key_id(&first_cfg.host, first_cfg.port),
+                        Some(first_id.clone()),
+                        None,
+                        &first_cfg.host,
+                        first_cfg.port,
+                    ),
+                    remote_forwards: Arc::new(DashMap::new()),
+                },
+            )
+            .await
+            .map_err(|e| format!("跳板机握手失败: {}", e))?;
+            authenticate_handle(&mut h, first_cfg).await?;
+            Ok::<_, String>(h)
+        })
+        .await
+        .map_err(|_| "跳板机探测超时".to_string())??;
+
+        let mut prefix = vec![(first_cfg.host.clone(), first_cfg.port)];
+        for (jid, jcfg) in &jumps[1..] {
+            let scoped = scoped_host_key_id(&prefix, &jcfg.host, jcfg.port);
+            let next = tokio::time::timeout(timeout_dur, async {
+                let ch = current
+                    .channel_open_direct_tcpip(&jcfg.host, jcfg.port as u32, "127.0.0.1", 0)
+                    .await
+                    .map_err(|e| format!("中间跳板通道失败: {}", e))?;
+                let mut h = client::connect_stream(
+                    Arc::new(build_ssh_client_config()),
+                    ch.into_stream(),
+                    ClientHandler {
+                        verifier: HostKeyVerifier::for_hop(
+                            scoped,
+                            Some(jid.clone()),
+                            None,
+                            &jcfg.host,
+                            jcfg.port,
+                        ),
+                        remote_forwards: Arc::new(DashMap::new()),
+                    },
+                )
+                .await
+                .map_err(|e| format!("中间跳板握手失败: {}", e))?;
+                authenticate_handle(&mut h, jcfg).await?;
+                Ok::<_, String>(h)
+            })
+            .await
+            .map_err(|_| "中间跳板探测超时".to_string())??;
+            current = next;
+            prefix.push((jcfg.host.clone(), jcfg.port));
+        }
+
+        let probe_ch = tokio::time::timeout(
+            timeout_dur,
+            current.channel_open_direct_tcpip(&target_host, target_port as u32, "127.0.0.1", 0),
+        )
+        .await
+        .map_err(|_| "目标探测超时".to_string())?
+        .map_err(|e| format!("目标端口不可达: {}", e))?;
+        let _ = probe_ch.close().await;
+        Ok(())
+    })
 }
 
 /// Authenticate an SSH handle using the given config.
@@ -912,13 +1135,33 @@ impl SharedExecError {
     }
 }
 
+async fn wait_cancelled(cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>) {
+    let Some(rx) = cancel_rx else {
+        std::future::pending::<()>().await;
+        return;
+    };
+    if *rx.borrow() {
+        return;
+    }
+    while rx.changed().await.is_ok() {
+        if *rx.borrow() {
+            return;
+        }
+    }
+    std::future::pending::<()>().await;
+}
+
 async fn execute_command_on_shared_connection_inner(
     conn: &SharedSshConnection,
     command: &str,
     connect_timeout_secs: u64,
     exec_timeout_secs: Option<u64>,
     start: std::time::Instant,
+    cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
 ) -> Result<ExecResult, SharedExecError> {
+    if cancel_rx.as_deref().is_some_and(|rx| *rx.borrow()) {
+        return Err(SharedExecError::ChannelOpen("[已取消]".to_string()));
+    }
     let timeout_dur = Duration::from_secs(connect_timeout_secs.max(1));
     let (mut read_half, write_half) =
         tokio::time::timeout(timeout_dur, conn.open_channel_split_async())
@@ -937,11 +1180,22 @@ async fn execute_command_on_shared_connection_inner(
             SharedExecError::AfterExec(format!("命令下发超时 ({}s)", connect_timeout_secs))
         })?
         .map_err(|e| SharedExecError::AfterExec(format!("exec failed: {}", e)))?;
+    // 非交互式 exec 立即发送 stdin EOF，防止远端 sudo/read 等等待标准输入造成永久死锁
+    let _ = write_half.eof().await;
+    conn.touch();
 
     let Some(exec_secs) = exec_timeout_secs else {
-        return read_command_output(&mut read_half, &write_half, start)
-            .await
-            .map_err(SharedExecError::AfterExec);
+        return tokio::select! {
+            biased;
+            _ = wait_cancelled(cancel_rx) => {
+                let _ = write_half.close().await;
+                Err(SharedExecError::AfterExec("[已取消]".to_string()))
+            }
+            res = read_command_output(&mut read_half, &write_half, start) => {
+                conn.touch();
+                res.map_err(SharedExecError::AfterExec)
+            }
+        };
     };
 
     let exec_dur = Duration::from_secs(exec_secs.max(1));
@@ -951,20 +1205,27 @@ async fn execute_command_on_shared_connection_inner(
     } else {
         remaining
     };
-    match tokio::time::timeout(
-        wait_dur,
-        read_command_output(&mut read_half, &write_half, start),
-    )
-    .await
-    {
-        Ok(res) => res.map_err(SharedExecError::AfterExec),
-        Err(_) => {
-            let _ = write_half.eof().await;
+    tokio::select! {
+        biased;
+        _ = wait_cancelled(cancel_rx) => {
             let _ = write_half.close().await;
-            Err(SharedExecError::AfterExec(format!(
-                "命令执行超时 ({}s)",
-                exec_secs
-            )))
+            Err(SharedExecError::AfterExec("[已取消]".to_string()))
+        }
+        res = tokio::time::timeout(
+            wait_dur,
+            read_command_output(&mut read_half, &write_half, start),
+        ) => match res {
+            Ok(inner) => {
+                conn.touch();
+                inner.map_err(SharedExecError::AfterExec)
+            }
+            Err(_) => {
+                let _ = write_half.close().await;
+                Err(SharedExecError::AfterExec(format!(
+                    "命令执行超时 ({}s)",
+                    exec_secs
+                )))
+            }
         }
     }
 }
@@ -1081,35 +1342,29 @@ struct ConnectionEntry {
     host_id: String,
     connection: SharedSshConnection,
     state: Mutex<ConnectionState>,
-    /// 距离单调纪元的毫秒时间戳，无锁记录最近一次收发活动以消除数据热路径锁竞争。
-    last_activity_ms: std::sync::atomic::AtomicU64,
     /// All host IDs along this transport route (target + jump hosts) for accurate cascade cleanup.
     route_host_ids: Vec<String>,
 }
 
 impl ConnectionEntry {
     fn new(host_id: String, connection: SharedSshConnection, route_host_ids: Vec<String>) -> Self {
+        connection.touch();
         Self {
             host_id,
             connection,
             state: Mutex::new(ConnectionState::Active),
-            last_activity_ms: std::sync::atomic::AtomicU64::new(monotonic_millis_now()),
             route_host_ids,
         }
     }
 
     #[inline]
     fn touch(&self) {
-        self.last_activity_ms
-            .store(monotonic_millis_now(), std::sync::atomic::Ordering::Relaxed);
+        self.connection.touch();
     }
 
     #[inline]
     fn idle_duration(&self) -> Duration {
-        let last_ms = self
-            .last_activity_ms
-            .load(std::sync::atomic::Ordering::Relaxed);
-        Duration::from_millis(monotonic_millis_now().saturating_sub(last_ms))
+        self.connection.idle_duration()
     }
 }
 
@@ -1293,6 +1548,11 @@ impl SshConnectionRegistry {
                 continue;
             }
 
+            // 存在活跃 SFTP/终端/端口转发会话或近期有流量时，跳过空闲驱逐与耗费 MaxSessions 的健康探测
+            if conn.has_active_sessions() || idle_duration <= Duration::from_secs(60) {
+                continue;
+            }
+
             if idle_duration > self.idle_timeout {
                 self.remove_if_same(&key, &conn);
                 self.prune_lock_if_idle(&key);
@@ -1305,7 +1565,7 @@ impl SshConnectionRegistry {
                 continue;
             }
 
-            if idle_duration > Duration::from_secs(60) && !conn.health_probe_async().await {
+            if !conn.health_probe_async().await {
                 eprintln!(
                     "[SSH Registry] Health probe failed for {} (idle {:.0}s), marking dead",
                     key,
@@ -1341,6 +1601,7 @@ impl SshConnectionRegistry {
                 command,
                 timeout_secs,
                 Some(timeout_secs),
+                None,
             ))?;
         Ok(result.output)
     }
@@ -1362,6 +1623,7 @@ impl SshConnectionRegistry {
                 command,
                 timeout_secs,
                 Some(timeout_secs),
+                None,
             ))?;
         Ok(result.output)
     }
@@ -1374,10 +1636,40 @@ impl SshConnectionRegistry {
         command: &str,
         timeout_secs: u64,
     ) -> Result<ExecResult, String> {
-        self.execute_with_result_inner(host_id, config, jump_configs, command, timeout_secs, None)
-            .await
+        self.execute_with_result_inner(
+            host_id,
+            config,
+            jump_configs,
+            command,
+            timeout_secs,
+            None,
+            None,
+        )
+        .await
     }
 
+    pub async fn execute_with_result_cancellable_async(
+        &self,
+        host_id: &str,
+        config: &SshConfig,
+        jump_configs: &[(String, SshConfig)],
+        command: &str,
+        timeout_secs: u64,
+        cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    ) -> Result<ExecResult, String> {
+        self.execute_with_result_inner(
+            host_id,
+            config,
+            jump_configs,
+            command,
+            timeout_secs,
+            None,
+            cancel_rx,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn execute_with_result_inner(
         &self,
         host_id: &str,
@@ -1386,6 +1678,7 @@ impl SshConnectionRegistry {
         command: &str,
         timeout_secs: u64,
         exec_timeout_secs: Option<u64>,
+        mut cancel_rx: Option<&mut tokio::sync::watch::Receiver<bool>>,
     ) -> Result<ExecResult, String> {
         let start = Instant::now();
         let conn = if jump_configs.is_empty() {
@@ -1401,6 +1694,7 @@ impl SshConnectionRegistry {
             timeout_secs,
             exec_timeout_secs,
             start,
+            cancel_rx.as_deref_mut(),
         )
         .await
         {
@@ -1409,6 +1703,7 @@ impl SshConnectionRegistry {
                 // 命令已发送 exec（或随后读取阶段失败），绝不重连二次下发非幂等命令
                 Err(err)
             }
+            Err(SharedExecError::ChannelOpen(err)) if err == "[已取消]" => Err(err),
             Err(SharedExecError::ChannelOpen(err)) => {
                 eprintln!(
                     "[SSH Registry] Shared connection failed for {} before exec (opening channel): {}; reconnecting once",
@@ -1438,6 +1733,7 @@ impl SshConnectionRegistry {
                     timeout_secs,
                     exec_timeout_secs,
                     Instant::now(),
+                    cancel_rx,
                 )
                 .await
                 .map_err(SharedExecError::into_message)
@@ -1575,7 +1871,7 @@ impl SshConnectionRegistry {
             .map_err(|_| "打开 SFTP 会话超时 (30s)".to_string())??;
         Ok(PooledSftpSession {
             sftp,
-            lease: SharedSshChannelLease { connection: conn },
+            lease: SharedSshChannelLease::new(conn),
         })
     }
 
@@ -1606,7 +1902,7 @@ impl SshConnectionRegistry {
         Ok(PooledTerminalChannel {
             read_half,
             write_half,
-            lease: SharedSshChannelLease { connection: conn },
+            lease: SharedSshChannelLease::new(conn),
             connection_key,
         })
     }
@@ -1671,7 +1967,10 @@ impl SshConnectionRegistry {
             return None;
         }
 
-        if idle_duration > Duration::from_secs(30) && !conn.health_probe_async().await {
+        if !conn.has_active_sessions()
+            && idle_duration > Duration::from_secs(30)
+            && !conn.health_probe_async().await
+        {
             self.remove_if_same(key, &conn);
             self.prune_lock_if_idle(key);
             eprintln!(
@@ -2087,5 +2386,27 @@ mod tests {
         assert!(!cfg.preferred.cipher.contains(&russh::cipher::AES_128_CBC));
         assert!(!cfg.preferred.mac.contains(&russh::mac::HMAC_SHA1));
         assert!(!cfg.preferred.mac.contains(&russh::mac::HMAC_SHA1_ETM));
+    }
+
+    #[test]
+    fn build_socks5_connect_request_encodes_rfc1928_atyp_and_trims_host() {
+        let v4 = super::build_socks5_connect_request(" 127.0.0.1 ", 2222).unwrap();
+        assert_eq!(v4, vec![0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, 0x08, 0xae]);
+
+        let v6 = super::build_socks5_connect_request("[2001:db8::1]", 22).unwrap();
+        assert_eq!(v6[..4], [0x05, 0x01, 0x00, 0x04]);
+        assert_eq!(v6.len(), 22);
+        assert_eq!(&v6[20..22], &22u16.to_be_bytes());
+
+        let v6_bare = super::build_socks5_connect_request("  ::1 ", 443).unwrap();
+        assert_eq!(v6_bare[..4], [0x05, 0x01, 0x00, 0x04]);
+        assert_eq!(v6_bare.len(), 22);
+
+        let domain = super::build_socks5_connect_request(" example.com ", 22).unwrap();
+        assert_eq!(domain[..5], [0x05, 0x01, 0x00, 0x03, 11]);
+        assert_eq!(&domain[5..16], b"example.com");
+
+        assert!(super::build_socks5_connect_request("bad host", 22).is_err());
+        assert!(super::build_socks5_connect_request("bad\nhost", 22).is_err());
     }
 }

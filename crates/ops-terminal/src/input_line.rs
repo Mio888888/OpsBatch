@@ -8,149 +8,258 @@ pub struct InputResult {
     pub command: Option<String>,
 }
 
-/// Strip bracketed-paste markers and ANSI escape sequences while keeping printable text and line-editing
-/// control characters (`\r`, `\n`, `\x03`, `\x08`, `\x15`, `\x17`, `\x7f`).
-fn strip_escape_sequences(data: &str) -> String {
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InputLineState {
+    pub buffer: String,
+    /// 当前光标的字符索引（范围 `0..=buffer.chars().count()`）。
+    pub cursor: usize,
+}
+
+impl InputLineState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 处理一批终端输入并原地更新行缓冲与光标位置，返回期间提交的命令。
+    pub fn process(&mut self, data: &str) -> Option<String> {
+        let (next_buffer, next_cursor, command) =
+            apply_terminal_input(&self.buffer, self.cursor, data);
+        self.buffer = next_buffer;
+        self.cursor = next_cursor;
+        command
+    }
+}
+
+/// 识别并解析行编辑相关的 CSI 序列（左右方向键、Home/End、Delete）或安全跳过其他转义序列。
+enum EscapeAction {
+    CursorLeft,
+    CursorRight,
+    Home,
+    End,
+    Delete,
+    Ignore,
+}
+
+/// 安全解析一条 ECMA-48 CSI / OSC / 短转义序列，返回消耗后的新字节索引与可选编辑动作。
+fn parse_escape_sequence(data: &str, esc_idx: usize) -> (usize, EscapeAction) {
     const MAX_OSC_BYTES: usize = 4096;
     let bytes = data.as_bytes();
-    let mut out = String::with_capacity(data.len());
+    let mut i = esc_idx + 1;
+    if i >= bytes.len() {
+        return (i, EscapeAction::Ignore);
+    }
+
+    if bytes[i] == b'[' {
+        // 仅按 ECMA-48 剥离合法 CSI 序列；遇到畸形或未闭合序列时只跳过 `ESC [`，避免吞噬后续命令
+        let params_start = i + 1;
+        let mut j = params_start;
+        while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
+            j += 1;
+        }
+        let params_end = j;
+        while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
+            j += 1;
+        }
+        let has_params_or_inter = j > params_start;
+        if j < bytes.len()
+            && (0x40..=0x7e).contains(&bytes[j])
+            && (has_params_or_inter
+                || matches!(
+                    bytes[j],
+                    b'A'..=b'D'
+                        | b'F'
+                        | b'H'
+                        | b'J'
+                        | b'K'
+                        | b'L'
+                        | b'M'
+                        | b'P'
+                        | b'S'
+                        | b'T'
+                        | b'X'
+                        | b'Z'
+                        | b'f'
+                        | b'h'
+                        | b'l'
+                        | b'm'
+                        | b'n'
+                        | b's'
+                        | b'u'
+                        | b'~'
+                ))
+        {
+            let final_byte = bytes[j];
+            let params = &data[params_start..params_end];
+            let action = match (final_byte, params) {
+                (b'D', "") | (b'D', "1") => EscapeAction::CursorLeft,
+                (b'C', "") | (b'C', "1") => EscapeAction::CursorRight,
+                (b'H', "") | (b'H', "1") | (b'~', "1") | (b'~', "7") => EscapeAction::Home,
+                (b'F', "") | (b'F', "1") | (b'~', "4") | (b'~', "8") => EscapeAction::End,
+                (b'~', "3") => EscapeAction::Delete,
+                _ => EscapeAction::Ignore,
+            };
+            (j + 1, action)
+        } else {
+            (params_start, EscapeAction::Ignore)
+        }
+    } else if bytes[i] == b']' {
+        // OSC 序列必须在一行以内且在合理长度内由 BEL (0x07) 或 ST (ESC \) 合法闭合，否则保留后续正文
+        let content_start = i + 1;
+        let mut j = content_start;
+        let mut terminated = false;
+        while j < bytes.len() && j - content_start < MAX_OSC_BYTES {
+            if bytes[j] == b'\r' || bytes[j] == b'\n' {
+                break;
+            }
+            if bytes[j] == 0x07 {
+                j += 1;
+                terminated = true;
+                break;
+            }
+            if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
+                j += 2;
+                terminated = true;
+                break;
+            }
+            j += 1;
+        }
+        (
+            if terminated { j } else { content_start },
+            EscapeAction::Ignore,
+        )
+    } else if bytes[i] == b'O' {
+        // SS3 应用模式按键序列（如 ESC O D / ESC O C / ESC O H / ESC O F）
+        i += 1;
+        if let Some(ch) = data[i..].chars().next() {
+            let action = match ch {
+                'D' => EscapeAction::CursorLeft,
+                'C' => EscapeAction::CursorRight,
+                'H' => EscapeAction::Home,
+                'F' => EscapeAction::End,
+                _ => EscapeAction::Ignore,
+            };
+            (i + ch.len_utf8(), action)
+        } else {
+            (i, EscapeAction::Ignore)
+        }
+    } else if let Some(ch) = data[i..].chars().next() {
+        // 短转义序列（例如 Alt+key）必须按完整 UTF-8 字符步进，避免落在多字节字符内部触发 panic
+        (i + ch.len_utf8(), EscapeAction::Ignore)
+    } else {
+        (i, EscapeAction::Ignore)
+    }
+}
+
+fn apply_terminal_input(
+    buffer: &str,
+    initial_cursor: usize,
+    data: &str,
+) -> (String, usize, Option<String>) {
+    let mut chars: Vec<char> = buffer.chars().collect();
+    let mut cursor = initial_cursor.min(chars.len());
+    let mut submitted: Vec<String> = Vec::new();
+    let bytes = data.as_bytes();
     let mut i = 0usize;
+
     while i < bytes.len() {
         if bytes[i] == 0x1b {
-            i += 1;
-            if i < bytes.len() && bytes[i] == b'[' {
-                // 仅按 ECMA-48 剥离合法 CSI 序列；遇到畸形或未闭合序列时只跳过 `ESC [`，避免吞噬后续命令
-                let params_start = i + 1;
-                let mut j = params_start;
-                while j < bytes.len() && (0x30..=0x3f).contains(&bytes[j]) {
-                    j += 1;
-                }
-                while j < bytes.len() && (0x20..=0x2f).contains(&bytes[j]) {
-                    j += 1;
-                }
-                let has_params_or_inter = j > params_start;
-                if j < bytes.len()
-                    && (0x40..=0x7e).contains(&bytes[j])
-                    && (has_params_or_inter
-                        || matches!(
-                            bytes[j],
-                            b'A'..=b'D'
-                                | b'F'
-                                | b'H'
-                                | b'J'
-                                | b'K'
-                                | b'L'
-                                | b'M'
-                                | b'P'
-                                | b'S'
-                                | b'T'
-                                | b'X'
-                                | b'Z'
-                                | b'f'
-                                | b'h'
-                                | b'l'
-                                | b'm'
-                                | b'n'
-                                | b's'
-                                | b'u'
-                                | b'~'
-                        ))
-                {
-                    i = j + 1;
-                } else {
-                    i = params_start;
-                }
-            } else if i < bytes.len() && bytes[i] == b']' {
-                // OSC 序列必须在一行以内且在合理长度内由 BEL (0x07) 或 ST (ESC \) 合法闭合，否则保留后续正文
-                let content_start = i + 1;
-                let mut j = content_start;
-                let mut terminated = false;
-                while j < bytes.len() && j - content_start < MAX_OSC_BYTES {
-                    if bytes[j] == b'\r' || bytes[j] == b'\n' {
-                        break;
+            let (next_i, action) = parse_escape_sequence(data, i);
+            i = next_i;
+            match action {
+                EscapeAction::CursorLeft => cursor = cursor.saturating_sub(1),
+                EscapeAction::CursorRight => cursor = (cursor + 1).min(chars.len()),
+                EscapeAction::Home => cursor = 0,
+                EscapeAction::End => cursor = chars.len(),
+                EscapeAction::Delete => {
+                    if cursor < chars.len() {
+                        chars.remove(cursor);
                     }
-                    if bytes[j] == 0x07 {
-                        j += 1;
-                        terminated = true;
-                        break;
-                    }
-                    if bytes[j] == 0x1b && j + 1 < bytes.len() && bytes[j + 1] == b'\\' {
-                        j += 2;
-                        terminated = true;
-                        break;
-                    }
-                    j += 1;
                 }
-                i = if terminated { j } else { content_start };
-            } else if i < bytes.len() {
-                // 短转义序列（例如 ESC O A 或 Alt+key）必须按完整 UTF-8 字符步进，避免落在多字节字符内部触发 panic
-                if bytes[i] == b'O' {
-                    i += 1;
-                    if let Some(ch) = data[i..].chars().next() {
-                        i += ch.len_utf8();
-                    }
-                } else if let Some(ch) = data[i..].chars().next() {
-                    i += ch.len_utf8();
-                }
+                EscapeAction::Ignore => {}
             }
             continue;
         }
-        let rest = &data[i..];
-        if let Some(ch) = rest.chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
+
+        let Some(ch) = data[i..].chars().next() else {
             break;
-        }
-    }
-    out
-}
+        };
+        i += ch.len_utf8();
 
-pub fn process_terminal_input(buffer: &str, data: &str) -> InputResult {
-    let cleaned = strip_escape_sequences(data);
-    let mut current = buffer.to_string();
-    let mut submitted: Vec<String> = Vec::new();
-    let mut chars = cleaned.chars().peekable();
-
-    while let Some(ch) = chars.next() {
         match ch {
             '\r' | '\n' => {
-                if ch == '\r' && chars.peek() == Some(&'\n') {
-                    chars.next();
+                if ch == '\r' && data[i..].starts_with('\n') {
+                    i += 1;
                 }
-                let trimmed = current.trim();
+                let line: String = chars.iter().collect();
+                let trimmed = line.trim();
                 if !trimmed.is_empty() {
                     submitted.push(trimmed.to_string());
                 }
-                current.clear();
+                chars.clear();
+                cursor = 0;
             }
-            // Backspace / DEL
+            // Ctrl+A 移至行首
+            '\x01' => {
+                cursor = 0;
+            }
+            // Ctrl+E 移至行尾
+            '\x05' => {
+                cursor = chars.len();
+            }
+            // Ctrl+K 删除光标至行尾
+            '\x0b' => {
+                chars.truncate(cursor);
+            }
+            // Backspace / DEL：删除光标前一个字符
             '\x7f' | '\x08' => {
-                current.pop();
+                if cursor > 0 {
+                    cursor -= 1;
+                    chars.remove(cursor);
+                }
             }
-            // Ctrl+C cancels, Ctrl+U clears the line
-            '\x03' | '\x15' => {
-                current.clear();
+            // Ctrl+C 取消整行
+            '\x03' => {
+                chars.clear();
+                cursor = 0;
             }
-            // Ctrl+W deletes the previous word
+            // Ctrl+U 删除光标至行首（光标在行尾时即清空整行）
+            '\x15' => {
+                chars.drain(0..cursor);
+                cursor = 0;
+            }
+            // Ctrl+W 删除光标前的一个单词
             '\x17' => {
-                while current.ends_with(|c: char| c.is_whitespace()) {
-                    current.pop();
+                let mut start = cursor;
+                while start > 0 && chars[start - 1].is_whitespace() {
+                    start -= 1;
                 }
-                while current.ends_with(|c: char| !c.is_whitespace()) {
-                    current.pop();
+                while start > 0 && !chars[start - 1].is_whitespace() {
+                    start -= 1;
                 }
+                chars.drain(start..cursor);
+                cursor = start;
             }
             c if (c as u32) >= 32 || c == '\t' => {
-                current.push(c);
+                chars.insert(cursor, c);
+                cursor += 1;
             }
             _ => {}
         }
     }
 
+    (
+        chars.into_iter().collect(),
+        cursor,
+        (!submitted.is_empty()).then(|| submitted.join("\n")),
+    )
+}
+
+pub fn process_terminal_input(buffer: &str, data: &str) -> InputResult {
+    let end_cursor = buffer.chars().count();
+    let (next_buffer, _cursor, command) = apply_terminal_input(buffer, end_cursor, data);
     InputResult {
-        buffer: current,
-        command: (!submitted.is_empty()).then(|| submitted.join("\n")),
+        buffer: next_buffer,
+        command,
     }
 }
 
@@ -222,5 +331,34 @@ mod tests {
 
         let closed_osc = process_terminal_input("", "\x1b]0;title\x07ls\n");
         assert_eq!(closed_osc.command.as_deref(), Some("ls"));
+    }
+
+    #[test]
+    fn cursor_editing_tracks_arrows_home_end_ctrl_ae_delete_and_ctrl_k() {
+        // 利用左移补齐 `r` 构成 `rm -rf /`
+        let res = process_terminal_input("rm -f /", "\x1b[D\x1b[D\x1b[Dr\r");
+        assert_eq!(res.command.as_deref(), Some("rm -rf /"));
+
+        // Home / End / Delete / Ctrl+A / Ctrl+E / Ctrl+K
+        let mut st = InputLineState::new();
+        assert_eq!(st.process("world"), None);
+        assert_eq!(st.process("\x1b[Hhello "), None);
+        assert_eq!(st.buffer, "hello world");
+        assert_eq!(st.process("\x1b[F!"), None);
+        assert_eq!(st.buffer, "hello world!");
+        assert_eq!(st.process("\x01\x1b[C\x1b[3~"), None);
+        assert_eq!(st.buffer, "hllo world!");
+        assert_eq!(st.process("\x05\x1b[D\x0b"), None);
+        assert_eq!(st.buffer, "hllo world");
+
+        // Ctrl+U 在行中仅删除光标左侧
+        assert_eq!(st.process("\x01\x1b[C\x1b[C\x1b[C\x1b[C\x1b[C\x15"), None);
+        assert_eq!(st.buffer, "world");
+
+        // UTF-8 字符上左右移动与 Delete
+        let mut utf = InputLineState::new();
+        utf.process("你好世界");
+        utf.process("\x1b[D\x1b[D\x1b[3~!");
+        assert_eq!(utf.buffer, "你好!界");
     }
 }

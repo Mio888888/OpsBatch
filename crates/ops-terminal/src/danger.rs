@@ -25,8 +25,10 @@ fn ansi_or_control_re() -> &'static Regex {
 /// so multi-line or pasted dangerous commands cannot bypass regex rules.
 fn normalize_command_for_danger_check(cmd: &str) -> String {
     let stripped = ansi_or_control_re().replace_all(cmd, "");
-    let mut out = String::with_capacity(stripped.len());
-    for (idx, line) in stripped.split(['\r', '\n']).enumerate() {
+    // 先将 CRLF 合并为单个 LF，避免续行符 `\<CR><LF>` 被拆成两个换行而绕过反混淆
+    let crlf_normalized = stripped.replace("\r\n", "\n");
+    let mut out = String::with_capacity(crlf_normalized.len());
+    for (idx, line) in crlf_normalized.split(['\r', '\n']).enumerate() {
         if idx > 0 {
             out.push('\n');
         }
@@ -60,12 +62,127 @@ pub fn compile_danger_rules(rules: &[DangerRule]) -> Vec<CompiledDangerRule> {
         .collect()
 }
 
-/// 剥离 shell 命令中成对的引号混淆与转义反斜杠（例如 `\rm`、`r'm'`、`r"m"`、`'rm'`、`rm -'r'f`）。
+/// 剥离 shell 命令中成对的引号混淆、`$'\x..'` ANSI-C 引号、续行符（`\<换行>`）与转义反斜杠
+/// （例如 `\rm`、`r\<换行>m`、`r'm'`、`r"m"`、`$'\x72\x6d'`、`'rm'`、`rm -'r'f`）。
 fn deobfuscate_shell_quotes(input: &str) -> String {
     let chars: Vec<char> = input.chars().collect();
     let mut out = String::with_capacity(input.len());
     let mut i = 0usize;
     while i < chars.len() {
+        // 续行符 `\` + `\r\n` 或 `\` + `\n` 直接删除并拼接前后字符
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            if chars[i + 1] == '\n' {
+                i += 2;
+                continue;
+            }
+            if chars[i + 1] == '\r' && chars.get(i + 2) == Some(&'\n') {
+                i += 3;
+                continue;
+            }
+        }
+        // ANSI-C 引号 `$'...'`（支持 \xHH 十六进制、八进制及常见控制转义）
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'\'') {
+            let mut j = i + 2;
+            let mut bytes = Vec::new();
+            let mut closed = false;
+            while j < chars.len() {
+                if chars[j] == '\'' {
+                    closed = true;
+                    break;
+                }
+                if chars[j] == '\\' && j + 1 < chars.len() {
+                    let esc = chars[j + 1];
+                    match esc {
+                        'x' => {
+                            let mut val = 0u8;
+                            let mut digits = 0usize;
+                            let mut k = j + 2;
+                            while digits < 2 && k < chars.len() {
+                                if let Some(d) = chars[k].to_digit(16) {
+                                    val = (val << 4) | (d as u8);
+                                    digits += 1;
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if digits > 0 {
+                                bytes.push(val);
+                                j = k;
+                                continue;
+                            }
+                            bytes.push(b'x');
+                            j += 2;
+                        }
+                        '0'..='7' => {
+                            let mut val = 0u16;
+                            let mut digits = 0usize;
+                            let mut k = j + 1;
+                            while digits < 3 && k < chars.len() {
+                                if let Some(d) = chars[k].to_digit(8) {
+                                    val = (val << 3) | (d as u16);
+                                    digits += 1;
+                                    k += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            bytes.push((val & 0xff) as u8);
+                            j = k;
+                        }
+                        'n' => {
+                            bytes.push(b'\n');
+                            j += 2;
+                        }
+                        'r' => {
+                            bytes.push(b'\r');
+                            j += 2;
+                        }
+                        't' => {
+                            bytes.push(b'\t');
+                            j += 2;
+                        }
+                        'a' => {
+                            bytes.push(0x07);
+                            j += 2;
+                        }
+                        'b' => {
+                            bytes.push(0x08);
+                            j += 2;
+                        }
+                        'e' | 'E' => {
+                            bytes.push(0x1b);
+                            j += 2;
+                        }
+                        'f' => {
+                            bytes.push(0x0c);
+                            j += 2;
+                        }
+                        'v' => {
+                            bytes.push(0x0b);
+                            j += 2;
+                        }
+                        other => {
+                            let mut buf = [0u8; 4];
+                            bytes.extend_from_slice(other.encode_utf8(&mut buf).as_bytes());
+                            j += 2;
+                        }
+                    }
+                    continue;
+                }
+                let mut buf = [0u8; 4];
+                bytes.extend_from_slice(chars[j].encode_utf8(&mut buf).as_bytes());
+                j += 1;
+            }
+            if closed {
+                out.push_str(&String::from_utf8_lossy(&bytes));
+                i = j + 1;
+                continue;
+            }
+            out.push('$');
+            i += 1;
+            continue;
+        }
         match chars[i] {
             '\'' => {
                 if let Some(rel_end) = chars[i + 1..].iter().position(|&c| c == '\'') {
@@ -83,6 +200,14 @@ fn deobfuscate_shell_quotes(input: &str) -> String {
                 let mut closed = false;
                 while j < chars.len() {
                     if chars[j] == '\\' && j + 1 < chars.len() {
+                        if chars[j + 1] == '\n' {
+                            j += 2;
+                            continue;
+                        }
+                        if chars[j + 1] == '\r' && chars.get(j + 2) == Some(&'\n') {
+                            j += 3;
+                            continue;
+                        }
                         content.push(chars[j + 1]);
                         j += 2;
                         continue;
@@ -150,7 +275,7 @@ const DEFAULT_PATTERNS: &[(&str, &str, &str)] = &[
     (
         "builtin-dd",
         "dd overwrite",
-        r#"\bdd\s+(?:[^\n;|&]*\s)?(?:if=|of=/dev/)"#,
+        r#"\bdd\s+(?:[^\n;|&]*\s)?of=/dev/"#,
     ),
     ("builtin-mkfs", "mkfs", r#"\bmkfs(?:\.|\s+-t\s+)"#),
     (
@@ -179,7 +304,7 @@ const DEFAULT_PATTERNS: &[(&str, &str, &str)] = &[
     (
         "builtin-truncate",
         "truncate table",
-        r#"(?:TRUNCATE|truncate)\s+(?:TABLE|table)?\s*\w"#,
+        r#"(?i)\btruncate\s+table\s+\w"#,
     ),
     (
         "builtin-systemctl-critical",
@@ -340,8 +465,34 @@ mod tests {
             "'rm' -rf /",
             "rm -'r'f /",
             "rm -Rf /var/log",
+            "r\\\nm -rf /",
+            "r\\\r\nm -rf /",
+            "$'rm' -rf /",
+            "$'\\x72\\x6d' -rf /",
+            "rm $'-rf' /",
+            "TRUNCATE TABLE users",
+            "truncate table logs",
         ] {
             assert!(!hits(cmd).is_empty(), "expected {cmd:?} to be flagged");
         }
+    }
+
+    #[test]
+    fn tightened_dd_and_truncate_rules_avoid_false_positives() {
+        for benign in [
+            "truncate -s 0 app.log",
+            "truncate --size=0 /var/log/app.log",
+            "dd if=backup.img of=copy.img bs=4M",
+            "dd if=/dev/urandom of=/tmp/random.bin count=1",
+        ] {
+            assert!(
+                hits(benign).is_empty(),
+                "expected benign command {benign:?} not to be flagged, got {:?}",
+                hits(benign)
+            );
+        }
+        assert!(hits("dd if=/dev/zero of=/dev/sda").contains(&"dd overwrite".to_string()));
+        assert!(hits("dd of=/dev/nvme0n1 if=img").contains(&"dd overwrite".to_string()));
+        assert!(hits("truncate table orders").contains(&"truncate table".to_string()));
     }
 }

@@ -11,7 +11,7 @@ use tokio::task::JoinSet;
 
 use crate::ssh;
 use ops_core::db::Database;
-use ops_core::security::{clamp_execution_concurrency, reject_suspicious_local_path};
+use ops_core::security::clamp_execution_concurrency;
 
 const TRANSFER_CHUNK_SIZE: usize = 128 * 1024;
 const DEFAULT_TRANSFER_CONCURRENCY: usize = 4;
@@ -168,11 +168,7 @@ async fn resolve_firstdir_sftp(
             continue;
         }
         if entry.metadata().is_dir() {
-            if name.contains('/')
-                || name.contains('\\')
-                || name.contains("..")
-                || name.chars().any(|c| c == '\0' || c.is_control())
-            {
+            if !crate::sftp::is_safe_remote_entry_name(&name) {
                 return Err(format!("unsafe remote directory entry: {}", name));
             }
             dirs.push(name);
@@ -370,6 +366,9 @@ async fn download_file_streaming(
         .await
         .map_err(|_| "stat remote file timed out".to_string())?
         .map_err(|e| format!("stat remote file failed: {}", e))?;
+    if metadata.is_dir() {
+        return Err("无法将远端目录作为常规文件下载".to_string());
+    }
     let file_size = metadata.len();
 
     tokio::fs::create_dir_all(local_dir)
@@ -377,8 +376,9 @@ async fn download_file_streaming(
         .map_err(|e| format!("create local dir failed: {}", e))?;
     let file_name = Path::new(remote_path)
         .file_name()
-        .filter(|n| !n.is_empty() && *n != "." && *n != "..")
-        .unwrap_or_else(|| std::ffi::OsStr::new("downloaded"));
+        .and_then(|n| n.to_str())
+        .filter(|n| crate::sftp::is_safe_remote_entry_name(n))
+        .unwrap_or("downloaded");
     let local_file_path = local_dir.join(file_name);
     let part_path = crate::sftp::part_path_for(&local_file_path);
     let mut part_guard = crate::sftp::TempPartGuard::new(part_path.clone());
@@ -446,7 +446,7 @@ pub fn file_transfer_with_concurrency(
     request: TransferRequest,
     concurrency: Option<usize>,
 ) -> Result<String, String> {
-    reject_suspicious_local_path(&request.local_path)?;
+    crate::local_fs::validate_local_path_safety(&request.local_path)?;
     let direction = request.direction.trim().to_string();
     if direction != "upload" && direction != "download" {
         return Err(format!(

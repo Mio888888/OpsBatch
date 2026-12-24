@@ -49,7 +49,10 @@ trap 'rm -rf "${STAGE:-}"' EXIT
 cp -R "$APP" "$STAGE/"
 ln -s /Applications "$STAGE/Applications"
 rm -f "$DMG"
-hdiutil create -volname "OpsBatch $VERSION" -srcfolder "$STAGE" -ov -format UDZO "$DMG" >/dev/null
+# 显式计算映像容量并预留余量，同时使用 HFS+，避免 macOS 15 下 hdiutil 自动估算 APFS 临时映像偏小导致 No space left on device。
+STAGE_KB="$(du -sk "$STAGE" | awk '{print $1}')"
+DMG_SIZE_MB="$(( (STAGE_KB / 1024) + 64 ))"
+hdiutil create -volname "OpsBatch $VERSION" -srcfolder "$STAGE" -size "${DMG_SIZE_MB}m" -fs HFS+ -ov -format UDZO "$DMG" >/dev/null
 rm -rf "$STAGE"
 STAGE=""
 

@@ -360,7 +360,7 @@ fn build_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "vault_run_script",
-            "description": "Run a shell library script on one or more saved hosts over SSH (several hosts run side by side, up to 5 at a time) and return each host's output and exit status. If the run takes longer than wait_seconds it keeps running: use vault_get_script_run to follow it. A script that is already running on a host cannot be interrupted; vault_stop_script_run only skips the hosts that have not started yet. Subject to the permission mode and the command blocklist; the approval names the script, its risk and the hosts.",
+            "description": "Run a shell library script on one or more saved hosts over SSH (several hosts run side by side, up to 5 at a time) and return each host's output and exit status. If the run takes longer than wait_seconds it keeps running: use vault_get_script_run to follow it. Calling vault_stop_script_run skips hosts that have not started yet and cancels running execution channels (reporting [已取消] / exit_code -1). Subject to the permission mode and the command blocklist; the approval names the script, its risk and the hosts.",
             "inputSchema": {"type": "object", "properties": {
                 "script_id": {"type": "string", "description": "A script_id from vault_list_scripts (language shell; scripts that download from a URL are not supported)."},
                 "host_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "host_id values from vault_list_hosts."},
@@ -377,7 +377,7 @@ fn build_tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "vault_stop_script_run",
-            "description": "Stop a running script run: hosts that have not started yet are skipped; a script already running on a host cannot be interrupted and finishes on its own. Subject to the permission mode.",
+            "description": "Stop a running script run: hosts that have not started yet are skipped, and running SSH execution channels are cancelled and closed (reported as failed with [已取消]). Subject to the permission mode.",
             "inputSchema": {"type": "object", "properties": {
                 "run_id": {"type": "string", "description": "The run_id returned by vault_run_script."}
             }, "required": ["run_id"], "additionalProperties": false}

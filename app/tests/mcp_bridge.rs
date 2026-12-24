@@ -2163,19 +2163,17 @@ fn library_scripts_run_on_hosts_and_the_run_can_be_followed_and_stopped(cx: &mut
         "{}",
         text_of(&stopped)
     );
-    // the script was already running on its host, so it finishes by itself and the run completes
+    // 取消信号会立即中断运行中的执行通道并跳过未启动主机，最终标记为已取消
     let mut last = Value::Null;
-    wait_until(cx, "the slow run finished", |cx| {
+    wait_until(cx, "the slow run cancelled", |cx| {
         let v = call_plain(cx, port, "vault_get_script_run", json!({"run_id": slow_id}));
         last = serde_json::from_str(&text_of(&v)).unwrap_or(Value::Null);
         let _ = cx;
         last["status"] == "completed"
     });
-    assert_eq!(
-        last["hosts"][0]["output"].as_str().map(str::trim),
-        Some("woke-up"),
-        "{last}"
-    );
+    assert_eq!(last["hosts"][0]["status"], "failed", "{last}");
+    assert_eq!(last["hosts"][0]["exit_code"], -1, "{last}");
+    assert_eq!(last["hosts"][0]["output"], "[已取消]", "{last}");
 
     // observer mode refuses to run anything
     set_mode(cx, PermissionMode::Observer);

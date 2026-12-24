@@ -710,20 +710,21 @@ async fn batch_cancel_skips_unstarted_hosts_while_started_host_finishes() {
         .expect("history row");
     assert_eq!(
         (row.host_count, row.success_count, row.fail_count),
-        (2, 1, 1)
+        (2, 0, 2)
     );
 
     let details = execution::get_execution_detail(&fx.ctx.db, task_id)
         .await
         .unwrap();
     assert_eq!(details.len(), 2);
+    // 已启动的主机在收到取消信号后会被中断并关闭执行通道，与未启动主机一致标记为已取消
     let first = details
         .iter()
         .find(|d| d.host_id == fx.host_id)
         .expect("started host detail");
-    assert_eq!(first.status, "success");
-    assert_eq!(first.exit_code, 0);
-    assert_eq!(first.output.trim(), "still-finished");
+    assert_eq!(first.status, "failed");
+    assert_eq!(first.exit_code, -1);
+    assert_eq!(first.output, "[已取消]");
 
     let queued = details
         .iter()

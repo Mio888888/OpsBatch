@@ -986,7 +986,7 @@ async fn stop_script_run(
         .await
         .and_then(|r| r)
         .map_err(|e| format!("Could not stop the run: {e}"))?;
-    Ok(format!("Stop requested for run {run_id}: hosts that have not started are skipped; a script already running on a host finishes on its own."))
+    Ok(format!("Stop requested for run {run_id}: hosts that have not started are skipped, and running execution channels are cancelled and closed."))
 }
 
 #[cfg(test)]

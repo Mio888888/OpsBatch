@@ -655,6 +655,7 @@ fn verify_macos_app_bundle(app_dir: &Path) -> Result<(), String> {
 }
 
 #[cfg(any(target_os = "macos", all(unix, test)))]
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 #[derive(Debug)]
 enum SwapError {
     PermissionDenied(String),

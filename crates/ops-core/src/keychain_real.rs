@@ -1358,6 +1358,44 @@ pub fn delete_host_secrets(host_id: &str, endpoint_host_key: Option<&str>) -> Re
     default_vault().delete_batch(&items)
 }
 
+/// Verification helpers (`examples/vault_check.rs`): they only work while the keychain service is overridden, so they can
+/// never touch the item the Tauri build shares.
+#[doc(hidden)]
+#[cfg(not(test))]
+pub mod verification {
+    use super::*;
+
+    fn guard() -> Result<(), String> {
+        if system_keychain_service() == SERVICE_NAME {
+            return Err(format!("refusing to touch the shared keychain item: set {SERVICE_OVERRIDE_ENV} to a throw-away service name"));
+        }
+        Ok(())
+    }
+
+    /// Overwrites the system master-key item with a random key, which no longer opens the vault ("stale" key).
+    pub fn replace_system_master_key_with_random() -> Result<(), String> {
+        guard()?;
+        let key: Zeroizing<[u8; 32]> =
+            Zeroizing::new(aes_gcm::aead::Key::<Aes256Gcm>::generate().into());
+        write_system_vault_master_key(&key)
+    }
+
+    /// Removes the master-key item of the throw-away service.
+    pub fn delete_system_master_key() -> Result<(), String> {
+        guard()?;
+        let account = secret_account(KEY_LOCAL_VAULT_MASTER_KEY, "default");
+        let entry = Entry::new(system_keychain_service(), &account).map_err(|e| e.to_string())?;
+        match entry.delete_credential() {
+            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
+    pub fn master_key_account() -> String {
+        secret_account(KEY_LOCAL_VAULT_MASTER_KEY, "default")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2141,43 +2179,5 @@ mod tests {
         raw.extend_from_slice(&ciphertext);
         let err = decrypt_with_key("host_password:bad", &BASE64.encode(raw), &key).unwrap_err();
         assert!(matches!(err, SecretError::Backend(msg) if msg.contains("UTF-8")));
-    }
-}
-
-/// Verification helpers (`examples/vault_check.rs`): they only work while the keychain service is overridden, so they can
-/// never touch the item the Tauri build shares.
-#[doc(hidden)]
-#[cfg(not(test))]
-pub mod verification {
-    use super::*;
-
-    fn guard() -> Result<(), String> {
-        if system_keychain_service() == SERVICE_NAME {
-            return Err(format!("refusing to touch the shared keychain item: set {SERVICE_OVERRIDE_ENV} to a throw-away service name"));
-        }
-        Ok(())
-    }
-
-    /// Overwrites the system master-key item with a random key, which no longer opens the vault ("stale" key).
-    pub fn replace_system_master_key_with_random() -> Result<(), String> {
-        guard()?;
-        let key: Zeroizing<[u8; 32]> =
-            Zeroizing::new(aes_gcm::aead::Key::<Aes256Gcm>::generate().into());
-        write_system_vault_master_key(&key)
-    }
-
-    /// Removes the master-key item of the throw-away service.
-    pub fn delete_system_master_key() -> Result<(), String> {
-        guard()?;
-        let account = secret_account(KEY_LOCAL_VAULT_MASTER_KEY, "default");
-        let entry = Entry::new(system_keychain_service(), &account).map_err(|e| e.to_string())?;
-        match entry.delete_credential() {
-            Ok(()) | Err(KeyringError::NoEntry) => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    pub fn master_key_account() -> String {
-        secret_account(KEY_LOCAL_VAULT_MASTER_KEY, "default")
     }
 }

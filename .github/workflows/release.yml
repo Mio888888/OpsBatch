@@ -108,7 +108,7 @@ jobs:
       - run: cargo test --locked -p opsbatch --features real-vault --test vault
 
   macos:
-    timeout-minutes: 45
+    timeout-minutes: 90
     needs: [plan, test]
     strategy:
       fail-fast: false

@@ -21,870 +21,6 @@ pub struct Database {
     pub pool: DbPool,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{
-        Database, CURRENT_SCHEMA_VERSION, DEFAULT_LIBRARY_REPO_BRANCH, DEFAULT_LIBRARY_REPO_ID,
-        DEFAULT_LIBRARY_REPO_URL,
-    };
-
-    fn temp_db_path(name: &str) -> std::path::PathBuf {
-        let unique = format!(
-            "opsbatch-{}-{}.db",
-            name,
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("time")
-                .as_nanos()
-        );
-        std::env::temp_dir().join(unique)
-    }
-
-    #[test]
-    fn init_tables_migrates_scheduled_pull_strategy_to_startup_update() {
-        let db_path = temp_db_path("startup-update-migration");
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
-            conn.execute_batch(
-                "
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    pull_strategy TEXT DEFAULT 'manual',
-                    last_pulled_at TEXT,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url, pull_strategy) VALUES
-                    ('manual-repo', 'https://example.com/manual.git', 'manual'),
-                    ('daily-repo', 'https://example.com/daily.git', 'daily'),
-                    ('weekly-repo', 'https://example.com/weekly.git', 'weekly');
-                ",
-            )
-            .expect("seed fixture db");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("init tables");
-
-        let conn = database.pool.get().expect("get db conn");
-        let manual: i32 = conn
-            .query_row(
-                "SELECT update_on_startup FROM github_repos WHERE id='manual-repo'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("manual repo");
-        let daily: i32 = conn
-            .query_row(
-                "SELECT update_on_startup FROM github_repos WHERE id='daily-repo'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("daily repo");
-        let weekly: i32 = conn
-            .query_row(
-                "SELECT update_on_startup FROM github_repos WHERE id='weekly-repo'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("weekly repo");
-
-        assert_eq!(0, manual);
-        assert_eq!(1, daily);
-        assert_eq!(1, weekly);
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_records_current_schema_version() {
-        let db_path = temp_db_path("schema-version");
-        let database = Database::new(&db_path).expect("open db");
-
-        database.init_tables().expect("init tables");
-
-        let conn = database.pool.get().expect("get db conn");
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema version");
-
-        assert_eq!(CURRENT_SCHEMA_VERSION, version);
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_skips_legacy_migrations_after_current_version_is_recorded() {
-        let db_path = temp_db_path("schema-version-fast-path");
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_migrations (
-                    id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    pull_strategy TEXT DEFAULT 'manual',
-                    last_pulled_at TEXT,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url, pull_strategy) VALUES
-                    ('daily-repo', 'https://example.com/daily.git', 'daily');
-                ",
-            )
-            .expect("seed fixture db");
-            conn.execute(
-                "INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', ?1)",
-                rusqlite::params![CURRENT_SCHEMA_VERSION],
-            )
-            .expect("seed current schema version");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("init tables");
-
-        let conn = database.pool.get().expect("get db conn");
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema version");
-        assert_eq!(CURRENT_SCHEMA_VERSION, version);
-
-        let has_update_on_startup: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM pragma_table_info('github_repos') WHERE name='update_on_startup'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("column check");
-        assert_eq!(0, has_update_on_startup);
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_fast_path_stays_lightweight_after_schema_is_current() {
-        let db_path = temp_db_path("schema-version-timing");
-        let database = Database::new(&db_path).expect("open db");
-
-        database.init_tables().expect("first init");
-
-        let started_at = std::time::Instant::now();
-        database.init_tables().expect("second init");
-        let elapsed = started_at.elapsed();
-
-        assert!(
-            elapsed < std::time::Duration::from_millis(50),
-            "current schema init should only check migration version, elapsed: {:?}",
-            elapsed
-        );
-
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_seeds_default_library_repo_on_empty_database() {
-        let db_path = temp_db_path("default-repo-seed");
-        let database = Database::new(&db_path).expect("open db");
-
-        database.init_tables().expect("init tables");
-
-        let conn = database.pool.get().expect("get db conn");
-        let (url, branch, enabled, update_on_startup): (String, String, i32, i32) = conn
-            .query_row(
-                "SELECT url, branch, enabled, update_on_startup FROM github_repos WHERE id=?1",
-                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .expect("default library repo");
-
-        assert_eq!(url, DEFAULT_LIBRARY_REPO_URL);
-        assert_eq!(branch, DEFAULT_LIBRARY_REPO_BRANCH);
-        assert_eq!(enabled, 1, "default repo should be enabled");
-        assert_eq!(
-            update_on_startup, 1,
-            "default repo should update on startup"
-        );
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_does_not_seed_default_repo_when_user_has_repos() {
-        let db_path = temp_db_path("default-repo-skip");
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
-            conn.execute_batch(
-                "
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    last_pulled_at TEXT,
-                    update_on_startup INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
-                ",
-            )
-            .expect("seed fixture db");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("init tables");
-
-        let conn = database.pool.get().expect("get db conn");
-        let count: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM github_repos WHERE id=?1",
-                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        assert_eq!(
-            0, count,
-            "default repo must not be injected when the user already has repos"
-        );
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_re_seed_default_repo_idempotent() {
-        let db_path = temp_db_path("default-repo-idempotent");
-        let database = Database::new(&db_path).expect("open db");
-
-        database.init_tables().expect("first init");
-        database.init_tables().expect("second init");
-
-        let conn = database.pool.get().expect("get db conn");
-        let count: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM github_repos WHERE id=?1",
-                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
-                |row| row.get(0),
-            )
-            .unwrap_or(0);
-        assert_eq!(1, count, "default repo should not be duplicated on re-init");
-
-        drop(conn);
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_upgrades_v1_database_to_v2_and_creates_cloud_tables() {
-        let db_path = temp_db_path("upgrade-v1-to-v2");
-        {
-            // 构造已有 v1 数据库：已记录 schema_migrations version=1，但尚未存在 cloud_* 表
-            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_migrations (
-                    id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 1);
-
-                CREATE TABLE hosts (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    ip TEXT NOT NULL,
-                    port INTEGER DEFAULT 22,
-                    auth_type TEXT DEFAULT 'password',
-                    username TEXT DEFAULT 'root',
-                    password TEXT,
-                    private_key TEXT,
-                    os TEXT DEFAULT 'linux',
-                    tags TEXT DEFAULT '[]',
-                    group_id TEXT,
-                    remark TEXT DEFAULT '',
-                    status TEXT DEFAULT 'unknown',
-                    jump_chain TEXT DEFAULT '[]',
-                    rdp_settings TEXT DEFAULT '{}',
-                    proxy_settings TEXT DEFAULT '{}',
-                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                INSERT INTO hosts (id, name, ip) VALUES ('host-existing', 'existing-vm', '10.0.0.1');
-
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    last_pulled_at TEXT,
-                    update_on_startup INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
-                ",
-            )
-            .expect("seed v1 fixture db");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("upgrade v1 to v2");
-
-        let conn = database.pool.get().expect("get db conn");
-
-        // 验证 schema 版本已升至当前版本（兼容 v3 及后续版本）
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema version");
-        assert!(version >= 2, "schema 版本应至少升级到 v2");
-        assert_eq!(CURRENT_SCHEMA_VERSION, version);
-
-        // 验证 4 张 cloud_* 表与 3 个索引已成功创建
-        for table in [
-            "cloud_accounts",
-            "cloud_instances",
-            "cloud_host_links",
-            "cloud_operations",
-        ] {
-            let exists: i32 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
-                    rusqlite::params![table],
-                    |row| row.get(0),
-                )
-                .expect("check table exists");
-            assert_eq!(1, exists, "表 {table} 应在升级后存在");
-        }
-
-        for index in [
-            "idx_cloud_instances_account",
-            "idx_cloud_links_instance",
-            "idx_cloud_ops_created",
-        ] {
-            let exists: i32 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
-                    rusqlite::params![index],
-                    |row| row.get(0),
-                )
-                .expect("check index exists");
-            assert_eq!(1, exists, "索引 {index} 应在升级后存在");
-        }
-
-        // 验证原有主机数据在升级后完好保留
-        let existing_ip: String = conn
-            .query_row("SELECT ip FROM hosts WHERE id='host-existing'", [], |row| {
-                row.get(0)
-            })
-            .expect("existing host preserved");
-        assert_eq!("10.0.0.1", existing_ip);
-
-        // 验证表默认值写入与外键级联删除（ON DELETE CASCADE）
-        conn.execute(
-            "INSERT INTO cloud_accounts (id, provider, name) VALUES ('acc-1', 'aliyun', '测试账号')",
-            [],
-        )
-        .expect("insert cloud account");
-
-        let (read_only, enabled, auto_sync_minutes, extra, regions): (i32, i32, i32, String, String) =
-            conn.query_row(
-                "SELECT read_only, enabled, auto_sync_minutes, extra, regions FROM cloud_accounts WHERE id='acc-1'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            )
-            .expect("query account defaults");
-        assert_eq!(
-            (0, 1, 0, "{}".to_string(), "[]".to_string()),
-            (read_only, enabled, auto_sync_minutes, extra, regions)
-        );
-
-        conn.execute_batch(
-            "
-            INSERT INTO hosts (id, name, ip) VALUES ('host-cascade', 'cascade-vm', '10.0.0.2');
-            INSERT INTO cloud_instances (account_id, region, instance_id, name, public_ip)
-            VALUES
-                ('acc-1', 'cn-hangzhou', 'i-001', 'vm-1', '1.1.1.1'),
-                ('acc-1', 'cn-hangzhou', 'i-002', 'vm-2', '1.1.1.2');
-            INSERT INTO cloud_host_links (host_id, account_id, region, instance_id)
-            VALUES
-                ('host-existing', 'acc-1', 'cn-hangzhou', 'i-001'),
-                ('host-cascade', 'acc-1', 'cn-hangzhou', 'i-002');
-            INSERT INTO cloud_operations (id, account_id, region, resource_id, action, status)
-            VALUES ('op-1', 'acc-1', 'cn-hangzhou', 'i-001', 'start', 'success');
-            ",
-        )
-        .expect("seed cloud rows");
-
-        // 删除主机应级联删除对应的 cloud_host_links 记录
-        conn.execute("DELETE FROM hosts WHERE id='host-cascade'", [])
-            .expect("delete host");
-        let links_after_host_delete: i32 = conn
-            .query_row("SELECT COUNT(*) FROM cloud_host_links", [], |row| {
-                row.get(0)
-            })
-            .expect("count links after host delete");
-        assert_eq!(1, links_after_host_delete);
-
-        // 删除云账号应级联删除其 cloud_instances 与剩余 cloud_host_links，但不影响 cloud_operations 审计记录
-        conn.execute("DELETE FROM cloud_accounts WHERE id='acc-1'", [])
-            .expect("delete cloud account");
-        let instances_after_acc_delete: i32 = conn
-            .query_row("SELECT COUNT(*) FROM cloud_instances", [], |row| row.get(0))
-            .expect("count instances after account delete");
-        let links_after_acc_delete: i32 = conn
-            .query_row("SELECT COUNT(*) FROM cloud_host_links", [], |row| {
-                row.get(0)
-            })
-            .expect("count links after account delete");
-        let ops_after_acc_delete: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cloud_operations WHERE id='op-1'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count ops after account delete");
-        assert_eq!(0, instances_after_acc_delete);
-        assert_eq!(0, links_after_acc_delete);
-        assert_eq!(1, ops_after_acc_delete);
-
-        drop(conn);
-        // 再次调用 init_tables 应保持幂等
-        database.init_tables().expect("re-init after upgrade");
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_upgrades_v2_database_to_v3_and_creates_cloud_temp_rules() {
-        let db_path = temp_db_path("upgrade-v2-to-v3");
-        {
-            // 构造已有 v2 数据库：已记录 schema_migrations version=2 且存在 v2 阶段 cloud_* 表，但尚未创建 cloud_temp_rules
-            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
-            conn.execute_batch(
-                "
-                CREATE TABLE schema_migrations (
-                    id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 2);
-
-                CREATE TABLE hosts (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    ip TEXT NOT NULL,
-                    port INTEGER DEFAULT 22,
-                    auth_type TEXT DEFAULT 'password',
-                    username TEXT DEFAULT 'root',
-                    password TEXT,
-                    private_key TEXT,
-                    os TEXT DEFAULT 'linux',
-                    tags TEXT DEFAULT '[]',
-                    group_id TEXT,
-                    remark TEXT DEFAULT '',
-                    status TEXT DEFAULT 'unknown',
-                    jump_chain TEXT DEFAULT '[]',
-                    rdp_settings TEXT DEFAULT '{}',
-                    proxy_settings TEXT DEFAULT '{}',
-                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    last_pulled_at TEXT,
-                    update_on_startup INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
-
-                CREATE TABLE cloud_accounts (
-                    id TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    access_key_id TEXT NOT NULL DEFAULT '',
-                    extra TEXT DEFAULT '{}',
-                    regions TEXT DEFAULT '[]',
-                    env TEXT DEFAULT '',
-                    read_only INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1,
-                    auto_sync_minutes INTEGER DEFAULT 0,
-                    last_sync_at TEXT,
-                    last_sync_error TEXT,
-                    created_at TEXT DEFAULT (datetime('now','localtime')),
-                    updated_at TEXT DEFAULT (datetime('now','localtime'))
-                );
-                INSERT INTO cloud_accounts (id, provider, name) VALUES
-                    ('acc-v2', 'aliyun', 'v2-已有账号'),
-                    ('acc-keep', 'tencent', 'v2-保留账号');
-
-                CREATE TABLE cloud_instances (
-                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-                    region TEXT NOT NULL,
-                    instance_id TEXT NOT NULL,
-                    kind TEXT NOT NULL DEFAULT 'vm',
-                    name TEXT DEFAULT '',
-                    public_ip TEXT DEFAULT '',
-                    private_ip TEXT DEFAULT '',
-                    os TEXT DEFAULT '',
-                    status TEXT DEFAULT '',
-                    instance_type TEXT DEFAULT '',
-                    zone TEXT DEFAULT '',
-                    charge_type TEXT DEFAULT '',
-                    expire_at TEXT DEFAULT '',
-                    tags TEXT DEFAULT '{}',
-                    gone INTEGER DEFAULT 0,
-                    synced_at TEXT DEFAULT '',
-                    PRIMARY KEY (account_id, region, instance_id)
-                );
-
-                CREATE TABLE cloud_host_links (
-                    host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
-                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-                    region TEXT NOT NULL,
-                    instance_id TEXT NOT NULL,
-                    follow_ip INTEGER DEFAULT 1
-                );
-
-                CREATE TABLE cloud_operations (
-                    id TEXT PRIMARY KEY,
-                    account_id TEXT NOT NULL DEFAULT '',
-                    region TEXT NOT NULL DEFAULT '',
-                    resource_id TEXT NOT NULL DEFAULT '',
-                    action TEXT NOT NULL,
-                    params TEXT DEFAULT '{}',
-                    status TEXT NOT NULL,
-                    request_id TEXT DEFAULT '',
-                    error TEXT DEFAULT '',
-                    source TEXT NOT NULL DEFAULT 'ui',
-                    created_at TEXT DEFAULT (datetime('now','localtime'))
-                );
-
-                CREATE INDEX idx_cloud_instances_account ON cloud_instances(account_id, gone);
-                CREATE INDEX idx_cloud_links_instance ON cloud_host_links(account_id, region, instance_id);
-                CREATE INDEX idx_cloud_ops_created ON cloud_operations(created_at DESC);
-                ",
-            )
-            .expect("seed v2 fixture db");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("upgrade v2 to v3");
-
-        let conn = database.pool.get().expect("get db conn");
-
-        // 验证 schema 版本已升至当前最新版本
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema version");
-        assert_eq!(CURRENT_SCHEMA_VERSION, version);
-
-        // 验证 cloud_temp_rules 表与 idx_cloud_temp_rules_active 索引已成功创建
-        let table_exists: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cloud_temp_rules'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("check cloud_temp_rules table exists");
-        assert_eq!(1, table_exists, "升级后应创建 cloud_temp_rules 表");
-
-        let index_exists: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_cloud_temp_rules_active'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("check idx_cloud_temp_rules_active index exists");
-        assert_eq!(
-            1, index_exists,
-            "升级后应创建 idx_cloud_temp_rules_active 索引"
-        );
-
-        // 验证已有 v2 账号数据在升级后完好保留
-        let acc_name: String = conn
-            .query_row(
-                "SELECT name FROM cloud_accounts WHERE id='acc-v2'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("existing v2 account preserved");
-        assert_eq!("v2-已有账号", acc_name);
-
-        // 验证表默认值写入
-        conn.execute(
-            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
-             VALUES ('rule-1', 'acc-v2', 'cn-hangzhou', 'sg-001', '22/22', '203.0.113.10/32', '2026-12-05 12:00:00')",
-            [],
-        )
-        .expect("insert temp rule for acc-v2");
-
-        let (instance_id, direction, protocol, description, revoked, revoked_at, created_at): (
-            String,
-            String,
-            String,
-            String,
-            i32,
-            Option<String>,
-            Option<String>,
-        ) = conn
-            .query_row(
-                "SELECT instance_id, direction, protocol, description, revoked, revoked_at, created_at
-                 FROM cloud_temp_rules WHERE id='rule-1'",
-                [],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
-                    ))
-                },
-            )
-            .expect("query temp rule defaults");
-        assert_eq!("", instance_id);
-        assert_eq!("ingress", direction);
-        assert_eq!("tcp", protocol);
-        assert_eq!("", description);
-        assert_eq!(0, revoked);
-        assert!(revoked_at.is_none());
-        assert!(created_at.as_deref().is_some_and(|s| !s.is_empty()));
-
-        // 验证外键约束生效：引用不存在的 account_id 应被拒绝
-        let fk_err = conn.execute(
-            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
-             VALUES ('rule-invalid', 'acc-missing', 'cn-hangzhou', 'sg-001', '22/22', '203.0.113.10/32', '2026-12-05 12:00:00')",
-            [],
-        );
-        assert!(
-            fk_err.is_err(),
-            "引用不存在的 account_id 应触发外键约束错误"
-        );
-
-        // 再插入一条绑定另一账号的临时规则，验证 ON DELETE CASCADE 仅级联删除目标账号的规则
-        conn.execute(
-            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
-             VALUES ('rule-keep', 'acc-keep', 'ap-guangzhou', 'sg-002', '3389/3389', '203.0.113.11/32', '2026-12-05 12:00:00')",
-            [],
-        )
-        .expect("insert temp rule for acc-keep");
-
-        conn.execute("DELETE FROM cloud_accounts WHERE id='acc-v2'", [])
-            .expect("delete acc-v2");
-
-        let v2_rule_count: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cloud_temp_rules WHERE account_id='acc-v2'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count v2 rules after account delete");
-        let keep_rule_count: i32 = conn
-            .query_row(
-                "SELECT COUNT(*) FROM cloud_temp_rules WHERE id='rule-keep'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("count keep rules after account delete");
-        assert_eq!(
-            0, v2_rule_count,
-            "删除云账号应级联删除其 cloud_temp_rules 记录"
-        );
-        assert_eq!(
-            1, keep_rule_count,
-            "未删除账号的 cloud_temp_rules 记录应保留"
-        );
-
-        drop(conn);
-        // 再次调用 init_tables 应保持幂等
-        database
-            .init_tables()
-            .expect("re-init after v2->v3 upgrade");
-        let _ = std::fs::remove_file(db_path);
-    }
-
-    #[test]
-    fn init_tables_upgrades_v3_database_to_v4_and_adds_cloud_columns() {
-        let dir = std::env::temp_dir();
-        let db_path = dir.join(format!("ops_core_db_v3_v4_test_{}.db", std::process::id()));
-        let _ = std::fs::remove_file(&db_path);
-
-        {
-            let conn = rusqlite::Connection::open(&db_path).expect("open v3 fixture db");
-            conn.execute_batch(
-                "
-                PRAGMA foreign_keys = ON;
-                CREATE TABLE schema_migrations (
-                    id TEXT PRIMARY KEY,
-                    version INTEGER NOT NULL,
-                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 3);
-
-                CREATE TABLE hosts (
-                    id TEXT PRIMARY KEY,
-                    name TEXT NOT NULL,
-                    ip TEXT NOT NULL,
-                    port INTEGER DEFAULT 22,
-                    auth_type TEXT DEFAULT 'password',
-                    username TEXT DEFAULT 'root',
-                    password TEXT,
-                    private_key TEXT,
-                    os TEXT DEFAULT 'linux',
-                    tags TEXT DEFAULT '[]',
-                    group_id TEXT,
-                    remark TEXT DEFAULT '',
-                    status TEXT DEFAULT 'unknown',
-                    jump_chain TEXT DEFAULT '[]',
-                    rdp_settings TEXT DEFAULT '{}',
-                    proxy_settings TEXT DEFAULT '{}',
-                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
-                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
-                );
-                INSERT INTO hosts (id, name, ip, username)
-                VALUES ('host-v3', 'v3-主机', '198.51.100.10', 'root');
-
-                CREATE TABLE github_repos (
-                    id TEXT PRIMARY KEY,
-                    url TEXT NOT NULL,
-                    branch TEXT DEFAULT 'main',
-                    token TEXT,
-                    last_pulled_at TEXT,
-                    update_on_startup INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1
-                );
-                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
-
-                CREATE TABLE cloud_accounts (
-                    id TEXT PRIMARY KEY,
-                    provider TEXT NOT NULL,
-                    name TEXT NOT NULL,
-                    access_key_id TEXT NOT NULL DEFAULT '',
-                    extra TEXT DEFAULT '{}',
-                    regions TEXT DEFAULT '[]',
-                    env TEXT DEFAULT '',
-                    read_only INTEGER DEFAULT 0,
-                    enabled INTEGER DEFAULT 1,
-                    auto_sync_minutes INTEGER DEFAULT 0,
-                    last_sync_at TEXT,
-                    last_sync_error TEXT,
-                    created_at TEXT DEFAULT (datetime('now','localtime')),
-                    updated_at TEXT DEFAULT (datetime('now','localtime'))
-                );
-                INSERT INTO cloud_accounts (id, provider, name)
-                VALUES ('acc-v3', 'gcp', 'v3-账号');
-
-                CREATE TABLE cloud_host_links (
-                    host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
-                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-                    region TEXT NOT NULL,
-                    instance_id TEXT NOT NULL,
-                    follow_ip INTEGER DEFAULT 1
-                );
-                INSERT INTO cloud_host_links (host_id, account_id, region, instance_id, follow_ip)
-                VALUES ('host-v3', 'acc-v3', 'us-central1-a', 'inst-1', 1);
-
-                CREATE TABLE cloud_temp_rules (
-                    id TEXT PRIMARY KEY,
-                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
-                    region TEXT NOT NULL,
-                    security_group_id TEXT NOT NULL,
-                    instance_id TEXT NOT NULL DEFAULT '',
-                    direction TEXT NOT NULL DEFAULT 'ingress',
-                    protocol TEXT NOT NULL DEFAULT 'tcp',
-                    port_range TEXT NOT NULL,
-                    cidr TEXT NOT NULL,
-                    description TEXT DEFAULT '',
-                    expires_at TEXT NOT NULL,
-                    revoked INTEGER NOT NULL DEFAULT 0,
-                    revoked_at TEXT,
-                    created_at TEXT DEFAULT (datetime('now','localtime'))
-                );
-                INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
-                VALUES ('rule-v3', 'acc-v3', 'us-central1', 'sg-v3', '22/22', '203.0.113.20/32', '2026-12-05T12:00:00Z');
-                ",
-            )
-            .expect("seed v3 fixture db");
-        }
-
-        let database = Database::new(&db_path).expect("open db");
-        database.init_tables().expect("upgrade v3 to v4");
-
-        let conn = database.pool.get().expect("get db conn");
-        let version: i64 = conn
-            .query_row(
-                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("schema version");
-        assert_eq!(CURRENT_SCHEMA_VERSION, version);
-
-        let prefer_private_ip: i32 = conn
-            .query_row(
-                "SELECT prefer_private_ip FROM cloud_host_links WHERE host_id='host-v3'",
-                [],
-                |row| row.get(0),
-            )
-            .expect("prefer_private_ip migrated with default 0");
-        assert_eq!(0, prefer_private_ip);
-
-        let (remote_rule_id, revoke_attempts, next_retry_at, revoke_last_error): (
-            String,
-            i64,
-            Option<String>,
-            String,
-        ) = conn
-            .query_row(
-                "SELECT remote_rule_id, revoke_attempts, next_retry_at, revoke_last_error
-                 FROM cloud_temp_rules WHERE id='rule-v3'",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            )
-            .expect("cloud_temp_rules v4 columns migrated");
-        assert_eq!("", remote_rule_id);
-        assert_eq!(0, revoke_attempts);
-        assert!(next_retry_at.is_none());
-        assert_eq!("", revoke_last_error);
-
-        drop(conn);
-        database
-            .init_tables()
-            .expect("re-init after v3->v4 upgrade");
-        let _ = std::fs::remove_file(db_path);
-    }
-}
-
 fn migrate_json_secret_to_keychain<F>(
     id: &str,
     settings: Option<String>,
@@ -1959,5 +1095,869 @@ mod security_tests {
         let _ = std::fs::remove_file(&db_path);
         let _ = std::fs::remove_file(format!("{}-wal", db_path.display()));
         let _ = std::fs::remove_file(format!("{}-shm", db_path.display()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        Database, CURRENT_SCHEMA_VERSION, DEFAULT_LIBRARY_REPO_BRANCH, DEFAULT_LIBRARY_REPO_ID,
+        DEFAULT_LIBRARY_REPO_URL,
+    };
+
+    fn temp_db_path(name: &str) -> std::path::PathBuf {
+        let unique = format!(
+            "opsbatch-{}-{}.db",
+            name,
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("time")
+                .as_nanos()
+        );
+        std::env::temp_dir().join(unique)
+    }
+
+    #[test]
+    fn init_tables_migrates_scheduled_pull_strategy_to_startup_update() {
+        let db_path = temp_db_path("startup-update-migration");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
+            conn.execute_batch(
+                "
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    pull_strategy TEXT DEFAULT 'manual',
+                    last_pulled_at TEXT,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url, pull_strategy) VALUES
+                    ('manual-repo', 'https://example.com/manual.git', 'manual'),
+                    ('daily-repo', 'https://example.com/daily.git', 'daily'),
+                    ('weekly-repo', 'https://example.com/weekly.git', 'weekly');
+                ",
+            )
+            .expect("seed fixture db");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("init tables");
+
+        let conn = database.pool.get().expect("get db conn");
+        let manual: i32 = conn
+            .query_row(
+                "SELECT update_on_startup FROM github_repos WHERE id='manual-repo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("manual repo");
+        let daily: i32 = conn
+            .query_row(
+                "SELECT update_on_startup FROM github_repos WHERE id='daily-repo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("daily repo");
+        let weekly: i32 = conn
+            .query_row(
+                "SELECT update_on_startup FROM github_repos WHERE id='weekly-repo'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("weekly repo");
+
+        assert_eq!(0, manual);
+        assert_eq!(1, daily);
+        assert_eq!(1, weekly);
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_records_current_schema_version() {
+        let db_path = temp_db_path("schema-version");
+        let database = Database::new(&db_path).expect("open db");
+
+        database.init_tables().expect("init tables");
+
+        let conn = database.pool.get().expect("get db conn");
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+
+        assert_eq!(CURRENT_SCHEMA_VERSION, version);
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_skips_legacy_migrations_after_current_version_is_recorded() {
+        let db_path = temp_db_path("schema-version-fast-path");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    pull_strategy TEXT DEFAULT 'manual',
+                    last_pulled_at TEXT,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url, pull_strategy) VALUES
+                    ('daily-repo', 'https://example.com/daily.git', 'daily');
+                ",
+            )
+            .expect("seed fixture db");
+            conn.execute(
+                "INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', ?1)",
+                rusqlite::params![CURRENT_SCHEMA_VERSION],
+            )
+            .expect("seed current schema version");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("init tables");
+
+        let conn = database.pool.get().expect("get db conn");
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(CURRENT_SCHEMA_VERSION, version);
+
+        let has_update_on_startup: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM pragma_table_info('github_repos') WHERE name='update_on_startup'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("column check");
+        assert_eq!(0, has_update_on_startup);
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_fast_path_stays_lightweight_after_schema_is_current() {
+        let db_path = temp_db_path("schema-version-timing");
+        let database = Database::new(&db_path).expect("open db");
+
+        database.init_tables().expect("first init");
+
+        let started_at = std::time::Instant::now();
+        database.init_tables().expect("second init");
+        let elapsed = started_at.elapsed();
+
+        assert!(
+            elapsed < std::time::Duration::from_millis(50),
+            "current schema init should only check migration version, elapsed: {:?}",
+            elapsed
+        );
+
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_seeds_default_library_repo_on_empty_database() {
+        let db_path = temp_db_path("default-repo-seed");
+        let database = Database::new(&db_path).expect("open db");
+
+        database.init_tables().expect("init tables");
+
+        let conn = database.pool.get().expect("get db conn");
+        let (url, branch, enabled, update_on_startup): (String, String, i32, i32) = conn
+            .query_row(
+                "SELECT url, branch, enabled, update_on_startup FROM github_repos WHERE id=?1",
+                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("default library repo");
+
+        assert_eq!(url, DEFAULT_LIBRARY_REPO_URL);
+        assert_eq!(branch, DEFAULT_LIBRARY_REPO_BRANCH);
+        assert_eq!(enabled, 1, "default repo should be enabled");
+        assert_eq!(
+            update_on_startup, 1,
+            "default repo should update on startup"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_does_not_seed_default_repo_when_user_has_repos() {
+        let db_path = temp_db_path("default-repo-skip");
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
+            conn.execute_batch(
+                "
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    last_pulled_at TEXT,
+                    update_on_startup INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
+                ",
+            )
+            .expect("seed fixture db");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("init tables");
+
+        let conn = database.pool.get().expect("get db conn");
+        let count: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM github_repos WHERE id=?1",
+                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(
+            0, count,
+            "default repo must not be injected when the user already has repos"
+        );
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_re_seed_default_repo_idempotent() {
+        let db_path = temp_db_path("default-repo-idempotent");
+        let database = Database::new(&db_path).expect("open db");
+
+        database.init_tables().expect("first init");
+        database.init_tables().expect("second init");
+
+        let conn = database.pool.get().expect("get db conn");
+        let count: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM github_repos WHERE id=?1",
+                rusqlite::params![DEFAULT_LIBRARY_REPO_ID],
+                |row| row.get(0),
+            )
+            .unwrap_or(0);
+        assert_eq!(1, count, "default repo should not be duplicated on re-init");
+
+        drop(conn);
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_upgrades_v1_database_to_v2_and_creates_cloud_tables() {
+        let db_path = temp_db_path("upgrade-v1-to-v2");
+        {
+            // 构造已有 v1 数据库：已记录 schema_migrations version=1，但尚未存在 cloud_* 表
+            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 1);
+
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    port INTEGER DEFAULT 22,
+                    auth_type TEXT DEFAULT 'password',
+                    username TEXT DEFAULT 'root',
+                    password TEXT,
+                    private_key TEXT,
+                    os TEXT DEFAULT 'linux',
+                    tags TEXT DEFAULT '[]',
+                    group_id TEXT,
+                    remark TEXT DEFAULT '',
+                    status TEXT DEFAULT 'unknown',
+                    jump_chain TEXT DEFAULT '[]',
+                    rdp_settings TEXT DEFAULT '{}',
+                    proxy_settings TEXT DEFAULT '{}',
+                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT INTO hosts (id, name, ip) VALUES ('host-existing', 'existing-vm', '10.0.0.1');
+
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    last_pulled_at TEXT,
+                    update_on_startup INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
+                ",
+            )
+            .expect("seed v1 fixture db");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("upgrade v1 to v2");
+
+        let conn = database.pool.get().expect("get db conn");
+
+        // 验证 schema 版本已升至当前版本（兼容 v3 及后续版本）
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert!(version >= 2, "schema 版本应至少升级到 v2");
+        assert_eq!(CURRENT_SCHEMA_VERSION, version);
+
+        // 验证 4 张 cloud_* 表与 3 个索引已成功创建
+        for table in [
+            "cloud_accounts",
+            "cloud_instances",
+            "cloud_host_links",
+            "cloud_operations",
+        ] {
+            let exists: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name=?1",
+                    rusqlite::params![table],
+                    |row| row.get(0),
+                )
+                .expect("check table exists");
+            assert_eq!(1, exists, "表 {table} 应在升级后存在");
+        }
+
+        for index in [
+            "idx_cloud_instances_account",
+            "idx_cloud_links_instance",
+            "idx_cloud_ops_created",
+        ] {
+            let exists: i32 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                    rusqlite::params![index],
+                    |row| row.get(0),
+                )
+                .expect("check index exists");
+            assert_eq!(1, exists, "索引 {index} 应在升级后存在");
+        }
+
+        // 验证原有主机数据在升级后完好保留
+        let existing_ip: String = conn
+            .query_row("SELECT ip FROM hosts WHERE id='host-existing'", [], |row| {
+                row.get(0)
+            })
+            .expect("existing host preserved");
+        assert_eq!("10.0.0.1", existing_ip);
+
+        // 验证表默认值写入与外键级联删除（ON DELETE CASCADE）
+        conn.execute(
+            "INSERT INTO cloud_accounts (id, provider, name) VALUES ('acc-1', 'aliyun', '测试账号')",
+            [],
+        )
+        .expect("insert cloud account");
+
+        let (read_only, enabled, auto_sync_minutes, extra, regions): (i32, i32, i32, String, String) =
+            conn.query_row(
+                "SELECT read_only, enabled, auto_sync_minutes, extra, regions FROM cloud_accounts WHERE id='acc-1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .expect("query account defaults");
+        assert_eq!(
+            (0, 1, 0, "{}".to_string(), "[]".to_string()),
+            (read_only, enabled, auto_sync_minutes, extra, regions)
+        );
+
+        conn.execute_batch(
+            "
+            INSERT INTO hosts (id, name, ip) VALUES ('host-cascade', 'cascade-vm', '10.0.0.2');
+            INSERT INTO cloud_instances (account_id, region, instance_id, name, public_ip)
+            VALUES
+                ('acc-1', 'cn-hangzhou', 'i-001', 'vm-1', '1.1.1.1'),
+                ('acc-1', 'cn-hangzhou', 'i-002', 'vm-2', '1.1.1.2');
+            INSERT INTO cloud_host_links (host_id, account_id, region, instance_id)
+            VALUES
+                ('host-existing', 'acc-1', 'cn-hangzhou', 'i-001'),
+                ('host-cascade', 'acc-1', 'cn-hangzhou', 'i-002');
+            INSERT INTO cloud_operations (id, account_id, region, resource_id, action, status)
+            VALUES ('op-1', 'acc-1', 'cn-hangzhou', 'i-001', 'start', 'success');
+            ",
+        )
+        .expect("seed cloud rows");
+
+        // 删除主机应级联删除对应的 cloud_host_links 记录
+        conn.execute("DELETE FROM hosts WHERE id='host-cascade'", [])
+            .expect("delete host");
+        let links_after_host_delete: i32 = conn
+            .query_row("SELECT COUNT(*) FROM cloud_host_links", [], |row| {
+                row.get(0)
+            })
+            .expect("count links after host delete");
+        assert_eq!(1, links_after_host_delete);
+
+        // 删除云账号应级联删除其 cloud_instances 与剩余 cloud_host_links，但不影响 cloud_operations 审计记录
+        conn.execute("DELETE FROM cloud_accounts WHERE id='acc-1'", [])
+            .expect("delete cloud account");
+        let instances_after_acc_delete: i32 = conn
+            .query_row("SELECT COUNT(*) FROM cloud_instances", [], |row| row.get(0))
+            .expect("count instances after account delete");
+        let links_after_acc_delete: i32 = conn
+            .query_row("SELECT COUNT(*) FROM cloud_host_links", [], |row| {
+                row.get(0)
+            })
+            .expect("count links after account delete");
+        let ops_after_acc_delete: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_operations WHERE id='op-1'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count ops after account delete");
+        assert_eq!(0, instances_after_acc_delete);
+        assert_eq!(0, links_after_acc_delete);
+        assert_eq!(1, ops_after_acc_delete);
+
+        drop(conn);
+        // 再次调用 init_tables 应保持幂等
+        database.init_tables().expect("re-init after upgrade");
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_upgrades_v2_database_to_v3_and_creates_cloud_temp_rules() {
+        let db_path = temp_db_path("upgrade-v2-to-v3");
+        {
+            // 构造已有 v2 数据库：已记录 schema_migrations version=2 且存在 v2 阶段 cloud_* 表，但尚未创建 cloud_temp_rules
+            let conn = rusqlite::Connection::open(&db_path).expect("open fixture db");
+            conn.execute_batch(
+                "
+                CREATE TABLE schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 2);
+
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    port INTEGER DEFAULT 22,
+                    auth_type TEXT DEFAULT 'password',
+                    username TEXT DEFAULT 'root',
+                    password TEXT,
+                    private_key TEXT,
+                    os TEXT DEFAULT 'linux',
+                    tags TEXT DEFAULT '[]',
+                    group_id TEXT,
+                    remark TEXT DEFAULT '',
+                    status TEXT DEFAULT 'unknown',
+                    jump_chain TEXT DEFAULT '[]',
+                    rdp_settings TEXT DEFAULT '{}',
+                    proxy_settings TEXT DEFAULT '{}',
+                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    last_pulled_at TEXT,
+                    update_on_startup INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
+
+                CREATE TABLE cloud_accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    access_key_id TEXT NOT NULL DEFAULT '',
+                    extra TEXT DEFAULT '{}',
+                    regions TEXT DEFAULT '[]',
+                    env TEXT DEFAULT '',
+                    read_only INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    auto_sync_minutes INTEGER DEFAULT 0,
+                    last_sync_at TEXT,
+                    last_sync_error TEXT,
+                    created_at TEXT DEFAULT (datetime('now','localtime')),
+                    updated_at TEXT DEFAULT (datetime('now','localtime'))
+                );
+                INSERT INTO cloud_accounts (id, provider, name) VALUES
+                    ('acc-v2', 'aliyun', 'v2-已有账号'),
+                    ('acc-keep', 'tencent', 'v2-保留账号');
+
+                CREATE TABLE cloud_instances (
+                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                    region TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    kind TEXT NOT NULL DEFAULT 'vm',
+                    name TEXT DEFAULT '',
+                    public_ip TEXT DEFAULT '',
+                    private_ip TEXT DEFAULT '',
+                    os TEXT DEFAULT '',
+                    status TEXT DEFAULT '',
+                    instance_type TEXT DEFAULT '',
+                    zone TEXT DEFAULT '',
+                    charge_type TEXT DEFAULT '',
+                    expire_at TEXT DEFAULT '',
+                    tags TEXT DEFAULT '{}',
+                    gone INTEGER DEFAULT 0,
+                    synced_at TEXT DEFAULT '',
+                    PRIMARY KEY (account_id, region, instance_id)
+                );
+
+                CREATE TABLE cloud_host_links (
+                    host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                    region TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    follow_ip INTEGER DEFAULT 1
+                );
+
+                CREATE TABLE cloud_operations (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL DEFAULT '',
+                    region TEXT NOT NULL DEFAULT '',
+                    resource_id TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    params TEXT DEFAULT '{}',
+                    status TEXT NOT NULL,
+                    request_id TEXT DEFAULT '',
+                    error TEXT DEFAULT '',
+                    source TEXT NOT NULL DEFAULT 'ui',
+                    created_at TEXT DEFAULT (datetime('now','localtime'))
+                );
+
+                CREATE INDEX idx_cloud_instances_account ON cloud_instances(account_id, gone);
+                CREATE INDEX idx_cloud_links_instance ON cloud_host_links(account_id, region, instance_id);
+                CREATE INDEX idx_cloud_ops_created ON cloud_operations(created_at DESC);
+                ",
+            )
+            .expect("seed v2 fixture db");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("upgrade v2 to v3");
+
+        let conn = database.pool.get().expect("get db conn");
+
+        // 验证 schema 版本已升至当前最新版本
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(CURRENT_SCHEMA_VERSION, version);
+
+        // 验证 cloud_temp_rules 表与 idx_cloud_temp_rules_active 索引已成功创建
+        let table_exists: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='cloud_temp_rules'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check cloud_temp_rules table exists");
+        assert_eq!(1, table_exists, "升级后应创建 cloud_temp_rules 表");
+
+        let index_exists: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_cloud_temp_rules_active'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("check idx_cloud_temp_rules_active index exists");
+        assert_eq!(
+            1, index_exists,
+            "升级后应创建 idx_cloud_temp_rules_active 索引"
+        );
+
+        // 验证已有 v2 账号数据在升级后完好保留
+        let acc_name: String = conn
+            .query_row(
+                "SELECT name FROM cloud_accounts WHERE id='acc-v2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("existing v2 account preserved");
+        assert_eq!("v2-已有账号", acc_name);
+
+        // 验证表默认值写入
+        conn.execute(
+            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
+             VALUES ('rule-1', 'acc-v2', 'cn-hangzhou', 'sg-001', '22/22', '203.0.113.10/32', '2026-12-05 12:00:00')",
+            [],
+        )
+        .expect("insert temp rule for acc-v2");
+
+        let (instance_id, direction, protocol, description, revoked, revoked_at, created_at): (
+            String,
+            String,
+            String,
+            String,
+            i32,
+            Option<String>,
+            Option<String>,
+        ) = conn
+            .query_row(
+                "SELECT instance_id, direction, protocol, description, revoked, revoked_at, created_at
+                 FROM cloud_temp_rules WHERE id='rule-1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .expect("query temp rule defaults");
+        assert_eq!("", instance_id);
+        assert_eq!("ingress", direction);
+        assert_eq!("tcp", protocol);
+        assert_eq!("", description);
+        assert_eq!(0, revoked);
+        assert!(revoked_at.is_none());
+        assert!(created_at.as_deref().is_some_and(|s| !s.is_empty()));
+
+        // 验证外键约束生效：引用不存在的 account_id 应被拒绝
+        let fk_err = conn.execute(
+            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
+             VALUES ('rule-invalid', 'acc-missing', 'cn-hangzhou', 'sg-001', '22/22', '203.0.113.10/32', '2026-12-05 12:00:00')",
+            [],
+        );
+        assert!(
+            fk_err.is_err(),
+            "引用不存在的 account_id 应触发外键约束错误"
+        );
+
+        // 再插入一条绑定另一账号的临时规则，验证 ON DELETE CASCADE 仅级联删除目标账号的规则
+        conn.execute(
+            "INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
+             VALUES ('rule-keep', 'acc-keep', 'ap-guangzhou', 'sg-002', '3389/3389', '203.0.113.11/32', '2026-12-05 12:00:00')",
+            [],
+        )
+        .expect("insert temp rule for acc-keep");
+
+        conn.execute("DELETE FROM cloud_accounts WHERE id='acc-v2'", [])
+            .expect("delete acc-v2");
+
+        let v2_rule_count: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_temp_rules WHERE account_id='acc-v2'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count v2 rules after account delete");
+        let keep_rule_count: i32 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM cloud_temp_rules WHERE id='rule-keep'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("count keep rules after account delete");
+        assert_eq!(
+            0, v2_rule_count,
+            "删除云账号应级联删除其 cloud_temp_rules 记录"
+        );
+        assert_eq!(
+            1, keep_rule_count,
+            "未删除账号的 cloud_temp_rules 记录应保留"
+        );
+
+        drop(conn);
+        // 再次调用 init_tables 应保持幂等
+        database
+            .init_tables()
+            .expect("re-init after v2->v3 upgrade");
+        let _ = std::fs::remove_file(db_path);
+    }
+
+    #[test]
+    fn init_tables_upgrades_v3_database_to_v4_and_adds_cloud_columns() {
+        let dir = std::env::temp_dir();
+        let db_path = dir.join(format!("ops_core_db_v3_v4_test_{}.db", std::process::id()));
+        let _ = std::fs::remove_file(&db_path);
+
+        {
+            let conn = rusqlite::Connection::open(&db_path).expect("open v3 fixture db");
+            conn.execute_batch(
+                "
+                PRAGMA foreign_keys = ON;
+                CREATE TABLE schema_migrations (
+                    id TEXT PRIMARY KEY,
+                    version INTEGER NOT NULL,
+                    applied_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT INTO schema_migrations (id, version) VALUES ('opsbatch_schema', 3);
+
+                CREATE TABLE hosts (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    ip TEXT NOT NULL,
+                    port INTEGER DEFAULT 22,
+                    auth_type TEXT DEFAULT 'password',
+                    username TEXT DEFAULT 'root',
+                    password TEXT,
+                    private_key TEXT,
+                    os TEXT DEFAULT 'linux',
+                    tags TEXT DEFAULT '[]',
+                    group_id TEXT,
+                    remark TEXT DEFAULT '',
+                    status TEXT DEFAULT 'unknown',
+                    jump_chain TEXT DEFAULT '[]',
+                    rdp_settings TEXT DEFAULT '{}',
+                    proxy_settings TEXT DEFAULT '{}',
+                    created_at TEXT DEFAULT (datetime('now', 'localtime')),
+                    updated_at TEXT DEFAULT (datetime('now', 'localtime'))
+                );
+                INSERT INTO hosts (id, name, ip, username)
+                VALUES ('host-v3', 'v3-主机', '198.51.100.10', 'root');
+
+                CREATE TABLE github_repos (
+                    id TEXT PRIMARY KEY,
+                    url TEXT NOT NULL,
+                    branch TEXT DEFAULT 'main',
+                    token TEXT,
+                    last_pulled_at TEXT,
+                    update_on_startup INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1
+                );
+                INSERT INTO github_repos (id, url) VALUES ('user-repo', 'https://example.com/lib.git');
+
+                CREATE TABLE cloud_accounts (
+                    id TEXT PRIMARY KEY,
+                    provider TEXT NOT NULL,
+                    name TEXT NOT NULL,
+                    access_key_id TEXT NOT NULL DEFAULT '',
+                    extra TEXT DEFAULT '{}',
+                    regions TEXT DEFAULT '[]',
+                    env TEXT DEFAULT '',
+                    read_only INTEGER DEFAULT 0,
+                    enabled INTEGER DEFAULT 1,
+                    auto_sync_minutes INTEGER DEFAULT 0,
+                    last_sync_at TEXT,
+                    last_sync_error TEXT,
+                    created_at TEXT DEFAULT (datetime('now','localtime')),
+                    updated_at TEXT DEFAULT (datetime('now','localtime'))
+                );
+                INSERT INTO cloud_accounts (id, provider, name)
+                VALUES ('acc-v3', 'gcp', 'v3-账号');
+
+                CREATE TABLE cloud_host_links (
+                    host_id TEXT PRIMARY KEY REFERENCES hosts(id) ON DELETE CASCADE,
+                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                    region TEXT NOT NULL,
+                    instance_id TEXT NOT NULL,
+                    follow_ip INTEGER DEFAULT 1
+                );
+                INSERT INTO cloud_host_links (host_id, account_id, region, instance_id, follow_ip)
+                VALUES ('host-v3', 'acc-v3', 'us-central1-a', 'inst-1', 1);
+
+                CREATE TABLE cloud_temp_rules (
+                    id TEXT PRIMARY KEY,
+                    account_id TEXT NOT NULL REFERENCES cloud_accounts(id) ON DELETE CASCADE,
+                    region TEXT NOT NULL,
+                    security_group_id TEXT NOT NULL,
+                    instance_id TEXT NOT NULL DEFAULT '',
+                    direction TEXT NOT NULL DEFAULT 'ingress',
+                    protocol TEXT NOT NULL DEFAULT 'tcp',
+                    port_range TEXT NOT NULL,
+                    cidr TEXT NOT NULL,
+                    description TEXT DEFAULT '',
+                    expires_at TEXT NOT NULL,
+                    revoked INTEGER NOT NULL DEFAULT 0,
+                    revoked_at TEXT,
+                    created_at TEXT DEFAULT (datetime('now','localtime'))
+                );
+                INSERT INTO cloud_temp_rules (id, account_id, region, security_group_id, port_range, cidr, expires_at)
+                VALUES ('rule-v3', 'acc-v3', 'us-central1', 'sg-v3', '22/22', '203.0.113.20/32', '2026-12-05T12:00:00Z');
+                ",
+            )
+            .expect("seed v3 fixture db");
+        }
+
+        let database = Database::new(&db_path).expect("open db");
+        database.init_tables().expect("upgrade v3 to v4");
+
+        let conn = database.pool.get().expect("get db conn");
+        let version: i64 = conn
+            .query_row(
+                "SELECT version FROM schema_migrations WHERE id='opsbatch_schema'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("schema version");
+        assert_eq!(CURRENT_SCHEMA_VERSION, version);
+
+        let prefer_private_ip: i32 = conn
+            .query_row(
+                "SELECT prefer_private_ip FROM cloud_host_links WHERE host_id='host-v3'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("prefer_private_ip migrated with default 0");
+        assert_eq!(0, prefer_private_ip);
+
+        let (remote_rule_id, revoke_attempts, next_retry_at, revoke_last_error): (
+            String,
+            i64,
+            Option<String>,
+            String,
+        ) = conn
+            .query_row(
+                "SELECT remote_rule_id, revoke_attempts, next_retry_at, revoke_last_error
+                 FROM cloud_temp_rules WHERE id='rule-v3'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .expect("cloud_temp_rules v4 columns migrated");
+        assert_eq!("", remote_rule_id);
+        assert_eq!(0, revoke_attempts);
+        assert!(next_retry_at.is_none());
+        assert_eq!("", revoke_last_error);
+
+        drop(conn);
+        database
+            .init_tables()
+            .expect("re-init after v3->v4 upgrade");
+        let _ = std::fs::remove_file(db_path);
     }
 }

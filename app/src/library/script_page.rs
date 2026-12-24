@@ -140,23 +140,13 @@ impl ScriptLibPage {
         view
     }
 
-    /// Saves the current content as a version (like the original), then opens the editor.
+    /// 打开脚本编辑弹窗（历史版本仅在真正点击保存时记录，避免单次编辑保存产生重复版本）。
     pub fn open_edit(
         &mut self,
         script: ScriptEntry,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Entity<ScriptEditDialog> {
-        self.store
-            .update(cx, |s, cx| {
-                s.save_script_version(
-                    script.id.clone(),
-                    script.content.clone(),
-                    t!("scriptLib.autoSaveBeforeEdit"),
-                    cx,
-                )
-            })
-            .detach();
         let store = self.store.clone();
         let view = cx.new(|cx| ScriptEditDialog::new(store, script.clone(), window, cx));
         let shown = view.clone();

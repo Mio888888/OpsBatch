@@ -55,6 +55,44 @@ pub struct DocumentChunk {
     pub position: i64,
 }
 
+/// 将超长文本按 UTF-8 字符边界安全切分，避免单行过长导致单个分块无限膨胀。
+fn flush_oversized_content(
+    chunks: &mut Vec<DocumentChunk>,
+    collection_id: &str,
+    heading: &str,
+    heading_level: u8,
+    position: &mut i64,
+    content: &mut String,
+    chunk_size: usize,
+) {
+    while content.len() >= chunk_size {
+        let mut split_at = chunk_size;
+        while split_at > 0 && !content.is_char_boundary(split_at) {
+            split_at -= 1;
+        }
+        if split_at == 0 {
+            split_at = content
+                .chars()
+                .next()
+                .map(char::len_utf8)
+                .unwrap_or(content.len());
+        }
+        let head = content[..split_at].trim().to_string();
+        if !head.is_empty() {
+            chunks.push(DocumentChunk {
+                id: uuid::Uuid::new_v4().to_string(),
+                collection_id: collection_id.to_string(),
+                content: head,
+                heading: heading.to_string(),
+                heading_level,
+                position: *position,
+            });
+            *position += 1;
+        }
+        content.drain(..split_at);
+    }
+}
+
 fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
     let mut chunks = Vec::new();
     let mut current_heading = String::new();
@@ -75,16 +113,15 @@ fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
                 in_fence = None;
             }
             if current_content.len() >= chunk_size {
-                chunks.push(DocumentChunk {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    collection_id: collection_id.to_string(),
-                    content: current_content.trim().to_string(),
-                    heading: current_heading.clone(),
-                    heading_level: current_level,
-                    position,
-                });
-                position += 1;
-                current_content.clear();
+                flush_oversized_content(
+                    &mut chunks,
+                    collection_id,
+                    &current_heading,
+                    current_level,
+                    &mut position,
+                    &mut current_content,
+                    chunk_size,
+                );
             }
             continue;
         }
@@ -102,16 +139,15 @@ fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
                 current_content.push_str(line);
                 current_content.push('\n');
                 if current_content.len() >= chunk_size {
-                    chunks.push(DocumentChunk {
-                        id: uuid::Uuid::new_v4().to_string(),
-                        collection_id: collection_id.to_string(),
-                        content: current_content.trim().to_string(),
-                        heading: current_heading.clone(),
-                        heading_level: current_level,
-                        position,
-                    });
-                    position += 1;
-                    current_content.clear();
+                    flush_oversized_content(
+                        &mut chunks,
+                        collection_id,
+                        &current_heading,
+                        current_level,
+                        &mut position,
+                        &mut current_content,
+                        chunk_size,
+                    );
                 }
                 continue;
             }
@@ -135,21 +171,31 @@ fn chunk_markdown(text: &str, collection_id: &str) -> Vec<DocumentChunk> {
             current_heading = caps[2].trim().to_string();
             current_content.push_str(line);
             current_content.push('\n');
+            if current_content.len() >= chunk_size {
+                flush_oversized_content(
+                    &mut chunks,
+                    collection_id,
+                    &current_heading,
+                    current_level,
+                    &mut position,
+                    &mut current_content,
+                    chunk_size,
+                );
+            }
         } else {
             current_content.push_str(line);
             current_content.push('\n');
 
             if current_content.len() >= chunk_size {
-                chunks.push(DocumentChunk {
-                    id: uuid::Uuid::new_v4().to_string(),
-                    collection_id: collection_id.to_string(),
-                    content: current_content.trim().to_string(),
-                    heading: current_heading.clone(),
-                    heading_level: current_level,
-                    position,
-                });
-                position += 1;
-                current_content.clear();
+                flush_oversized_content(
+                    &mut chunks,
+                    collection_id,
+                    &current_heading,
+                    current_level,
+                    &mut position,
+                    &mut current_content,
+                    chunk_size,
+                );
             }
         }
     }
@@ -495,6 +541,9 @@ pub fn rag_search(
 ) -> Result<Vec<SearchResult>, String> {
     let limit = clamp_rag_limit(limit);
     let query_tokens = tokenize(&query);
+    if query_tokens.is_empty() {
+        return Ok(Vec::new());
+    }
 
     // 两阶段查询：第一阶段仅读取 (id, tokens) 计算 RRF 排序，避免提前加载 5000 条正文与标题。
     let raw_chunks: Vec<(String, String)> = {
@@ -519,7 +568,8 @@ pub fn rag_search(
             }
         }
 
-        sql.push_str(" ORDER BY position DESC LIMIT 5000");
+        // 按 position 升序读取，避免 DESC 截断丢弃文档开头核心章节。
+        sql.push_str(" ORDER BY position ASC LIMIT 5000");
 
         let params: Vec<&dyn rusqlite::types::ToSql> =
             param_values.iter().map(|p| p.as_ref()).collect();
@@ -708,5 +758,15 @@ mod tests {
         assert!(chunks[0].content.contains("# comment 1"));
         assert!(chunks[0].content.contains("# comment 2"));
         assert_eq!(chunks[1].heading, "Next");
+    }
+
+    #[test]
+    fn chunk_markdown_splits_long_single_line_on_utf8_boundaries() {
+        let long_line = "中".repeat(1200);
+        let chunks = chunk_markdown(&long_line, "col-3");
+        assert!(chunks.len() >= 4, "应按字符边界切分为多段");
+        for chunk in &chunks {
+            assert!(chunk.content.len() <= 800);
+        }
     }
 }

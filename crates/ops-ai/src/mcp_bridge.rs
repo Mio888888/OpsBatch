@@ -530,7 +530,12 @@ impl HttpRequest {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
+enum ReadRequestError {
+    ChunkedUnsupported,
+    Io,
+}
+
+async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, ReadRequestError> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end = loop {
@@ -538,11 +543,14 @@ async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
             break pos + 4;
         }
         if buf.len() > 64 * 1024 {
-            return Err("headers too large".into());
+            return Err(ReadRequestError::Io);
         }
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| ReadRequestError::Io)?;
         if n == 0 {
-            return Err("closed".into());
+            return Err(ReadRequestError::Io);
         }
         buf.extend_from_slice(&tmp[..n]);
     };
@@ -558,19 +566,27 @@ async fn read_request(stream: &mut TcpStream) -> Result<HttpRequest, String> {
         .filter_map(|l| l.split_once(':'))
         .map(|(k, v)| (k.trim().to_string(), v.trim().to_string()))
         .collect();
+    if headers.iter().any(|(k, v)| {
+        k.eq_ignore_ascii_case("transfer-encoding") && v.to_ascii_lowercase().contains("chunked")
+    }) {
+        return Err(ReadRequestError::ChunkedUnsupported);
+    }
     let length = headers
         .iter()
         .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
         .and_then(|(_, v)| v.parse::<usize>().ok())
         .unwrap_or(0);
     if length > MAX_BODY {
-        return Err("body too large".into());
+        return Err(ReadRequestError::Io);
     }
     let mut body = buf[header_end..].to_vec();
     while body.len() < length {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        let n = stream
+            .read(&mut tmp)
+            .await
+            .map_err(|_| ReadRequestError::Io)?;
         if n == 0 {
-            return Err("closed".into());
+            return Err(ReadRequestError::Io);
         }
         body.extend_from_slice(&tmp[..n]);
     }
@@ -633,18 +649,74 @@ fn origin_allowed(origin: Option<&str>) -> bool {
     }
 }
 
+/// 校验 HTTP `Host` 头白名单（允许回环地址及当前监听的特定 IP），防止 DNS Rebinding 绕过 Origin 限制。
+fn host_allowed(host_header: Option<&str>, bound_ip: std::net::IpAddr) -> bool {
+    let Some(raw) = host_header.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    let host = if let Some(inner) = raw.strip_prefix('[') {
+        match inner.split_once(']') {
+            Some((h, rest)) => {
+                if !rest.is_empty()
+                    && !rest
+                        .strip_prefix(':')
+                        .is_some_and(|p| !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()))
+                {
+                    return false;
+                }
+                h
+            }
+            None => return false,
+        }
+    } else if let Some((h, p)) = raw.rsplit_once(':') {
+        if !p.is_empty() && p.chars().all(|c| c.is_ascii_digit()) {
+            h
+        } else {
+            raw
+        }
+    } else {
+        raw
+    };
+    if matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1" | "0.0.0.0"
+    ) {
+        return true;
+    }
+    !bound_ip.is_unspecified() && host.parse::<std::net::IpAddr>().ok() == Some(bound_ip)
+}
+
 async fn serve_connection(
     mut stream: TcpStream,
+    bound_ip: std::net::IpAddr,
     token: Arc<String>,
     calls: flume::Sender<BridgeCall>,
 ) {
     let request =
         match tokio::time::timeout(Duration::from_secs(30), read_request(&mut stream)).await {
             Ok(Ok(r)) => r,
+            Ok(Err(ReadRequestError::ChunkedUnsupported)) => {
+                return write_response(
+                    &mut stream,
+                    411,
+                    "Length Required",
+                    r#"{"error":"chunked transfer-encoding not supported, send Content-Length"}"#,
+                )
+                .await;
+            }
             _ => return,
         };
     if request.path.split('?').next() != Some("/mcp") {
         return write_response(&mut stream, 404, "Not Found", r#"{"error":"not found"}"#).await;
+    }
+    if !host_allowed(request.header("host"), bound_ip) {
+        return write_response(
+            &mut stream,
+            403,
+            "Forbidden",
+            r#"{"error":"host not allowed"}"#,
+        )
+        .await;
     }
     if !origin_allowed(request.header("origin")) {
         return write_response(
@@ -780,6 +852,7 @@ pub async fn start(
             }
         })?;
     let addr = listener.local_addr().map_err(|e| e.to_string())?;
+    let bound_ip = addr.ip();
     let (shutdown, mut stop) = watch::channel(false);
     let token = Arc::new(token);
     let limiter = Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS));
@@ -795,7 +868,7 @@ pub async fn start(
                             let calls = calls.clone();
                             tokio::spawn(async move {
                                 let _permit = permit;
-                                serve_connection(stream, token, calls).await;
+                                serve_connection(stream, bound_ip, token, calls).await;
                             });
                         }
                         Err(_) => {
@@ -843,11 +916,10 @@ pub fn write_discovery(
     token: &str,
 ) -> std::io::Result<()> {
     if let Some(dir) = path.parent() {
-        #[cfg(unix)]
-        let existed = dir.exists();
         std::fs::create_dir_all(dir)?;
+        // 无论 mcp/ 目录是否已存在，均在 Unix 下强制收敛为 0o700 仅当前用户可访问。
         #[cfg(unix)]
-        if !existed {
+        {
             use std::os::unix::fs::PermissionsExt;
             let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
         }

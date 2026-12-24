@@ -11,6 +11,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use futures::FutureExt as _;
 use gpui_kit::*;
 use ops_ai::mcp_bridge::{BridgeCall, BridgeHandle, ToolOutcome};
 use ops_ai::prefs::external_mcp::{self, ApprovalAlert, Mode};
@@ -33,6 +34,9 @@ pub enum BridgeStatus {
     Error(String),
 }
 
+/// MCP 审批卡片最大等待时间（5 分钟），超时自动拒绝以防挂死。
+pub(super) const APPROVAL_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
 pub struct McpBridge {
     status: BridgeStatus,
     handle: Option<BridgeHandle>,
@@ -41,6 +45,7 @@ pub struct McpBridge {
     last_call: Instant,
     calls: flume::Sender<BridgeCall>,
     prefs: Entity<PrefsStore>,
+    activity: Entity<McpActivity>,
     /// `<data dir>/mcp`: the discovery file and the launcher script live here.
     dir: std::path::PathBuf,
     launcher: Option<std::path::PathBuf>,
@@ -64,7 +69,11 @@ pub fn activity(cx: &App) -> Entity<McpActivity> {
 }
 
 pub fn shutdown_if_initialized(cx: &mut App) {
-    if let Some(bridge) = cx.try_global::<BridgeGlobal>().map(|g| g.bridge.clone()) {
+    let pair = cx
+        .try_global::<BridgeGlobal>()
+        .map(|g| (g.bridge.clone(), g.activity.clone()));
+    if let Some((bridge, activity)) = pair {
+        activity.update(cx, |a, cx| a.cancel_pending(cx));
         bridge.update(cx, |b, cx| {
             let gen = b.discovery_gen.fetch_add(1, Ordering::AcqRel) + 1;
             let discovery =
@@ -88,6 +97,7 @@ pub fn init(cx: &mut App) {
     let (tx, rx) = flume::unbounded::<BridgeCall>();
     let prefs = prefs_store::shared(cx);
     let activity = cx.new(|_| McpActivity::default());
+    let activity_for_bridge = activity.clone();
     let bridge = cx.new(|cx| {
         cx.observe(&prefs, |this: &mut McpBridge, prefs, cx| {
             let settings = prefs.read(cx).prefs().external_mcp.clone();
@@ -101,6 +111,7 @@ pub fn init(cx: &mut App) {
             last_call: Instant::now(),
             calls: tx,
             prefs: prefs.clone(),
+            activity: activity_for_bridge,
             dir: crate::services::core(cx).data_dir.join("mcp"),
             launcher: None,
             discovery_gen: Arc::new(AtomicU64::new(0)),
@@ -275,6 +286,8 @@ impl McpBridge {
     }
 
     fn stop(&mut self, status: BridgeStatus, cx: &mut Context<Self>) {
+        // 停止桥接时主动取消所有挂起的 Pending 审批卡片，避免客户端超时或卡片悬空。
+        self.activity.update(cx, |a, cx| a.cancel_pending(cx));
         let changed = self.handle.is_some()
             || self.desired.is_some()
             || self.launcher.is_some()
@@ -752,27 +765,53 @@ fn dispatch(call: BridgeCall, cx: &mut App) {
             });
             cx.spawn(async move |cx| {
                 let summary_for_detail = command.clone();
-                let outcome = execute(&id, session, command, timeout, cx).await;
-                let status = if outcome.is_error {
-                    if outcome.text.starts_with("Refused") || outcome.text.starts_with("Rejected") {
-                        Status::Denied
+                let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<ToolOutcome>();
+                let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+                let activity_exec = activity.clone();
+                let id_exec = id.clone();
+                cx.spawn(async move |cx| {
+                    let outcome = execute(&id_exec, session, command, timeout, cancel_rx, cx).await;
+                    let status = if outcome.is_error {
+                        if outcome.text.starts_with("Refused")
+                            || outcome.text.starts_with("Rejected")
+                        {
+                            Status::Denied
+                        } else {
+                            Status::Failed
+                        }
                     } else {
-                        Status::Failed
+                        Status::Done
+                    };
+                    let _ = cx.update(|cx| {
+                        activity_exec.update(cx, |a, cx| {
+                            a.finish(
+                                &id_exec,
+                                status,
+                                detail_of(&outcome.text, &summary_for_detail),
+                                cx,
+                            )
+                        })
+                    });
+                    let _ = outcome_tx.send(outcome);
+                })
+                .detach();
+
+                // 监听调用方 reply.closed()：客户端断开或超时时立即取消审批卡片。
+                let outcome = ops_core::rt::run(async move {
+                    let mut reply = reply;
+                    tokio::select! {
+                        res = outcome_rx => {
+                            if let Ok(o) = res {
+                                let _ = reply.send(o);
+                            }
+                        }
+                        _ = reply.closed() => {
+                            drop(cancel_tx);
+                        }
                     }
-                } else {
-                    Status::Done
-                };
-                cx.update(|cx| {
-                    activity.update(cx, |a, cx| {
-                        a.finish(
-                            &id,
-                            status,
-                            detail_of(&outcome.text, &summary_for_detail),
-                            cx,
-                        )
-                    })
-                });
-                let _ = reply.send(outcome);
+                })
+                .await;
+                let _ = outcome;
             })
             .detach();
         }
@@ -783,12 +822,57 @@ fn dispatch(call: BridgeCall, cx: &mut App) {
     }
 }
 
+/// 异步写入 AI 操作审计表（失败不影响主流程）。
+pub(super) fn record_audit(
+    core: ops_core::Core,
+    action_id: String,
+    event: &str,
+    command: String,
+    session_id: Option<String>,
+    host: Option<String>,
+    assessment: ops_ai::client::AiActionAssessment,
+) {
+    let event = event.to_string();
+    let _ = ops_core::rt::spawn_blocking(move || {
+        let _ = ops_ai::client::ai_record_action_event(
+            &core.db,
+            ops_ai::client::AiActionAuditEvent {
+                action_id,
+                event,
+                command,
+                conversation_id: Some("mcp-bridge".into()),
+                session_id,
+                host,
+                assessment,
+            },
+        );
+    });
+}
+
+/// 等待审批决策，并联动调用方断连 (`cancel_rx`) 与最大等待超时 (`APPROVAL_TIMEOUT`)。
+pub(super) async fn wait_for_approval(
+    rx: futures::channel::oneshot::Receiver<Decision>,
+    cancel_rx: futures::channel::oneshot::Receiver<()>,
+    cx: &mut AsyncApp,
+) -> Result<Decision, &'static str> {
+    let exec = cx.background_executor().clone();
+    let mut rx_fut = rx.fuse();
+    let mut cancel_fut = cancel_rx.fuse();
+    let mut timeout_fut = exec.timer(APPROVAL_TIMEOUT).fuse();
+    futures::select! {
+        res = rx_fut => res.map_err(|_| "Rejected: the approval request was cancelled."),
+        _ = cancel_fut => Err("Rejected: the MCP client disconnected."),
+        _ = timeout_fut => Err("Rejected: approval timed out after 5 minutes."),
+    }
+}
+
 /// Policy check, approval and the run of one `terminal_execute`.
 async fn execute(
     id: &str,
     session: Session,
     command: String,
     timeout: Option<u64>,
+    cancel_rx: futures::channel::oneshot::Receiver<()>,
     cx: &mut AsyncApp,
 ) -> ToolOutcome {
     let (core, limits, activity) = cx.update(|cx| {
@@ -798,12 +882,36 @@ async fn execute(
             activity(cx),
         )
     });
+    // 观察者模式最先硬拦截，避免在只读模式下触发多余审批或数据库评估。
+    if limits.permission_mode == PermissionMode::Observer {
+        let assessment = ops_ai::client::AiActionAssessment {
+            decision: ops_ai::client::AiActionDecision::Block,
+            risk_level: ops_ai::client::AiActionRiskLevel::High,
+            risk_score: 90,
+            matched_rule: "AI_OBSERVER_MODE".into(),
+            reason: "当前为观察者模式（只读），AI 不能执行任何命令。".into(),
+            capabilities: vec!["shell".into()],
+        };
+        let reason = assessment.reason.clone();
+        record_audit(
+            core,
+            id.to_string(),
+            "mcp_blocked",
+            command,
+            Some(session.id.clone()),
+            session.host_id.clone(),
+            assessment,
+        );
+        return ToolOutcome::error(format!("Refused by OpsBatch: {reason}"));
+    }
     let assess = command.clone();
-    let assessment =
-        ops_core::rt::run(async move { ops_ai::client::ai_assess_action(&core.db, assess) })
-            .await
-            .and_then(|r| r);
-    let assessment = match assessment {
+    let core_for_assess = core.clone();
+    let base_assessment = ops_core::rt::run(async move {
+        ops_ai::client::ai_assess_action_base(&core_for_assess.db, &assess)
+    })
+    .await
+    .and_then(|r| r);
+    let base_assessment = match base_assessment {
         Ok(a) => a,
         Err(e) => {
             return ToolOutcome::error(format!(
@@ -811,7 +919,24 @@ async fn execute(
             ))
         }
     };
+    // 叠加主线程内存中的最新 `limits` 与真实 `session_id` / `host_id` 作用域。
+    let assessment = ops_ai::client::apply_prefs_policy_with_context(
+        base_assessment,
+        &command,
+        &limits,
+        Some(&session.id),
+        session.host_id.as_deref(),
+    );
     if assessment.decision == ops_ai::client::AiActionDecision::Block {
+        record_audit(
+            core,
+            id.to_string(),
+            "mcp_blocked",
+            command,
+            Some(session.id.clone()),
+            session.host_id.clone(),
+            assessment.clone(),
+        );
         return ToolOutcome::error(format!("Refused by OpsBatch: {}", assessment.reason));
     }
     let needs_approval = assessment.decision != ops_ai::client::AiActionDecision::Safe
@@ -832,10 +957,14 @@ async fn execute(
             );
             rx
         });
-        match rx.await {
+        match wait_for_approval(rx, cancel_rx, cx).await {
             Ok(Decision::Approve) => {}
             Ok(Decision::AlwaysAllow) => {
                 let command = command.clone();
+                let session_scope = match session.host_id.as_deref() {
+                    Some(host_id) if !host_id.is_empty() => format!("host:{host_id}"),
+                    _ => session.id.clone(),
+                };
                 cx.update(|cx| {
                     let patterns = ops_ai::prefs::safety::always_allow_patterns(&command);
                     prefs_store::shared(cx).update(cx, |s, cx| {
@@ -843,6 +972,7 @@ async fn execute(
                             for pattern in patterns {
                                 let mut rule = ops_ai::prefs::safety::new_grant();
                                 rule.capability_id = "terminal.execute".into();
+                                rule.session_pattern = session_scope.clone();
                                 rule.command_pattern = Some(pattern);
                                 rule.note = Some("MCP".into());
                                 p.permission_grants.push(rule);
@@ -851,13 +981,43 @@ async fn execute(
                     });
                 });
             }
-            Ok(Decision::Reject) | Err(_) => {
+            Err(msg) => {
+                record_audit(
+                    core,
+                    id.to_string(),
+                    "mcp_rejected",
+                    command,
+                    Some(session.id.clone()),
+                    session.host_id.clone(),
+                    assessment,
+                );
+                return ToolOutcome::error(msg);
+            }
+            Ok(Decision::Reject) => {
+                record_audit(
+                    core,
+                    id.to_string(),
+                    "mcp_rejected",
+                    command,
+                    Some(session.id.clone()),
+                    session.host_id.clone(),
+                    assessment,
+                );
                 return ToolOutcome::error(
                     "Rejected: the user did not approve this command in OpsBatch.",
-                )
+                );
             }
         }
     }
+    record_audit(
+        core,
+        id.to_string(),
+        "mcp_executed",
+        command.clone(),
+        Some(session.id.clone()),
+        session.host_id.clone(),
+        assessment,
+    );
     let seconds = timeout
         .map(|t| t.clamp(1, 3600) as u32)
         .unwrap_or(limits.command_timeout);

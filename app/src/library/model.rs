@@ -182,7 +182,11 @@ impl CommandEntry {
         if self.url.is_empty() {
             self.command.clone()
         } else {
-            format!("curl -sSL '{}' | bash", self.url)
+            ops_library::params::build_remote_script_command(
+                &self.url,
+                &[],
+                &std::collections::HashMap::new(),
+            )
         }
     }
 }
@@ -260,7 +264,11 @@ impl ScriptEntry {
         if self.url.is_empty() {
             self.content.clone()
         } else {
-            format!("curl -sSL '{}' | bash", self.url)
+            ops_library::params::build_remote_script_command(
+                &self.url,
+                &[],
+                &std::collections::HashMap::new(),
+            )
         }
     }
 }
@@ -708,7 +716,12 @@ mod tests {
         let mut e = CommandEntry::from_row(&row("i", "ignored", "[]", "x"));
         assert_eq!(e.display_command(), "ignored");
         e.url = "https://x/y.sh".into();
-        assert_eq!(e.display_command(), "curl -sSL 'https://x/y.sh' | bash");
+        assert_eq!(e.display_command(), "curl -sSL -- 'https://x/y.sh' | bash");
+        e.url = "https://x/y.sh';id;#".into();
+        assert_eq!(
+            e.display_command(),
+            "curl -sSL -- 'https://x/y.sh'\\'';id;#' | bash"
+        );
     }
 
     #[test]

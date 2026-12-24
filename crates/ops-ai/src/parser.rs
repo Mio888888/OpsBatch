@@ -526,7 +526,8 @@ pub(crate) fn slice_balanced_json(content: &str, start: usize) -> Option<(String
                 depth += 1;
                 open_stack.push(ch);
             }
-            '}' | ']' => {
+            '}' | ']' if depth > 0 => {
+                // 忽略前置孤立右括号，避免 depth 变负导致后续合法 JSON 对象无法匹配。
                 depth -= 1;
                 open_stack.pop();
                 if depth == 0 {

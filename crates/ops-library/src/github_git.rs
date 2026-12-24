@@ -35,7 +35,7 @@ pub fn validate_branch_name(branch: &str) -> Result<(), String> {
 }
 
 /// Validate a git repository URL / local path against leading `-` option injection,
-/// Windows `cmd.exe` metacharacters, and control chars.
+/// whitespace, Windows `cmd.exe` metacharacters, and control chars.
 pub fn validate_repo_url(url: &str) -> Result<(), String> {
     let trimmed = url.trim();
     if trimmed.is_empty() {
@@ -45,9 +45,21 @@ pub fn validate_repo_url(url: &str) -> Result<(), String> {
         return Err(format!("非法仓库地址: {}", trimmed));
     }
     if trimmed.chars().any(|ch| {
-        ch.is_control() || ch == '\0' || matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!')
+        ch.is_control()
+            || ch.is_whitespace()
+            || ch == '\0'
+            || matches!(ch, '"' | '&' | '|' | '<' | '>' | '^' | '%' | '!')
     }) {
-        return Err("仓库地址包含非法字符或控制字符".to_string());
+        return Err("仓库地址包含非法字符、空白或控制字符".to_string());
+    }
+    Ok(())
+}
+
+/// 校验仓库地址：当携带 Token 时强制要求 `https://` 协议，无 Token 时允许本地目录路径以兼容测试。
+pub fn validate_repo_url_for_token(url: &str, has_token: bool) -> Result<(), String> {
+    validate_repo_url(url)?;
+    if has_token && !url.trim().to_ascii_lowercase().starts_with("https://") {
+        return Err("携带访问令牌的仓库地址必须使用 https:// 协议".to_string());
     }
     Ok(())
 }
@@ -197,6 +209,13 @@ fn run_git_command_with_timeout(
         command.current_dir(dir);
     }
     command
+        // 禁用符号链接检出与仓库钩子执行，防止恶意同步仓库触发本地任意代码执行。
+        .args([
+            "-c",
+            "core.symlinks=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+        ])
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -369,7 +388,7 @@ fn url_credentials_re() -> &'static Regex {
     })
 }
 
-fn redact_git_text(text: &str, secret: Option<&str>) -> String {
+pub(crate) fn redact_git_text(text: &str, secret: Option<&str>) -> String {
     let masked_urls = url_credentials_re()
         .replace_all(text, "${1}://[redacted]@")
         .into_owned();
@@ -385,7 +404,7 @@ pub fn run_system_git_clone(
     local_path: &Path,
     token: Option<&str>,
 ) -> Result<(), String> {
-    validate_repo_url(url)?;
+    validate_repo_url_for_token(url, token.is_some_and(|t| !t.is_empty()))?;
     validate_branch_name(branch)?;
     let auth = GitCliAuth::new(token)?;
     let args = build_git_clone_args(url, branch, local_path);
@@ -487,6 +506,11 @@ mod tests {
         assert!(validate_repo_url("https://example.com/a\"b.git").is_err());
         assert!(validate_repo_url("https://example.com/a?x=1&calc.exe").is_err());
         assert!(validate_repo_url("https://example.com/a|evil").is_err());
+        assert!(validate_repo_url("https://example.com/a b.git").is_err());
+        assert!(validate_repo_url_for_token("http://example.com/repo.git", true).is_err());
+        assert!(validate_repo_url_for_token("file:///tmp/repo", true).is_err());
+        assert!(validate_repo_url_for_token("https://example.com/repo.git", true).is_ok());
+        assert!(validate_repo_url_for_token("/tmp/local-repo", false).is_ok());
     }
 
     #[test]

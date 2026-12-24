@@ -61,11 +61,76 @@ pub fn parse_quick_action_params(command: &str) -> Vec<QuickActionParam> {
     out
 }
 
+/// 过滤控制字符与换行符，并根据占位符所在位置的引号上下文对参数值进行安全转义。
+fn sanitize_and_escape_param_value(raw: &str, quote_ctx: Option<char>) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| *ch != '\0' && !ch.is_control())
+        .collect();
+    if cleaned.is_empty() {
+        return cleaned;
+    }
+    match quote_ctx {
+        Some('\'') => cleaned.replace('\'', "'\\''"),
+        Some('"') => {
+            let mut out = String::with_capacity(cleaned.len());
+            for ch in cleaned.chars() {
+                if matches!(ch, '\\' | '"' | '$' | '`') {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out
+        }
+        _ => {
+            if is_safe_bare_shell_token(&cleaned) {
+                cleaned
+            } else {
+                quote_shell_arg(&cleaned)
+            }
+        }
+    }
+}
+
+/// 计算字符偏移 `target_byte` 之前的未闭合引号上下文（`None` / `Some('\'')` / `Some('"')`）。
+fn quote_context_at(command: &str, target_byte: usize) -> Option<char> {
+    let mut quote: Option<char> = None;
+    let mut chars = command[..target_byte.min(command.len())].chars().peekable();
+    while let Some(c) = chars.next() {
+        match quote {
+            Some('\'') => {
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                if c == '\\' {
+                    let _ = chars.next();
+                } else if c == '"' {
+                    quote = None;
+                }
+            }
+            _ => match c {
+                '\\' => {
+                    let _ = chars.next();
+                }
+                '\'' | '"' => quote = Some(c),
+                _ => {}
+            },
+        }
+    }
+    quote
+}
+
 pub fn replace_quick_action_params(command: &str, values: &HashMap<String, String>) -> String {
     placeholder_re()
-        .replace_all(command, |c: &regex::Captures| match values.get(&c[1]) {
-            Some(v) => v.clone(),
-            None => c.get(2).map(|m| m.as_str().to_string()).unwrap_or_default(),
+        .replace_all(command, |c: &regex::Captures| {
+            let start = c.get(0).map(|m| m.start()).unwrap_or(0);
+            let raw = match values.get(&c[1]) {
+                Some(v) => v.as_str(),
+                None => c.get(2).map(|m| m.as_str()).unwrap_or(""),
+            };
+            sanitize_and_escape_param_value(raw, quote_context_at(command, start))
         })
         .into_owned()
 }
@@ -187,8 +252,9 @@ pub fn resolve_command_params(
         .collect();
     dollar_param_re()
         .replace_all(command, |caps: &regex::Captures<'_>| {
+            let start = caps.get(0).map(|m| m.start()).unwrap_or(0);
             match resolved_map.get(&caps[1]) {
-                Some(val) => (*val).to_string(),
+                Some(val) => sanitize_and_escape_param_value(val, quote_context_at(command, start)),
                 None => caps[0].to_string(),
             }
         })
@@ -209,12 +275,65 @@ pub fn effective_command(
     }
 }
 
+/// 远程脚本预览抓取上限（512 KiB）。
+const MAX_REMOTE_SCRIPT_BYTES: usize = 512 * 1024;
+
+/// 拒绝访问本机回环、私网、链路本地及云元数据地址，防止 SSRF。
+fn check_url_not_private(url: &reqwest::Url) -> Result<(), String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("仅支持 http:// 或 https:// 脚本地址".to_string());
+    }
+    let Some(host) = url.host_str() else {
+        return Err("远程脚本地址缺少主机名".to_string());
+    };
+    let lower = host
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
+    if lower == "localhost" || lower.ends_with(".localhost") || lower == "metadata.google.internal"
+    {
+        return Err("出于安全考虑，禁止访问本地或内网脚本地址".to_string());
+    }
+    if let Ok(ip) = lower.parse::<std::net::IpAddr>() {
+        let blocked = match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || v4.is_unspecified()
+                    || v4.is_multicast()
+                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0xc0) == 64)
+            }
+            std::net::IpAddr::V6(v6) => {
+                v6.is_loopback()
+                    || v6.is_unspecified()
+                    || v6.is_multicast()
+                    || (v6.segments()[0] & 0xfe00) == 0xfc00
+                    || (v6.segments()[0] & 0xffc0) == 0xfe80
+            }
+        };
+        if blocked {
+            return Err("出于安全考虑，禁止访问本地或内网脚本地址".to_string());
+        }
+    }
+    Ok(())
+}
+
 fn shared_http_client() -> Result<&'static reqwest::Client, String> {
     static CLIENT: OnceLock<Result<reqwest::Client, String>> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            let redirect_policy = reqwest::redirect::Policy::custom(|attempt| {
+                if attempt.previous().len() >= 5 {
+                    return attempt.error("重定向次数过多");
+                }
+                if let Err(err) = check_url_not_private(attempt.url()) {
+                    return attempt.error(err);
+                }
+                attempt.follow()
+            });
             reqwest::Client::builder()
                 .timeout(Duration::from_secs(30))
+                .redirect(redirect_policy)
                 .build()
                 .map_err(|e| e.to_string())
         })
@@ -222,18 +341,13 @@ fn shared_http_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-/// Fetch the source of a remote script for the preview tab.
+/// 抓取远程脚本源码供预览（校验 URL、拦截内网/重定向 SSRF，并施加 512 KiB 流式大小上限）。
 pub async fn fetch_remote_script(url: &str) -> Result<String, String> {
-    let trimmed = url.trim();
-    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        return Err("仅支持 http:// 或 https:// 脚本地址".to_string());
-    }
+    let trimmed = validate_remote_script_url(url)?;
+    let parsed = reqwest::Url::parse(trimmed).map_err(|e| format!("无效的脚本地址: {e}"))?;
+    check_url_not_private(&parsed)?;
     let client = shared_http_client()?;
-    let resp = client
-        .get(trimmed)
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
+    let mut resp = client.get(parsed).send().await.map_err(|e| e.to_string())?;
     if !resp.status().is_success() {
         let s = resp.status();
         return Err(format!(
@@ -242,7 +356,25 @@ pub async fn fetch_remote_script(url: &str) -> Result<String, String> {
             s.canonical_reason().unwrap_or("")
         ));
     }
-    resp.text().await.map_err(|e| e.to_string())
+    if let Some(len) = resp.content_length() {
+        if len > MAX_REMOTE_SCRIPT_BYTES as u64 {
+            return Err(format!(
+                "远程脚本超过 {} KiB 上限",
+                MAX_REMOTE_SCRIPT_BYTES / 1024
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len().saturating_add(chunk.len()) > MAX_REMOTE_SCRIPT_BYTES {
+            return Err(format!(
+                "远程脚本超过 {} KiB 上限",
+                MAX_REMOTE_SCRIPT_BYTES / 1024
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    String::from_utf8(buf).map_err(|e| format!("远程脚本不是有效的 UTF-8 文本: {e}"))
 }
 
 #[cfg(test)]
@@ -400,6 +532,13 @@ mod tests {
             },
         ];
         let out = resolve_command_params("echo ${A} ${B}", &params, &vals(&[("A", "${B}")]));
-        assert_eq!(out, "echo ${B} secret");
+        assert_eq!(out, "echo '${B}' secret");
+
+        // 过滤控制字符/换行并对未加引号的注入参数安全转义
+        let injected = replace_quick_action_params(
+            "echo {{msg}} \"{{q}}\"",
+            &vals(&[("msg", "hi\n; id"), ("q", "a\"$(id)")]),
+        );
+        assert_eq!(injected, "echo 'hi; id' \"a\\\"\\$(id)\"");
     }
 }

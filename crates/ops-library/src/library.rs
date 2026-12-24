@@ -101,7 +101,7 @@ pub async fn update_command(db: &Database, command: CustomCommand) -> Result<(),
     tokio::task::spawn_blocking(move || {
         let conn = pool.get().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE commands SET name=?1, command=?2, category=?3, tags=?4, risk=?5, description=?6, platform=?7, parameters=?8, url=?9, starred=?10 WHERE id=?11",
+            "UPDATE commands SET name=?1, command=?2, category=?3, tags=?4, risk=?5, description=?6, platform=?7, parameters=?8, url=?9, starred=?10 WHERE id=?11 AND is_builtin=0",
             params![
                 command.name, command.command, command.category, command.tags,
                 command.risk, command.description, command.platform, command.parameters,
@@ -243,7 +243,7 @@ pub async fn update_script(db: &Database, script: CustomScript) -> Result<(), St
     tokio::task::spawn_blocking(move || {
         let conn = pool.get().map_err(|e| e.to_string())?;
         conn.execute(
-            "UPDATE scripts SET name=?1, language=?2, category=?3, tags=?4, risk=?5, description=?6, content=?7, parameters=?8, url=?9, platform=?10, starred=?11 WHERE id=?12",
+            "UPDATE scripts SET name=?1, language=?2, category=?3, tags=?4, risk=?5, description=?6, content=?7, parameters=?8, url=?9, platform=?10, starred=?11 WHERE id=?12 AND is_builtin=0",
             params![
                 script.name, script.language, script.category, script.tags,
                 script.risk, script.description, script.content, script.parameters,

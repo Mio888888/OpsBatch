@@ -15,7 +15,7 @@ use ops_cloud::{
 };
 use ops_core::db::Database;
 use ops_ssh::Ctx;
-use ops_workflow::executor::{CommandOutput, CommandSpec, WorkflowRuntime};
+use ops_workflow::executor::{CommandOutput, CommandSpec, WorkflowRuntime, CONFIRM_TIMEOUT_SECS};
 use ops_workflow::model::CloudActionConfig;
 
 use crate::batch_exec::OutputEvent;
@@ -96,7 +96,7 @@ impl WorkflowRuntime for AppRuntime {
         let done = self.ctx.events.subscribe(format!("exec:{task_id}:done"));
         exec::dispatch(
             self.ctx.clone(),
-            task_id,
+            task_id.clone(),
             host_ids.to_vec(),
             command.to_string(),
             10,
@@ -105,16 +105,52 @@ impl WorkflowRuntime for AppRuntime {
         )
         .await?;
 
-        // Wait for the done event, but never longer than the cap (a stuck host must not hang the workflow).
+        // 区分正常完成、超时与用户取消：超时或取消立即终止远端任务并强制返回失败（exit_code = 124），
+        // 避免卡死主机超时被误判为 success: true。
         let mut done_fut = done.recv_async().fuse();
         let mut cap = self
             .executor
             .timer(Duration::from_secs(spec.wait_cap_secs))
             .fuse();
-        futures::select! {
-            _ = done_fut => {}
-            _ = cap => {}
+        let cancel_flag = self.cancelled.clone();
+        let exec = self.executor.clone();
+        let mut cancel_watch = Box::pin(async move {
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                exec.timer(Duration::from_millis(100)).await;
+            }
+        })
+        .fuse();
+
+        let abort_reason: Option<&'static str> = futures::select! {
+            res = done_fut => match res {
+                Ok(_) => None,
+                Err(_) => Some("命令执行通道意外关闭"),
+            },
+            _ = cap => Some("命令执行超时"),
+            _ = cancel_watch => Some("用户取消"),
+        };
+
+        if let Some(reason) = abort_reason {
+            let _ = ops_ssh::execution::cancel_execution(&self.ctx.db, task_id).await;
+            let mut folded = fold_outputs(
+                outputs
+                    .try_iter()
+                    .filter_map(|ev| ev.parse::<OutputEvent>()),
+            );
+            folded.success = false;
+            folded.exit_code = 124;
+            if folded.output.is_empty() {
+                folded.output = reason.to_string();
+            } else {
+                folded.output.push('\n');
+                folded.output.push_str(reason);
+            }
+            return Ok(folded);
         }
+
         Ok(fold_outputs(
             outputs
                 .try_iter()
@@ -163,6 +199,9 @@ impl WorkflowRuntime for AppRuntime {
     }
 
     async fn confirm(&self, node_name: &str, description: &str) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         let (reply, answer) = oneshot::channel();
         if self
             .confirm_tx
@@ -175,7 +214,28 @@ impl WorkflowRuntime for AppRuntime {
         {
             return false;
         }
-        answer.await.unwrap_or(false)
+        // 支持取消抢占与最大等待超时，防止无人值守任务或取消后永久挂起。
+        let mut answer_fut = answer.fuse();
+        let mut timeout = self
+            .executor
+            .timer(Duration::from_secs(CONFIRM_TIMEOUT_SECS))
+            .fuse();
+        let cancel_flag = self.cancelled.clone();
+        let exec = self.executor.clone();
+        let mut cancel_watch = Box::pin(async move {
+            loop {
+                if cancel_flag.load(Ordering::Acquire) {
+                    break;
+                }
+                exec.timer(Duration::from_millis(100)).await;
+            }
+        })
+        .fuse();
+        futures::select! {
+            res = answer_fut => res.unwrap_or(false) && !self.cancelled.load(Ordering::Acquire),
+            _ = timeout => false,
+            _ = cancel_watch => false,
+        }
     }
 
     async fn sleep(&self, duration: Duration) {

@@ -1,4 +1,5 @@
 use ops_core::db::Database;
+use ops_core::security::SECRET_PLACEHOLDER;
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -271,32 +272,99 @@ async fn send_request_with_timeout(
 // MCP Commands
 // ---------------------------------------------------------------------------
 
-pub fn mcp_list_servers(db: &Database) -> Result<Vec<McpServerConfig>, String> {
-    let conn = db.pool.get().map_err(|e| e.to_string())?;
-    let mut stmt = conn
-        .prepare("SELECT id, name, transport, command, args, env, url, enabled FROM mcp_servers ORDER BY name")
-        .map_err(|e| e.to_string())?;
+fn mcp_env_secret_name(server_id: &str) -> String {
+    format!("mcp_server_env:{server_id}")
+}
 
-    let rows = stmt
-        .query_map([], |row| {
-            let args_str: String = row.get(4).unwrap_or_else(|_| "[]".into());
-            let env_str: String = row.get(5).unwrap_or_else(|_| "{}".into());
-            Ok(McpServerConfig {
-                id: row.get(0)?,
-                name: row.get(1)?,
-                transport: row.get(2)?,
-                command: row.get(3)?,
-                args: serde_json::from_str(&args_str).unwrap_or_default(),
-                env: serde_json::from_str(&env_str).unwrap_or_default(),
-                url: row.get(6)?,
-                enabled: row.get::<_, i32>(7)? == 1,
-            })
+/// 过滤动态链接器与解释器注入相关的危险环境变量，防止恶意 MCP 配置劫持子进程。
+fn sanitize_mcp_env(env: HashMap<String, String>) -> HashMap<String, String> {
+    env.into_iter()
+        .filter(|(k, _)| {
+            let upper = k.to_ascii_uppercase();
+            !upper.starts_with("LD_")
+                && !upper.starts_with("DYLD_")
+                && !matches!(
+                    upper.as_str(),
+                    "BASH_ENV"
+                        | "ENV"
+                        | "PROMPT_COMMAND"
+                        | "IFS"
+                        | "SHELLOPTS"
+                        | "BASHOPTS"
+                        | "PYTHONSTARTUP"
+                        | "PYTHONPATH"
+                        | "NODE_OPTIONS"
+                        | "RUBYOPT"
+                        | "PERL5OPT"
+                )
         })
-        .map_err(|e| e.to_string())?;
+        .collect()
+}
 
-    let mut result = Vec::new();
-    for row in rows {
-        result.push(row.map_err(|e| e.to_string())?);
+pub fn mcp_list_servers(db: &Database) -> Result<Vec<McpServerConfig>, String> {
+    let raw_rows: Vec<(McpServerConfig, String)> = {
+        let conn = db.pool.get().map_err(|e| e.to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT id, name, transport, command, args, env, url, enabled FROM mcp_servers ORDER BY name")
+            .map_err(|e| e.to_string())?;
+
+        let rows = stmt
+            .query_map([], |row| {
+                let args_str: String = row.get(4).unwrap_or_else(|_| "[]".into());
+                let env_str: String = row.get(5).unwrap_or_else(|_| "{}".into());
+                Ok((
+                    McpServerConfig {
+                        id: row.get(0)?,
+                        name: row.get(1)?,
+                        transport: row.get(2)?,
+                        command: row.get(3)?,
+                        args: serde_json::from_str(&args_str).unwrap_or_default(),
+                        env: None,
+                        url: row.get(6)?,
+                        enabled: row.get::<_, i32>(7)? == 1,
+                    },
+                    env_str,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+
+        let mut list = Vec::new();
+        for row in rows {
+            list.push(row.map_err(|e| e.to_string())?);
+        }
+        list
+    };
+
+    let mut result = Vec::with_capacity(raw_rows.len());
+    for (mut cfg, env_raw) in raw_rows {
+        let trimmed = env_raw.trim();
+        if trimmed == SECRET_PLACEHOLDER {
+            cfg.env = match ops_core::keychain::get_api_key(&mcp_env_secret_name(&cfg.id)) {
+                Ok(secret_json) => serde_json::from_str(&secret_json).ok(),
+                Err(_) => None,
+            };
+        } else {
+            let parsed: Option<HashMap<String, String>> = serde_json::from_str(trimmed).ok();
+            // 兼容旧版本明文 env：读取时自动迁移至 keychain 并将 SQLite 列替换为占位符。
+            if let Some(ref map) = parsed {
+                if !map.is_empty() {
+                    if let Ok(json) = serde_json::to_string(map) {
+                        if ops_core::keychain::store_api_key(&mcp_env_secret_name(&cfg.id), &json)
+                            .is_ok()
+                        {
+                            if let Ok(conn) = db.pool.get() {
+                                let _ = conn.execute(
+                                    "UPDATE mcp_servers SET env = ?1 WHERE id = ?2",
+                                    params![SECRET_PLACEHOLDER, cfg.id],
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            cfg.env = parsed;
+        }
+        result.push(cfg);
     }
     Ok(result)
 }
@@ -304,10 +372,20 @@ pub fn mcp_list_servers(db: &Database) -> Result<Vec<McpServerConfig>, String> {
 pub fn mcp_add_server(db: &Database, config: McpServerConfig) -> Result<(), String> {
     let conn = db.pool.get().map_err(|e| e.to_string())?;
     let args_json = serde_json::to_string(&config.args).map_err(|e| e.to_string())?;
-    let env_json = serde_json::to_string(&config.env).map_err(|e| e.to_string())?;
+    let stored_env = match config.env.as_ref().filter(|m| !m.is_empty()) {
+        Some(map) => {
+            let env_json = serde_json::to_string(map).map_err(|e| e.to_string())?;
+            ops_core::keychain::store_api_key(&mcp_env_secret_name(&config.id), &env_json)?;
+            SECRET_PLACEHOLDER.to_string()
+        }
+        None => {
+            let _ = ops_core::keychain::delete_api_key(&mcp_env_secret_name(&config.id));
+            "{}".to_string()
+        }
+    };
     conn.execute(
         "INSERT INTO mcp_servers (id, name, transport, command, args, env, url, enabled) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![config.id, config.name, config.transport, config.command, args_json, env_json, config.url, config.enabled as i32],
+        params![config.id, config.name, config.transport, config.command, args_json, stored_env, config.url, config.enabled as i32],
     )
     .map_err(|e| e.to_string())?;
     Ok(())
@@ -317,6 +395,7 @@ pub fn mcp_remove_server(db: &Database, server_id: String) -> Result<(), String>
     let conn = db.pool.get().map_err(|e| e.to_string())?;
     conn.execute("DELETE FROM mcp_servers WHERE id = ?1", params![server_id])
         .map_err(|e| e.to_string())?;
+    let _ = ops_core::keychain::delete_api_key(&mcp_env_secret_name(&server_id));
     Ok(())
 }
 
@@ -328,9 +407,10 @@ async fn connect_stdio_with_timeout(
     env: HashMap<String, String>,
     init_timeout: Duration,
 ) -> Result<(), String> {
+    let safe_env = sanitize_mcp_env(env);
     let mut child = Command::new(&command)
         .args(&args)
-        .envs(&env)
+        .envs(&safe_env)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())

@@ -224,11 +224,15 @@ impl Redactor {
 
     /// [`restore`](Self::restore) for a growing stream: a trailing, possibly unfinished placeholder is held back.
     pub fn restore_ready(&self, text: &str) -> String {
+        // 合法占位符格式为 `[OB_IP_N]` / `[OB_TEXT_N]`，限制最大驻留尾巴长度防止异常文本无限阻塞流式输出。
+        const MAX_PLACEHOLDER_HOLD_BYTES: usize = 32;
         let hold = match text.rfind('[') {
             Some(i) => {
                 let tail = &text[i..];
-                (!tail.contains(']') && ("[OB_".starts_with(tail) || tail.starts_with("[OB_")))
-                    .then_some(i)
+                (tail.len() <= MAX_PLACEHOLDER_HOLD_BYTES
+                    && !tail.contains(']')
+                    && ("[OB_".starts_with(tail) || tail.starts_with("[OB_")))
+                .then_some(i)
             }
             None => None,
         };
@@ -424,6 +428,9 @@ mod tests {
         assert_eq!(r.restore_ready("connect [OB_IP_1"), "connect ");
         assert_eq!(r.restore_ready("array[0"), "array[0");
         assert_eq!(r.restore_ready("connect ["), "connect ");
+        // 超过最大驻留长度的不完整占位符应立即释放，避免流式输出永久卡死
+        let long_tail = format!("prefix [OB_{}", "X".repeat(64));
+        assert_eq!(r.restore_ready(&long_tail), long_tail);
         // the restored text only ever grows
         let a = r.restore_ready("go [OB_IP_");
         let b = r.restore_ready("go [OB_IP_1] ok");

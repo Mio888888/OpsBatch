@@ -14,7 +14,9 @@ use gpui_kit::component::{
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_i18n::t;
-use ops_workflow::model::{collect_workflow_host_ids, WorkflowRecord, WorkflowStatus};
+use ops_workflow::model::{
+    collect_workflow_host_ids, has_executable_target, WorkflowRecord, WorkflowStatus,
+};
 use ops_workflow::store::WorkflowTemplate;
 
 use super::editor::{EditorEvent, WorkflowEditor};
@@ -139,7 +141,7 @@ impl WorkflowPage {
             toast::warning(window, cx, t!("wfList.noNodesToExecute"));
             return;
         }
-        if collect_workflow_host_ids(&workflow.nodes).is_empty() {
+        if !has_executable_target(&workflow.nodes) {
             toast::warning(window, cx, t!("wfList.noTargetHosts"));
             return;
         }
@@ -494,7 +496,8 @@ impl WorkflowPage {
                 .children(workflows.into_iter().enumerate().map(|(i, wf)| {
                     let host_ids = collect_workflow_host_ids(&wf.nodes);
                     let executing = running_id.as_deref() == Some(wf.id.as_str());
-                    let can_execute = !wf.nodes.is_empty() && !host_ids.is_empty() && !running;
+                    let can_execute =
+                        !wf.nodes.is_empty() && has_executable_target(&wf.nodes) && !running;
                     let ready = wf.status == WorkflowStatus::Ready;
                     let wf = std::sync::Arc::new(wf);
                     let (exec_wf, edit_wf, tpl_wf, del_id) = (

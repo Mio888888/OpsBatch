@@ -183,6 +183,24 @@ impl McpActivity {
         true
     }
 
+    /// 主动取消所有挂起的 `Pending` 审批卡片（桥接停止/退出时调用）。
+    pub fn cancel_pending(&mut self, cx: &mut Context<Self>) {
+        if self.approvals.is_empty() {
+            return;
+        }
+        let pending: Vec<(String, oneshot::Sender<Decision>)> = self.approvals.drain().collect();
+        for (id, tx) in pending {
+            if let Some(r) = self.records.iter_mut().find(|r| r.id == id) {
+                if r.status == Status::Pending {
+                    r.status = Status::Denied;
+                    r.detail = "MCP bridge stopped; approval cancelled.".into();
+                }
+            }
+            let _ = tx.send(Decision::Reject);
+        }
+        cx.notify();
+    }
+
     pub fn clear_finished(&mut self, cx: &mut Context<Self>) {
         self.records
             .retain(|r| matches!(r.status, Status::Running | Status::Pending));

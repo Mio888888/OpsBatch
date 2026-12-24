@@ -92,6 +92,45 @@ fn changed_fields(args: &Value, skip: &[&str]) -> String {
     keys.join(", ")
 }
 
+/// 生成单行化代码/内容预览（供审批卡片展示，最多 `max_chars` 个字符）。
+pub(super) fn preview_text(text: &str, max_chars: usize) -> String {
+    let single: String = text
+        .chars()
+        .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+        .collect();
+    let trimmed = single.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.chars().count() <= max_chars {
+        trimmed
+    } else {
+        format!("{}…", trimmed.chars().take(max_chars).collect::<String>())
+    }
+}
+
+/// 格式化变更字段名及新值（用于 `vault_update_host` 审批透明化展示）。
+fn changed_fields_with_values(args: &Value, skip: &[&str]) -> String {
+    let mut pairs: Vec<(String, String)> = args
+        .as_object()
+        .map(|o| {
+            o.iter()
+                .filter(|(k, _)| !skip.contains(&k.as_str()))
+                .map(|(k, v)| {
+                    let rendered = match v {
+                        Value::String(s) => format!("{:?}", preview_text(s, 64)),
+                        other => preview_text(&other.to_string(), 64),
+                    };
+                    (k.clone(), rendered)
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+    pairs
+        .into_iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The object of a call by name, so the person approving it does not have to match ids.
 pub(super) async fn describe(tool: &str, args: &Value, ctx: &Arc<ops_ssh::Ctx>) -> Option<String> {
     let with_changes = |name: String, skip: &[&str]| {
@@ -108,17 +147,44 @@ pub(super) async fn describe(tool: &str, args: &Value, ctx: &Arc<ops_ssh::Ctx>) 
             let label = format!("{} ({}@{})", host.name, host.username, host.ip);
             Some(if tool == "vault_set_host_notes" {
                 format!("{label} · notes")
+            } else if tool == "vault_update_host" {
+                let details = changed_fields_with_values(args, &["host_id"]);
+                if details.is_empty() {
+                    label
+                } else {
+                    format!("{label} · {details}")
+                }
             } else {
-                with_changes(label, &["host_id"])
+                label
             })
         }
         "vault_update_group" | "vault_delete_group" => {
             let group = find_group(ctx, &arg(args, "group_id")).await.ok()?;
             Some(with_changes(group.name, &["group_id"]))
         }
-        "vault_update_script" | "vault_delete_script" => {
+        "vault_create_script" => {
+            let name = arg(args, "name");
+            let preview = preview_text(&arg(args, "content"), 160);
+            Some(if preview.is_empty() {
+                name
+            } else {
+                format!("{name} | {preview}")
+            })
+        }
+        "vault_update_script" => {
             let script = find_script(ctx, &arg(args, "script_id")).await.ok()?;
-            Some(with_changes(script.name, &["script_id"]))
+            let base = with_changes(script.name, &["script_id"]);
+            if let Some(content) = args.get("content").and_then(Value::as_str) {
+                let preview = preview_text(content, 160);
+                if !preview.is_empty() {
+                    return Some(format!("{base} | {preview}"));
+                }
+            }
+            Some(base)
+        }
+        "vault_delete_script" => {
+            let script = find_script(ctx, &arg(args, "script_id")).await.ok()?;
+            Some(script.name)
         }
         "vault_run_script" => {
             let script = find_script(ctx, &arg(args, "script_id")).await.ok()?;
@@ -129,12 +195,13 @@ pub(super) async fn describe(tool: &str, args: &Value, ctx: &Arc<ops_ssh::Ctx>) 
                 .filter_map(|id| hosts.iter().find(|h| &h.id == id))
                 .map(|h| format!("{} ({})", h.name, h.ip))
                 .collect();
-            Some(format!(
-                "{} [{}] → {}",
-                script.name,
-                script.risk,
-                names.join(", ")
-            ))
+            let preview = preview_text(&script.content, 160);
+            let head = format!("{} [{}] → {}", script.name, script.risk, names.join(", "));
+            Some(if preview.is_empty() {
+                head
+            } else {
+                format!("{head} | {preview}")
+            })
         }
         _ => None,
     }
@@ -146,6 +213,7 @@ pub(super) async fn run(
     tool: &str,
     args: &Value,
     ctx: &Arc<ops_ssh::Ctx>,
+    limits: &ops_ai::prefs::RuntimeLimits,
     cx: &mut AsyncApp,
     dry: bool,
 ) -> ToolOutcome {
@@ -171,7 +239,7 @@ pub(super) async fn run(
         "vault_create_script" => create_script(ctx, args, dry).await,
         "vault_update_script" => update_script(ctx, args, dry).await,
         "vault_delete_script" => delete_script(ctx, &arg(args, "script_id"), dry).await,
-        "vault_run_script" => run_script(ctx, args, dry).await,
+        "vault_run_script" => run_script(ctx, args, limits, dry).await,
         "vault_get_script_run" => run_json(ctx, &arg(args, "run_id")).await,
         "vault_stop_script_run" => stop_script_run(ctx, &arg(args, "run_id"), dry).await,
         other => Err(format!("Unknown tool: {other}")),
@@ -732,7 +800,12 @@ fn seconds_arg(args: &Value, key: &str, default: u64, min: u64, max: u64) -> Res
     }
 }
 
-async fn run_script(ctx: &Arc<ops_ssh::Ctx>, args: &Value, dry: bool) -> Result<String, String> {
+async fn run_script(
+    ctx: &Arc<ops_ssh::Ctx>,
+    args: &Value,
+    limits: &ops_ai::prefs::RuntimeLimits,
+    dry: bool,
+) -> Result<String, String> {
     let script = find_script(ctx, &arg(args, "script_id")).await?;
     if !matches!(
         script.language.to_lowercase().as_str(),
@@ -758,20 +831,74 @@ async fn run_script(ctx: &Arc<ops_ssh::Ctx>, args: &Value, dry: bool) -> Result<
     }
     let timeout = seconds_arg(args, "timeout_seconds", DEFAULT_RUN_TIMEOUT, 1, 600)?;
     let wait = seconds_arg(args, "wait_seconds", DEFAULT_RUN_WAIT, 0, 600)?;
-    // the same policy as a command typed by the agent: observer mode and the blocklist refuse whatever the mode
+    // 观察者模式最先硬拦截
+    if limits.permission_mode == ops_ai::prefs::PermissionMode::Observer {
+        let assessment = ops_ai::client::AiActionAssessment {
+            decision: ops_ai::client::AiActionDecision::Block,
+            risk_level: ops_ai::client::AiActionRiskLevel::High,
+            risk_score: 90,
+            matched_rule: "AI_OBSERVER_MODE".into(),
+            reason: "当前为观察者模式（只读），AI 不能执行任何命令。".into(),
+            capabilities: vec!["script_run".into()],
+        };
+        if !dry {
+            super::record_audit(
+                ctx.core.clone(),
+                uuid::Uuid::new_v4().to_string(),
+                "mcp_script_blocked",
+                script.content.clone(),
+                None,
+                Some(ids.join(",")),
+                assessment,
+            );
+        }
+        return Err("Refused by OpsBatch: observer mode is read-only. The mode can be changed in Settings → AI → Safety.".into());
+    }
+    // 使用基础规则评估并叠加主线程最新内存 `limits`（带真实 host_id 作用域）。
     let (c, content) = (ctx.clone(), script.content.clone());
-    let assessment =
-        ops_core::rt::run(async move { ops_ai::client::ai_assess_action(&c.db, content) })
+    let base_assessment =
+        ops_core::rt::run(async move { ops_ai::client::ai_assess_action_base(&c.db, &content) })
             .await
             .and_then(|r| r)
             .map_err(|e| format!("Refused: the safety policy could not be evaluated ({e})."))?;
-    if assessment.decision == ops_ai::client::AiActionDecision::Block {
-        return Err(format!("Refused by OpsBatch: {}", assessment.reason));
+    let mut final_assessment = base_assessment.clone();
+    for hid in &ids {
+        let assessed = ops_ai::client::apply_prefs_policy_with_context(
+            base_assessment.clone(),
+            &script.content,
+            limits,
+            None,
+            Some(hid.as_str()),
+        );
+        if assessed.decision == ops_ai::client::AiActionDecision::Block {
+            if !dry {
+                super::record_audit(
+                    ctx.core.clone(),
+                    uuid::Uuid::new_v4().to_string(),
+                    "mcp_script_blocked",
+                    script.content.clone(),
+                    None,
+                    Some(hid.clone()),
+                    assessed.clone(),
+                );
+            }
+            return Err(format!("Refused by OpsBatch: {}", assessed.reason));
+        }
+        final_assessment = assessed;
     }
     if dry {
         return Ok(String::new());
     }
     let task_id = uuid::Uuid::new_v4().to_string();
+    super::record_audit(
+        ctx.core.clone(),
+        task_id.clone(),
+        "mcp_script_executed",
+        script.content.clone(),
+        None,
+        Some(ids.join(",")),
+        final_assessment,
+    );
     let done = ctx.events.subscribe(format!("exec:{task_id}:done"));
     let (c, tid, content, hosts_to_run) = (
         ctx.clone(),

@@ -12,7 +12,8 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_i18n::t;
 use ops_workflow::model::{
-    collect_workflow_host_ids, WorkflowRecord, WorkflowSettings, WorkflowStatus, NODE_GROUPS,
+    collect_workflow_host_ids, has_executable_target, WorkflowRecord, WorkflowSettings,
+    WorkflowStatus, NODE_GROUPS,
 };
 use std::cell::Cell;
 use std::collections::HashMap;
@@ -314,7 +315,7 @@ impl WorkflowEditor {
 
     pub fn execute(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let rec = self.current_record(cx);
-        if collect_workflow_host_ids(&rec.nodes).is_empty() {
+        if !has_executable_target(&rec.nodes) {
             toast::warning(window, cx, t!("wfEditor.addHostNode"));
             return;
         }

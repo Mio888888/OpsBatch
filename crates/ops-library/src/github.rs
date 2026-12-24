@@ -1,7 +1,28 @@
 use crate::github_git::{
-    build_auth_callbacks, run_system_git_clone, run_system_git_update,
-    should_retry_with_system_git, validate_branch_name, validate_repo_url,
+    build_auth_callbacks, redact_git_text, run_system_git_clone, run_system_git_update,
+    should_retry_with_system_git, validate_branch_name, validate_repo_url_for_token,
 };
+use std::io::Read as _;
+
+/// 仓库同步导入单个文件的大小上限（1 MiB）。
+const MAX_IMPORT_FILE_BYTES: u64 = 1024 * 1024;
+
+/// 以有界大小读取仓库文件（不超过 `max_bytes`），防止恶意大文件耗尽内存。
+fn read_bounded_repo_file(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let meta = file.metadata().map_err(|e| e.to_string())?;
+    if meta.len() > max_bytes {
+        return Err(format!("file exceeds {} bytes limit", max_bytes));
+    }
+    let mut buf = Vec::new();
+    file.take(max_bytes + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| e.to_string())?;
+    if buf.len() as u64 > max_bytes {
+        return Err(format!("file exceeds {} bytes limit", max_bytes));
+    }
+    String::from_utf8(buf).map_err(|e| e.to_string())
+}
 use ops_core::db::Database;
 use ops_core::security::SECRET_PLACEHOLDER;
 use rusqlite::{params, OptionalExtension};
@@ -133,7 +154,7 @@ fn validate_library_metadata(repo_path: &Path, language: LibraryLanguage, result
         return;
     }
 
-    match std::fs::read_to_string(&metadata_path) {
+    match read_bounded_repo_file(&metadata_path, MAX_IMPORT_FILE_BYTES) {
         Ok(raw) => {
             if let Err(e) = serde_json::from_str::<serde_json::Value>(&raw) {
                 result
@@ -201,7 +222,8 @@ pub async fn add_repo(
     token: Option<String>,
     update_on_startup: bool,
 ) -> Result<String, String> {
-    validate_repo_url(&url)?;
+    let has_token = token.as_deref().is_some_and(|t| !t.is_empty());
+    validate_repo_url_for_token(&url, has_token)?;
     validate_branch_name(&branch)?;
     let pool = db.pool.clone();
     ops_core::rt::run_blocking(move || {
@@ -392,9 +414,9 @@ fn pull_repo_blocking(
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .map_err(|e| e.to_string())?;
-    validate_repo_url(&url)?;
-    validate_branch_name(&branch)?;
     let token = resolve_repo_token(&repo_id, token)?;
+    validate_repo_url_for_token(&url, token.as_deref().is_some_and(|t| !t.is_empty()))?;
+    validate_branch_name(&branch)?;
 
     let repos_dir = data_dir.join("repos");
     std::fs::create_dir_all(&repos_dir).ok();
@@ -415,12 +437,13 @@ fn pull_repo_blocking(
 
     // Clone or pull
     if local_path.exists() {
+        let redact = |err: &str| redact_git_text(err, token.as_deref());
         // Pull existing repo
-        let repo =
-            git2::Repository::open(&local_path).map_err(|e| format!("open repo failed: {}", e))?;
+        let repo = git2::Repository::open(&local_path)
+            .map_err(|e| format!("open repo failed: {}", redact(&e.to_string())))?;
         let mut remote = repo
             .find_remote("origin")
-            .map_err(|e| format!("find remote failed: {}", e))?;
+            .map_err(|e| format!("find remote failed: {}", redact(&e.to_string())))?;
 
         let mut fetch_options = git2::FetchOptions::new();
         if let Some(ref t) = token {
@@ -435,47 +458,51 @@ fn pull_repo_blocking(
                     |git_error| {
                         format!(
                             "fetch failed: {}; system git fallback failed: {}",
-                            e, git_error
+                            redact(&e.to_string()),
+                            redact(&git_error)
                         )
                     },
                 )?;
                 true
             }
-            Err(e) => return Err(format!("fetch failed: {}", e)),
+            Err(e) => return Err(format!("fetch failed: {}", redact(&e.to_string()))),
         };
 
         if !used_system_git {
             let fetch_head = repo
                 .find_reference("FETCH_HEAD")
-                .map_err(|e| format!("find FETCH_HEAD failed: {}", e))?;
+                .map_err(|e| format!("find FETCH_HEAD failed: {}", redact(&e.to_string())))?;
             let fetch_commit = repo
                 .reference_to_annotated_commit(&fetch_head)
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| redact(&e.to_string()))?;
             let analysis = repo
                 .merge_analysis(&[&fetch_commit])
-                .map_err(|e| e.to_string())?;
+                .map_err(|e| redact(&e.to_string()))?;
 
             if analysis.0.is_up_to_date() {
                 // Repo is up to date, still continue to sync library items
             } else {
                 let refname = format!("refs/heads/{}", branch);
                 if analysis.0.is_fast_forward() {
-                    let mut reference = repo.find_reference(&refname).map_err(|e| e.to_string())?;
+                    let mut reference = repo
+                        .find_reference(&refname)
+                        .map_err(|e| redact(&e.to_string()))?;
                     reference
                         .set_target(fetch_commit.id(), "Fast-forward")
-                        .map_err(|e| e.to_string())?;
-                    repo.set_head(&refname).map_err(|e| e.to_string())?;
+                        .map_err(|e| redact(&e.to_string()))?;
+                    repo.set_head(&refname)
+                        .map_err(|e| redact(&e.to_string()))?;
                     repo.checkout_head(Some(git2::build::CheckoutBuilder::default().force()))
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| redact(&e.to_string()))?;
                 } else {
                     // Upstream rewrote history / diverged: reset local branch & worktree cleanly to FETCH_HEAD.
                     let target_obj = repo
                         .find_object(fetch_commit.id(), None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| redact(&e.to_string()))?;
                     if let Ok(mut reference) = repo.find_reference(&refname) {
                         reference
                             .set_target(fetch_commit.id(), "Reset to FETCH_HEAD")
-                            .map_err(|e| e.to_string())?;
+                            .map_err(|e| redact(&e.to_string()))?;
                     } else {
                         repo.reference(
                             &refname,
@@ -483,16 +510,18 @@ fn pull_repo_blocking(
                             true,
                             "Create branch at FETCH_HEAD",
                         )
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| redact(&e.to_string()))?;
                     }
-                    repo.set_head(&refname).map_err(|e| e.to_string())?;
+                    repo.set_head(&refname)
+                        .map_err(|e| redact(&e.to_string()))?;
                     repo.reset(&target_obj, git2::ResetType::Hard, None)
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|e| redact(&e.to_string()))?;
                 }
             }
         }
     } else {
         // Clone new repo
+        let redact = |err: &str| redact_git_text(err, token.as_deref());
         let mut fetch_options = git2::FetchOptions::new();
         if let Some(ref t) = token {
             let callbacks = build_auth_callbacks(t)?;
@@ -515,12 +544,13 @@ fn pull_repo_blocking(
                     |git_error| {
                         format!(
                             "clone failed: {}; system git fallback failed: {}",
-                            e, git_error
+                            redact(&e.to_string()),
+                            redact(&git_error)
                         )
                     },
                 )?;
             }
-            Err(e) => return Err(format!("clone failed: {}", e)),
+            Err(e) => return Err(format!("clone failed: {}", redact(&e.to_string()))),
         }
     }
 
@@ -1701,7 +1731,7 @@ fn import_commands_recursive(
             .to_string();
         let id = repo_item_id(repo_id, item_label, &relative);
 
-        let content = match std::fs::read_to_string(&path) {
+        let content = match read_bounded_repo_file(&path, MAX_IMPORT_FILE_BYTES) {
             Ok(c) => c,
             Err(e) => {
                 result
@@ -1908,7 +1938,7 @@ fn import_scripts_recursive(
                 .unwrap_or(&path)
                 .to_string_lossy()
                 .to_string();
-            let raw = match std::fs::read_to_string(&path) {
+            let raw = match read_bounded_repo_file(&path, MAX_IMPORT_FILE_BYTES) {
                 Ok(c) => c,
                 Err(e) => {
                     result
@@ -2000,7 +2030,7 @@ fn import_scripts_recursive(
         let id = repo_item_id(repo_id, "script", &relative);
 
         // Read script content
-        let content = match std::fs::read_to_string(&path) {
+        let content = match read_bounded_repo_file(&path, MAX_IMPORT_FILE_BYTES) {
             Ok(c) => c,
             Err(e) => {
                 result
@@ -2048,7 +2078,9 @@ fn import_scripts_recursive(
                         "non-regular script metadata skipped: {}",
                         meta_path.display()
                     ));
-                } else if let Ok(meta_content) = std::fs::read_to_string(&meta_path) {
+                } else if let Ok(meta_content) =
+                    read_bounded_repo_file(&meta_path, MAX_IMPORT_FILE_BYTES)
+                {
                     if let Ok(meta) = serde_json::from_str::<serde_json::Value>(&meta_content) {
                         if let Some(v) = meta.get("name").and_then(|v| v.as_str()) {
                             name = v.to_string();
@@ -2159,7 +2191,7 @@ fn import_quick_actions(
             .to_string();
         let id = repo_item_id(repo_id, "quick-action", &relative);
 
-        let raw = match std::fs::read_to_string(&path) {
+        let raw = match read_bounded_repo_file(&path, MAX_IMPORT_FILE_BYTES) {
             Ok(c) => c,
             Err(e) => {
                 result
@@ -2266,7 +2298,7 @@ fn resolve_quick_action_steps(
         }
         match step_type {
             "command" => {
-                if let Ok(content) = std::fs::read_to_string(&full_path) {
+                if let Ok(content) = read_bounded_repo_file(&full_path, MAX_IMPORT_FILE_BYTES) {
                     let yaml = parse_yaml_to_json(&content);
                     // URL-based command: generate curl download-and-execute
                     if let Some(url) = yaml.get("url").and_then(|v| v.as_str()) {
@@ -2295,7 +2327,7 @@ fn resolve_quick_action_steps(
                 }
             }
             "script" => {
-                if let Ok(content) = std::fs::read_to_string(&full_path) {
+                if let Ok(content) = read_bounded_repo_file(&full_path, MAX_IMPORT_FILE_BYTES) {
                     commands.push(content);
                 }
             }

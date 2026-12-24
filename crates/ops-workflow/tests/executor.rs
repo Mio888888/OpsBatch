@@ -255,13 +255,24 @@ fn conditions_follow_the_original_rules() {
     assert!(c("{{lastResult.success}} === true"));
     assert!(c("!false") && !c("!true"));
     assert!(c("hello") && c("1") && !c("0") && !c("") && !c("  "));
-    assert!(c("0x10 === 16") && c(" === 0"), "JS Number('') is 0");
-    // Without a previous result the template is empty, and JS `Number('') === 0`, so this passes.
-    assert!(evaluate_condition(
+    assert!(
+        c("0x10 === 16") && !c(" === 0"),
+        "empty string is NaN, not 0"
+    );
+    // 不存在节点结果时 `exitCode` 模板为空串，`js_number("")` 返回 NaN，不得误判为 `=== 0`。
+    assert!(!evaluate_condition(
         "{{lastResult.exitCode}} === 0",
         None,
         &none
     ));
+    assert!(evaluate_condition("'' === ''", None, &none));
+    // 支持顶层 `&&` 与 `||` 复合条件（`&&` 优先级高于 `||`），且忽略引号内运算符。
+    assert!(c("1 === 1 && 2 === 2"));
+    assert!(!c("1 === 1 && 2 === 3"));
+    assert!(c("1 === 2 || 2 === 2"));
+    assert!(!c("1 === 2 || 2 === 3"));
+    assert!(c("1 === 1 || 2 === 3 && 4 === 5"));
+    assert!(c("'a&&b' === 'a&&b' && 'x||y' != 'z'"));
 }
 
 #[test]
@@ -604,16 +615,17 @@ fn switch_nodes_follow_the_matching_case_default_or_first() {
         0.0,
     );
     assert_eq!(rt.ran(), ["A"]);
-    // Broken or empty switch config → case-0.
+    // 损坏或空的 switch 配置返回失败，不再 Fail-Open 执行 case-0。
     for bad in ["", "{oops", r#"{"cases":[]}"#] {
         let rt = Mock::new();
-        run(
+        let r = run(
             &[node("sw", "switch", bad), node("a", "command", "A")],
             &[edge("sw", "a", Some("case-0"))],
             &rt,
             0.0,
         );
-        assert_eq!(rt.ran(), ["A"], "{bad:?}");
+        assert!(rt.ran().is_empty(), "{bad:?} must not fail-open");
+        assert!(!r.completed()[0].1, "{bad:?} must fail");
     }
 }
 
@@ -1110,4 +1122,114 @@ fn condition_with_comparison_operators_in_output_and_cloud_action_escaping_are_s
     assert_eq!(parsed.account_id, "");
     assert!(parsed.snapshot_name.contains("d-evil"));
     drop(rt);
+}
+
+#[test]
+fn disabled_node_on_pruned_branch_is_skipped_and_never_unlocks_downstream() {
+    let mut off = node("off", "command", "noop");
+    off.enabled = false;
+    let nodes = [
+        node("cond", "condition", "false"),
+        off,
+        node("rollback", "rollback", "rm -rf /tmp/prod"),
+    ];
+    let edges = [
+        edge("cond", "off", Some("true")),
+        edge("off", "rollback", None),
+    ];
+    let rt = Mock::new();
+    let r = run(&nodes, &edges, &rt, 0.0);
+    assert!(
+        rt.ran().is_empty(),
+        "剪枝分支上的禁用中间节点不得导致下游回滚节点在 Level 1 越权执行"
+    );
+    assert!(!r.started().contains(&"rollback".to_string()));
+}
+
+#[test]
+fn select_host_scope_isolates_branches_and_unions_active_merges() {
+    let nodes = [
+        node("sh1", "selectHost", r#"{"hostIds":["h1"]}"#),
+        node("sh2", "selectHost", r#"{"hostIds":["h2"]}"#),
+        node("c1", "command", "cmd1"),
+        node("c2", "command", "cmd2"),
+        node("join", "command", "joined"),
+        node("no_scope", "command", "fallback"),
+    ];
+    let edges = [
+        edge("sh1", "c1", None),
+        edge("sh2", "c2", None),
+        edge("c1", "join", None),
+        edge("c2", "join", None),
+    ];
+    let rt = Mock::new();
+    run(&nodes, &edges, &rt, 0.0);
+    let calls = rt.commands.borrow();
+    let by_cmd: HashMap<&str, &Vec<String>> =
+        calls.iter().map(|(h, c, _)| (c.as_str(), h)).collect();
+    assert_eq!(by_cmd["cmd1"], &vec!["h1".to_string()]);
+    assert_eq!(by_cmd["cmd2"], &vec!["h2".to_string()]);
+    assert_eq!(by_cmd["joined"], &vec!["h1".to_string(), "h2".to_string()]);
+    assert_eq!(
+        by_cmd["fallback"],
+        &hosts(),
+        "未经过 selectHost 时回退入口 host_ids"
+    );
+}
+
+#[test]
+fn select_host_scope_ignores_pruned_branch_and_disabled_select_host() {
+    let mut off_sh = node("sh_off", "selectHost", r#"{"hostIds":["h-secret"]}"#);
+    off_sh.enabled = false;
+    let nodes = [
+        node("cond", "condition", "true"),
+        node("sh1", "selectHost", r#"{"hostIds":["h1"]}"#),
+        node("sh2", "selectHost", r#"{"hostIds":["h2"]}"#),
+        off_sh,
+        node("join", "command", "after"),
+    ];
+    let edges = [
+        edge("cond", "sh1", Some("true")),
+        edge("cond", "sh2", Some("false")),
+        edge("sh1", "sh_off", None),
+        edge("sh_off", "join", None),
+        edge("sh2", "join", None),
+    ];
+    let rt = Mock::new();
+    run(&nodes, &edges, &rt, 0.0);
+    let calls = rt.commands.borrow();
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].0, vec!["h1".to_string()]);
+}
+
+#[test]
+fn transfer_escapes_injected_quotes_and_newlines_and_delay_is_capped() {
+    let rt = Mock::new().with_command(|_| {
+        Ok(CommandOutput {
+            output: "a\"\nb\",\"remotePath\":\"/evil".into(),
+            success: true,
+            exit_code: 0,
+        })
+    });
+    let nodes = [
+        node("c", "command", "gen"),
+        node(
+            "t",
+            "transfer",
+            r#"{"direction":"upload","localPath":"/tmp/{{lastResult.output}}","remotePath":"/safe"}"#,
+        ),
+        node("d", "delay", "9999999"),
+    ];
+    let r = run(
+        &nodes,
+        &[edge("c", "t", None), edge("t", "d", None)],
+        &rt,
+        0.0,
+    );
+    assert!(r.completed()[1].1, "transfer 不应因换行/引号注入解析报错");
+    assert_eq!(rt.transfers.borrow()[0].2, "/safe");
+    assert_eq!(
+        *rt.sleeps.borrow(),
+        [Duration::from_secs(MAX_DELAY_SECONDS as u64)]
+    );
 }

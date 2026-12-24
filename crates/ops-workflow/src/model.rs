@@ -161,10 +161,10 @@ impl WorkflowStatus {
     }
 }
 
-/// Every host selected by any `selectHost` node (unique, in first-seen order). Broken configs are ignored.
+/// 收集所有**已启用**的 `selectHost` 节点所选主机 ID（去重，按首次出现顺序）。损坏的配置会被忽略。
 pub fn collect_workflow_host_ids(nodes: &[CanvasNode]) -> Vec<String> {
     let mut ids: Vec<String> = Vec::new();
-    for node in nodes.iter().filter(|n| n.kind == "selectHost") {
+    for node in nodes.iter().filter(|n| n.enabled && n.kind == "selectHost") {
         let Ok(cfg) = serde_json::from_str::<serde_json::Value>(if node.config.is_empty() {
             "{}"
         } else {
@@ -185,6 +185,23 @@ pub fn collect_workflow_host_ids(nodes: &[CanvasNode]) -> Vec<String> {
         }
     }
     ids
+}
+
+/// 判断工作流中是否包含已启用的纯手动 `cloudAction` 节点（`useSelectedHosts == false`）。
+/// 这类节点无需依赖 `selectHost` 即可直接执行。
+pub fn has_manual_cloud_action(nodes: &[CanvasNode]) -> bool {
+    nodes.iter().any(|n| {
+        n.enabled
+            && n.kind == "cloudAction"
+            && CloudActionConfig::parse(&n.config)
+                .map(|cfg| !cfg.use_selected_hosts)
+                .unwrap_or(false)
+    })
+}
+
+/// 判断工作流是否具备可执行的入口目标（存在已启用 `selectHost` 主机或纯手动 `cloudAction` 节点）。
+pub fn has_executable_target(nodes: &[CanvasNode]) -> bool {
+    !collect_workflow_host_ids(nodes).is_empty() || has_manual_cloud_action(nodes)
 }
 
 pub struct NodeTypeEntry {
@@ -494,15 +511,30 @@ mod tests {
     }
 
     #[test]
-    fn host_ids_come_from_select_host_nodes_only() {
+    fn host_ids_come_from_enabled_select_host_nodes_only() {
+        let mut disabled_host =
+            CanvasNode::new("6", "selectHost", "disabled", r#"{"hostIds":["h-off"]}"#);
+        disabled_host.enabled = false;
         let nodes = vec![
             CanvasNode::new("1", "selectHost", "h", r#"{"hostIds":["h1","h2"," ",3]}"#),
             CanvasNode::new("2", "selectHost", "h", r#"{"hostIds":["h2","h3"]}"#),
             CanvasNode::new("3", "selectHost", "broken", "{nope"),
             CanvasNode::new("4", "command", "c", r#"{"hostIds":["zzz"]}"#),
             CanvasNode::new("5", "selectHost", "empty", ""),
+            disabled_host,
         ];
         assert_eq!(collect_workflow_host_ids(&nodes), vec!["h1", "h2", "h3"]);
+        assert!(has_executable_target(&nodes));
+        assert!(!has_manual_cloud_action(&nodes));
+
+        let manual = vec![CanvasNode::new(
+            "ca",
+            "cloudAction",
+            "cloud",
+            r#"{"action":"start","useSelectedHosts":false,"accountId":"acc","region":"cn-hangzhou","instanceIds":["i-1"]}"#,
+        )];
+        assert!(has_manual_cloud_action(&manual));
+        assert!(has_executable_target(&manual));
     }
 
     #[test]

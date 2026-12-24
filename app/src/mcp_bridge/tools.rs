@@ -55,6 +55,31 @@ fn is_cloud_tool(tool: &str) -> bool {
     )
 }
 
+/// 判断远程路径是否属于敏感凭据/密钥/历史文件，匹配时 `sftp_read` 必须强制接入审批流程。
+fn is_sensitive_remote_path(path: &str) -> bool {
+    let lower = path.trim().replace('\\', "/").to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    lower.contains("/.ssh/")
+        || lower.starts_with(".ssh/")
+        || lower.contains(".aws/credentials")
+        || lower.contains(".kube/config")
+        || lower == "/etc/shadow"
+        || lower == "/etc/gshadow"
+        || (lower.starts_with("/proc/") && lower.ends_with("/environ"))
+        || file_name == "id_rsa"
+        || file_name == "id_ed25519"
+        || file_name == "id_ecdsa"
+        || file_name == "id_dsa"
+        || file_name.starts_with("id_rsa.")
+        || file_name.starts_with("id_ed25519.")
+        || file_name.ends_with(".pem")
+        || file_name.ends_with(".key")
+        || file_name.ends_with(".pfx")
+        || file_name.ends_with(".p12")
+        || file_name.contains(".env")
+        || file_name.ends_with("_history")
+}
+
 /// The grantable capability a changing tool needs (`None` for the read-only ones).
 fn capability_of(tool: &str) -> Option<&'static str> {
     Some(match tool {
@@ -108,7 +133,18 @@ fn summary_of(tool: &str, args: &Value) -> String {
         | "portforward_update"
         | "portforward_duplicate" => arg(args, "forward_id"),
         "sftp_upload" => format!("{} → {}", arg(args, "local_path"), arg(args, "remote_path")),
-        "sftp_download" => format!("{} → {}", arg(args, "remote_path"), arg(args, "local_path")),
+        "sftp_download" => {
+            let base = format!("{} → {}", arg(args, "remote_path"), arg(args, "local_path"));
+            if args
+                .get("overwrite")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            {
+                format!("{base} [overwrite=true]")
+            } else {
+                base
+            }
+        }
         "sftp_chmod" => format!("{} {}", arg(args, "mode"), arg(args, "path")),
         other if is_cloud_tool(other) => cloud_summary(other, args),
         other if vault::handles(other) => vault::summary_of(other, args),
@@ -188,17 +224,41 @@ pub(super) fn dispatch(
         )
     });
     cx.spawn(async move |cx| {
-        let outcome = run(&id, &tool, &args, target, cx).await;
-        let status = if !outcome.is_error {
-            Status::Done
-        } else if outcome.text.starts_with("Refused") || outcome.text.starts_with("Rejected") {
-            Status::Denied
-        } else {
-            Status::Failed
-        };
-        let detail = detail_of(&tool, &outcome);
-        cx.update(|cx| activity.update(cx, |a, cx| a.finish(&id, status, detail, cx)));
-        let _ = reply.send(outcome);
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel::<ToolOutcome>();
+        let (cancel_tx, cancel_rx) = futures::channel::oneshot::channel::<()>();
+        let activity_run = activity.clone();
+        let id_run = id.clone();
+        cx.spawn(async move |cx| {
+            let outcome = run(&id_run, &tool, &args, target, cancel_rx, cx).await;
+            let status = if !outcome.is_error {
+                Status::Done
+            } else if outcome.text.starts_with("Refused") || outcome.text.starts_with("Rejected") {
+                Status::Denied
+            } else {
+                Status::Failed
+            };
+            let detail = detail_of(&tool, &outcome);
+            let _ = cx.update(|cx| {
+                activity_run.update(cx, |a, cx| a.finish(&id_run, status, detail, cx))
+            });
+            let _ = outcome_tx.send(outcome);
+        })
+        .detach();
+
+        let _ = ops_core::rt::run(async move {
+            let mut reply = reply;
+            tokio::select! {
+                res = outcome_rx => {
+                    if let Ok(o) = res {
+                        let _ = reply.send(o);
+                    }
+                }
+                _ = reply.closed() => {
+                    drop(cancel_tx);
+                }
+            }
+        })
+        .await;
     })
     .detach();
 }
@@ -267,9 +327,13 @@ async fn run(
     tool: &str,
     args: &Value,
     target: Option<SshTarget>,
+    cancel_rx: futures::channel::oneshot::Receiver<()>,
     cx: &mut AsyncApp,
 ) -> ToolOutcome {
-    if let Some(capability) = capability_of(tool) {
+    let required_cap = capability_of(tool).or_else(|| {
+        (tool == "sftp_read" && is_sensitive_remote_path(&arg(args, "path"))).then_some("sftp.read")
+    });
+    if let Some(capability) = required_cap {
         let mut policy_args = BTreeMap::new();
         for key in [
             "path",
@@ -318,14 +382,16 @@ async fn run(
             let id = id.to_string();
             cx.update(|cx| activity.update(cx, |a, cx| a.set_summary(&id, text, cx)));
         }
-        if let Err(refusal) = authorize(id, capability, target.as_ref(), policy_args, cx).await {
+        if let Err(refusal) =
+            authorize(id, capability, target.as_ref(), policy_args, cancel_rx, cx).await
+        {
             return refusal;
         }
     }
-    let ctx = cx.update(|cx| crate::services::ctx(cx));
+    let (ctx, limits) = cx.update(|cx| (crate::services::ctx(cx), crate::ai::runtime::limits(cx)));
     match tool {
         t if is_cloud_tool(t) => run_cloud(t, args, &ctx).await,
-        t if vault::handles(t) => vault::run(t, args, &ctx, cx, false).await,
+        t if vault::handles(t) => vault::run(t, args, &ctx, &limits, cx, false).await,
         "portforward_list" => list_forwards(cx).await,
         "portforward_start" => match target {
             Some(t) => start_forward(&ctx, &t, args).await,
@@ -360,7 +426,8 @@ async fn validate(
     match tool {
         t if is_cloud_tool(t) => validate_cloud(t, args, ctx).await,
         t if vault::handles(t) => {
-            let checked = vault::run(t, args, ctx, cx, true).await;
+            let limits = cx.update(|cx| crate::ai::runtime::limits(cx));
+            let checked = vault::run(t, args, ctx, &limits, cx, true).await;
             if checked.is_error {
                 Err(checked.text)
             } else {
@@ -385,12 +452,13 @@ async fn validate(
     }
 }
 
-/// Permission check of a changing tool. `Err` carries the answer to send back.
+/// Permission check of a changing tool (or sensitive `sftp_read`). `Err` carries the answer to send back.
 async fn authorize(
     id: &str,
     capability: &str,
     target: Option<&SshTarget>,
     args: BTreeMap<String, String>,
+    cancel_rx: futures::channel::oneshot::Receiver<()>,
     cx: &mut AsyncApp,
 ) -> Result<(), ToolOutcome> {
     let limits = cx.update(|cx| crate::ai::runtime::limits(cx));
@@ -424,18 +492,33 @@ async fn authorize(
         );
         rx
     });
-    match rx.await {
+    match super::wait_for_approval(rx, cancel_rx, cx).await {
         Ok(Decision::Approve) => Ok(()),
         Ok(Decision::AlwaysAllow) => {
             let capability = capability.to_string();
             let policy_args = ctx.args.clone();
+            let target_host = target.map(|t| t.host_id.clone());
             cx.update(|cx| {
                 prefs_store::shared(cx).update(cx, |s, cx| {
                     s.update(cx, |p| {
                         let mut rule = new_grant();
                         rule.capability_id = capability.clone();
-                        // 高危云写操作按账号/动作或账号/区域收敛授权范围，防止跨账号跨环境越权放行
-                        if capability == "cloud.instance.action" {
+                        // 强制绑定目标作用域：SSH 主机、脚本 ID、SFTP 路径范围或云账号/动作。
+                        if let Some(host_id) = target_host.as_deref().filter(|s| !s.is_empty()) {
+                            rule.session_pattern = format!("host:{host_id}");
+                        }
+                        if capability == "vault.scripts.run" {
+                            if let Some(script_id) = policy_args.get("script_id") {
+                                rule.args_pattern
+                                    .insert("script_id".into(), script_id.clone());
+                            }
+                        } else if capability.starts_with("sftp.") {
+                            for key in ["path", "remote_path", "from", "to"] {
+                                if let Some(val) = policy_args.get(key) {
+                                    rule.args_pattern.insert(key.into(), val.clone());
+                                }
+                            }
+                        } else if capability == "cloud.instance.action" {
                             if let Some(account_id) = policy_args.get("account_id") {
                                 rule.args_pattern
                                     .insert("account_id".into(), account_id.clone());
@@ -459,7 +542,8 @@ async fn authorize(
             });
             Ok(())
         }
-        Ok(Decision::Reject) | Err(_) => Err(ToolOutcome::error(
+        Err(msg) => Err(ToolOutcome::error(msg)),
+        Ok(Decision::Reject) => Err(ToolOutcome::error(
             "Rejected: the user did not approve this operation in OpsBatch.",
         )),
     }
@@ -948,6 +1032,26 @@ async fn change_forward(
     }
 }
 
+fn format_forward_config(cfg: &ForwardConfig) -> String {
+    let kind = match cfg.forward_type {
+        ForwardType::Local => "local",
+        ForwardType::Remote => "remote",
+        ForwardType::Dynamic => "dynamic",
+    };
+    let label = cfg
+        .label
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| format!("{s} "))
+        .unwrap_or_default();
+    if cfg.remote_addr.is_empty() {
+        format!("{label}[{kind}] {}", cfg.local_addr)
+    } else {
+        format!("{label}[{kind}] {} ↔ {}", cfg.local_addr, cfg.remote_addr)
+    }
+}
+
 /// Names the object of a call in its record: ids mean nothing to the person approving it.
 async fn describe(
     tool: &str,
@@ -961,25 +1065,31 @@ async fn describe(
     if vault::handles(tool) {
         return vault::describe(tool, args, ctx).await;
     }
+    if tool == "sftp_write" {
+        let path = arg(args, "path");
+        let content = arg(args, "content");
+        let preview = vault::preview_text(&content, 160);
+        return Some(if preview.is_empty() {
+            format!("{path} ({} bytes)", content.len())
+        } else {
+            format!("{path} ({} bytes) | {preview}", content.len())
+        });
+    }
+    if tool == "sftp_read" && is_sensitive_remote_path(&arg(args, "path")) {
+        return Some(format!("[sensitive] {}", arg(args, "path")));
+    }
     if matches!(
         tool,
         "portforward_stop" | "portforward_delete" | "portforward_update" | "portforward_duplicate"
     ) {
         let (_, name, e) = find_forward(ctx, &arg(args, "forward_id"), cx).await?;
-        return Some(
-            format!(
-                "{name}: {} {}{}",
-                e.config.label.clone().unwrap_or_default(),
-                e.config.local_addr,
-                if e.config.remote_addr.is_empty() {
-                    String::new()
-                } else {
-                    format!(" ↔ {}", e.config.remote_addr)
-                }
-            )
-            .trim()
-            .to_string(),
-        );
+        let old_desc = format_forward_config(&e.config);
+        if matches!(tool, "portforward_update" | "portforward_duplicate") {
+            let new_cfg = forward_config(args, Some(&e.config)).ok()?;
+            let new_desc = format_forward_config(&new_cfg);
+            return Some(format!("{name}: {old_desc} → {new_desc}"));
+        }
+        return Some(format!("{name}: {old_desc}").trim().to_string());
     }
     None
 }

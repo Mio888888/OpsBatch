@@ -60,6 +60,10 @@ pub const ROLLBACK_SPEC: CommandSpec = CommandSpec {
     wait_cap_secs: 120,
 };
 pub const TRANSFER_TIMEOUT_SECS: u64 = 120;
+/// 人工确认节点默认最大等待超时（秒），防止无人值守场景永久挂起。
+pub const CONFIRM_TIMEOUT_SECS: u64 = 30 * 60;
+/// `delay` 节点允许的最大等待秒数（24 小时），防止异常输入导致长时间阻塞或整数溢出。
+pub const MAX_DELAY_SECONDS: i64 = 86_400;
 const CANCELLED: &str = "用户取消";
 pub const LOG_NO_ENABLED_STEPS: &str = "工作流没有启用的步骤";
 pub const LOG_CYCLE_DETECTED: &str = "工作流存在循环依赖，无法执行";
@@ -154,11 +158,11 @@ pub fn resolve_templates(
         .into_owned()
 }
 
-/// JavaScript `Number(text)` for the strings conditions compare.
+/// JavaScript `Number(text)` 语义子集；空字符串返回 `NaN`，防止未产出结果节点的 `exitCode === 0` 被误判为 `true`。
 fn js_number(text: &str) -> f64 {
     let t = text.trim();
     if t.is_empty() {
-        return 0.0;
+        return f64::NAN;
     }
     for (prefix, radix) in [
         ("0x", 16),
@@ -256,8 +260,53 @@ fn evaluate_resolved_truthy(resolved: &str) -> bool {
     resolved != "0" && !resolved.is_empty() && resolved != "false"
 }
 
-/// 先在原始未插值模板上拆分比较运算符与左右操作数，再分别插值求值，避免上游输出含 `>`/`<`/`==` 破坏语法切分。
-pub fn evaluate_condition(
+/// 按顶层逻辑运算符（`&&` 或 `||`）拆分条件表达式，跳过引号字面量与 `{{...}}` 模板占位符。
+fn split_top_level_logical<'a>(expr: &'a str, op: &str) -> Vec<&'a str> {
+    let bytes = expr.as_bytes();
+    let op_bytes = op.as_bytes();
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut template_depth = 0usize;
+
+    while i < bytes.len() {
+        if !in_single && !in_double && bytes[i..].starts_with(b"{{") {
+            template_depth += 1;
+            i += 2;
+            continue;
+        }
+        if template_depth > 0 && bytes[i..].starts_with(b"}}") {
+            template_depth -= 1;
+            i += 2;
+            continue;
+        }
+        if template_depth == 0 {
+            if !in_double && bytes[i] == b'\'' {
+                in_single = !in_single;
+                i += 1;
+                continue;
+            }
+            if !in_single && bytes[i] == b'"' {
+                in_double = !in_double;
+                i += 1;
+                continue;
+            }
+            if !in_single && !in_double && bytes[i..].starts_with(op_bytes) {
+                parts.push(&expr[start..i]);
+                i += op_bytes.len();
+                start = i;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    parts.push(&expr[start..]);
+    parts
+}
+
+fn evaluate_atomic_condition(
     expression: &str,
     last: Option<&NodeResult>,
     results: &HashMap<String, NodeResult>,
@@ -270,6 +319,29 @@ pub fn evaluate_condition(
     }
     let resolved = resolve_templates(expression, last, results);
     evaluate_resolved_truthy(&resolved)
+}
+
+/// 支持顶层 `||` / `&&` 复合条件（`&&` 优先级高于 `||`）；每个原子条件先在原始未插值模板上拆分比较运算符与左右操作数，
+/// 再分别插值求值，避免上游输出含 `>`/`<`/`==`/`&&`/`||` 破坏语法切分。
+pub fn evaluate_condition(
+    expression: &str,
+    last: Option<&NodeResult>,
+    results: &HashMap<String, NodeResult>,
+) -> bool {
+    let trimmed = expression.trim();
+    let or_parts = split_top_level_logical(trimmed, "||");
+    if or_parts.len() > 1 {
+        return or_parts
+            .into_iter()
+            .any(|part| evaluate_condition(part, last, results));
+    }
+    let and_parts = split_top_level_logical(trimmed, "&&");
+    if and_parts.len() > 1 {
+        return and_parts
+            .into_iter()
+            .all(|part| evaluate_atomic_condition(part, last, results));
+    }
+    evaluate_atomic_condition(expression, last, results)
 }
 
 /// JavaScript `parseInt(text)`: the leading integer, if any.
@@ -473,6 +545,40 @@ pub async fn execute_workflow<R: WorkflowRuntime>(
 
 /// 泛型进度回调版工作流执行器：当 `R: Sync` 且回调 `F: Send` 时生成的 Future 自动实现 `Send`，
 /// 可直接在多线程异步执行器上 `.await` 调度，无需额外阻塞线程。
+/// 解析单个已启用 `selectHost` 节点配置中的 `hostIds`（去重、过滤空串）。
+/// 配置损坏或无有效主机时返回空向量，避免支路作用域向其他主机越权回退。
+fn parse_select_host_ids(config: &str) -> Vec<String> {
+    let Ok(cfg) = serde_json::from_str::<serde_json::Value>(if config.trim().is_empty() {
+        "{}"
+    } else {
+        config
+    }) else {
+        return Vec::new();
+    };
+    let mut ids = Vec::new();
+    if let Some(list) = cfg.get("hostIds").and_then(|v| v.as_array()) {
+        for id in list
+            .iter()
+            .filter_map(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty())
+        {
+            if !ids.iter().any(|x| x == id) {
+                ids.push(id.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// 合并支路传播过来的主机列表（去重并保持首次出现顺序）。
+fn merge_host_ids(target: &mut Vec<String>, incoming: &[String]) {
+    for id in incoming {
+        if !target.iter().any(|x| x == id) {
+            target.push(id.clone());
+        }
+    }
+}
+
 pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
     nodes: &[CanvasNode],
     connections: &[Connection],
@@ -481,16 +587,20 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
     mut on_progress: F,
     default_node_interval_seconds: f64,
 ) {
-    let enabled: Vec<&CanvasNode> = nodes.iter().filter(|n| n.enabled).collect();
-    if enabled.is_empty() {
+    let enabled_count = nodes.iter().filter(|n| n.enabled).count();
+    if enabled_count == 0 {
         on_progress(ProgressEvent::Log(LOG_NO_ENABLED_STEPS.into()));
         return;
     }
 
+    // 保留全部节点（含 `enabled == false`）与连线参与拓扑排序、环检测与剪枝传播，
+    // 防止禁用的中间节点导致下游受控/回滚节点 `pending_in` 归零而在 Level 1 无条件越权执行。
+    let all_nodes: Vec<&CanvasNode> = nodes.iter().collect();
     let node_map: HashMap<&str, &CanvasNode> =
-        enabled.iter().map(|n| (n.id.as_str(), *n)).collect();
+        all_nodes.iter().map(|n| (n.id.as_str(), *n)).collect();
     let mut outgoing: HashMap<&str, Vec<&Connection>> = HashMap::new();
-    let mut pending_in: HashMap<&str, usize> = enabled.iter().map(|n| (n.id.as_str(), 0)).collect();
+    let mut pending_in: HashMap<&str, usize> =
+        all_nodes.iter().map(|n| (n.id.as_str(), 0)).collect();
     for c in connections {
         if !node_map.contains_key(c.from_id.as_str()) || !node_map.contains_key(c.to_id.as_str()) {
             continue;
@@ -499,23 +609,25 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
         *pending_in.entry(c.to_id.as_str()).or_default() += 1;
     }
 
-    if has_cycle(&enabled, &outgoing, &pending_in) {
+    if has_cycle(&all_nodes, &outgoing, &pending_in) {
         on_progress(ProgressEvent::Log(LOG_CYCLE_DETECTED.into()));
         on_progress(ProgressEvent::Done);
         return;
     }
 
     on_progress(ProgressEvent::Log(format!(
-        "开始执行工作流（{} 个步骤）",
-        enabled.len()
+        "开始执行工作流（{enabled_count} 个步骤）"
     )));
 
     let mut results: HashMap<String, NodeResult> = HashMap::new();
     let mut condition_results: HashMap<&str, bool> = HashMap::new();
     let mut switch_results: HashMap<&str, String> = HashMap::new();
     let mut active_in: HashMap<&str, usize> = HashMap::new();
+    // 按激活边聚合各节点有效目标主机：Some(list) 表示至少一条激活支路经由 selectHost 设置或已聚合有效主机列表。
+    let mut incoming_hosts: HashMap<&str, Vec<String>> = HashMap::new();
+    let mut has_incoming_scope: HashSet<&str> = HashSet::new();
     let mut last: Option<NodeResult> = None;
-    let mut ready: Vec<&CanvasNode> = enabled
+    let mut ready: Vec<&CanvasNode> = all_nodes
         .iter()
         .copied()
         .filter(|n| pending_in[n.id.as_str()] == 0)
@@ -523,15 +635,18 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
     let mut processed: HashSet<&str> = HashSet::new();
     let mut executed = 0usize;
     let mut level = 0usize;
-    let total_levels = enabled.len();
+    let total_levels = enabled_count;
 
     while !ready.is_empty() {
-        level += 1;
-        on_progress(ProgressEvent::LevelStart {
-            level,
-            total: total_levels,
-            count: ready.len(),
-        });
+        let enabled_in_level = ready.iter().filter(|n| n.enabled).count();
+        if enabled_in_level > 0 {
+            level += 1;
+            on_progress(ProgressEvent::LevelStart {
+                level,
+                total: total_levels,
+                count: enabled_in_level,
+            });
+        }
         let mut next_ready: Vec<&CanvasNode> = Vec::new();
 
         for step in ready {
@@ -540,66 +655,102 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
                 on_progress(ProgressEvent::Done);
                 return;
             }
-            if executed > 0
-                && default_node_interval_seconds.is_finite()
-                && default_node_interval_seconds > 0.0
-            {
-                let bounded_secs = default_node_interval_seconds.clamp(0.0, 86_400.0);
-                on_progress(ProgressEvent::Log(format!(
-                    "等待 {bounded_secs}s 后执行下一个节点"
-                )));
-                runtime
-                    .sleep(Duration::try_from_secs_f64(bounded_secs).unwrap_or(Duration::ZERO))
-                    .await;
-                if runtime.cancelled() {
+            processed.insert(step.id.as_str());
+
+            // 计算本节点从所有已激活上游支路继承的目标主机作用域（未经过 selectHost 时回退入口 host_ids）。
+            let inherited_scope: Option<Vec<String>> =
+                if has_incoming_scope.contains(step.id.as_str()) {
+                    Some(
+                        incoming_hosts
+                            .get(step.id.as_str())
+                            .cloned()
+                            .unwrap_or_default(),
+                    )
+                } else {
+                    None
+                };
+            let effective_hosts: &[String] = match inherited_scope.as_deref() {
+                Some(scoped) => scoped,
+                None => host_ids,
+            };
+
+            // 禁用节点：不执行、不覆盖上下文与作用域，作为透传 No-op 向激活边传播。
+            // 若禁用节点本身为 condition/switch，不写入分支结果，使带条件 handle 的边被剪枝而非同时放行。
+            let outgoing_scope: Option<Vec<String>> = if !step.enabled {
+                inherited_scope
+            } else {
+                if executed > 0
+                    && default_node_interval_seconds.is_finite()
+                    && default_node_interval_seconds > 0.0
+                {
+                    let bounded_secs = default_node_interval_seconds.clamp(0.0, 86_400.0);
+                    on_progress(ProgressEvent::Log(format!(
+                        "等待 {bounded_secs}s 后执行下一个节点"
+                    )));
+                    runtime
+                        .sleep(Duration::try_from_secs_f64(bounded_secs).unwrap_or(Duration::ZERO))
+                        .await;
+                    if runtime.cancelled() {
+                        on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
+                        on_progress(ProgressEvent::Done);
+                        return;
+                    }
+                }
+                executed += 1;
+                on_progress(ProgressEvent::NodeStart {
+                    node_id: step.id.clone(),
+                    node_name: step.name.clone(),
+                });
+
+                let outcome =
+                    execute_node(step, effective_hosts, runtime, last.as_ref(), &results).await;
+                results.insert(step.id.clone(), outcome.result.clone());
+                last = Some(outcome.result.clone());
+                on_progress(ProgressEvent::NodeComplete {
+                    node_id: step.id.clone(),
+                    node_name: step.name.clone(),
+                    success: outcome.ok,
+                    output: outcome.msg.clone(),
+                    exit_code: outcome.result.exit_code,
+                });
+
+                if !outcome.ok && outcome.msg == CANCELLED {
                     on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
                     on_progress(ProgressEvent::Done);
                     return;
                 }
-            }
-            processed.insert(step.id.as_str());
-            executed += 1;
-            on_progress(ProgressEvent::NodeStart {
-                node_id: step.id.clone(),
-                node_name: step.name.clone(),
-            });
 
-            let outcome = execute_node(step, host_ids, runtime, last.as_ref(), &results).await;
-            results.insert(step.id.clone(), outcome.result.clone());
-            last = Some(outcome.result.clone());
-            on_progress(ProgressEvent::NodeComplete {
-                node_id: step.id.clone(),
-                node_name: step.name.clone(),
-                success: outcome.ok,
-                output: outcome.msg.clone(),
-                exit_code: outcome.result.exit_code,
-            });
+                if step.kind == "condition" {
+                    condition_results.insert(step.id.as_str(), outcome.ok);
+                    on_progress(ProgressEvent::Log(format!(
+                        "条件节点「{}」评估结果: {}",
+                        step.name,
+                        if outcome.ok {
+                            "是 (true)"
+                        } else {
+                            "否 (false)"
+                        }
+                    )));
+                }
+                if step.kind == "switch" && outcome.ok && !outcome.result.output.is_empty() {
+                    switch_results.insert(step.id.as_str(), outcome.result.output.clone());
+                    on_progress(ProgressEvent::Log(format!(
+                        "多分支节点「{}」匹配分支: {}",
+                        step.name, outcome.result.output
+                    )));
+                }
 
-            if !outcome.ok && outcome.msg == CANCELLED {
-                on_progress(ProgressEvent::Log(LOG_USER_TERMINATED.into()));
-                on_progress(ProgressEvent::Done);
-                return;
-            }
+                if step.kind == "selectHost" {
+                    Some(parse_select_host_ids(&step.config))
+                } else {
+                    inherited_scope
+                }
+            };
 
-            if step.kind == "condition" {
-                condition_results.insert(step.id.as_str(), outcome.ok);
-                on_progress(ProgressEvent::Log(format!(
-                    "条件节点「{}」评估结果: {}",
-                    step.name,
-                    if outcome.ok {
-                        "是 (true)"
-                    } else {
-                        "否 (false)"
-                    }
-                )));
-            }
-            if step.kind == "switch" && !outcome.result.output.is_empty() {
-                switch_results.insert(step.id.as_str(), outcome.result.output.clone());
-                on_progress(ProgressEvent::Log(format!(
-                    "多分支节点「{}」匹配分支: {}",
-                    step.name, outcome.result.output
-                )));
-            }
+            let propagate_hosts: &[String] = match outgoing_scope.as_deref() {
+                Some(scoped) => scoped,
+                None => host_ids,
+            };
 
             for edge in outgoing.get(step.id.as_str()).into_iter().flatten() {
                 let target = edge.to_id.as_str();
@@ -610,24 +761,28 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
                 if let (true, Some(handle)) =
                     (step.kind == "condition", edge.source_handle.as_deref())
                 {
-                    match condition_results.get(step.id.as_str()).copied() {
-                        Some(passed) => {
-                            if (handle == "true" && !passed) || (handle == "false" && passed) {
-                                filtered_out = true;
+                    if handle == "true" || handle == "false" {
+                        match condition_results.get(step.id.as_str()).copied() {
+                            Some(passed) => {
+                                if (handle == "true" && !passed) || (handle == "false" && passed) {
+                                    filtered_out = true;
+                                }
                             }
+                            None => filtered_out = true,
                         }
-                        None => filtered_out = true,
                     }
                 }
                 if let (true, Some(handle)) = (step.kind == "switch", edge.source_handle.as_deref())
                 {
-                    match switch_results.get(step.id.as_str()) {
-                        Some(matched) => {
-                            if handle != matched {
-                                filtered_out = true;
+                    if handle.starts_with("case-") {
+                        match switch_results.get(step.id.as_str()) {
+                            Some(matched) => {
+                                if handle != matched {
+                                    filtered_out = true;
+                                }
                             }
+                            None => filtered_out = true,
                         }
-                        None => filtered_out = true,
                     }
                 }
 
@@ -642,6 +797,16 @@ pub async fn execute_workflow_with<R: WorkflowRuntime, F: FnMut(ProgressEvent)>(
                         &mut next_ready,
                     );
                     continue;
+                }
+
+                // 仅在激活边上合并下游主机作用域：
+                // 多激活支路汇聚时取已激活支路有效主机并集，未经过 selectHost 的支路回退入口 host_ids。
+                if outgoing_scope.is_some() || has_incoming_scope.contains(target) {
+                    if !has_incoming_scope.contains(target) {
+                        has_incoming_scope.insert(target);
+                    }
+                    let entry = incoming_hosts.entry(target).or_default();
+                    merge_host_ids(entry, propagate_hosts);
                 }
 
                 *active_in.entry(target).or_insert(0) += 1;
@@ -676,12 +841,15 @@ async fn execute_node<R: WorkflowRuntime>(
 
     match step.kind.as_str() {
         "confirm" => {
+            if runtime.cancelled() {
+                return Outcome::fail(CANCELLED);
+            }
             let text = resolve(if step.config.is_empty() {
                 "请确认是否继续执行"
             } else {
                 &step.config
             });
-            if runtime.confirm(&step.name, &text).await {
+            if runtime.confirm(&step.name, &text).await && !runtime.cancelled() {
                 Outcome::ok("已确认")
             } else {
                 Outcome::fail(CANCELLED)
@@ -709,10 +877,11 @@ async fn execute_node<R: WorkflowRuntime>(
             if step.config.is_empty() {
                 return skipped("跳过(无配置)");
             }
-            let resolved = resolve(&step.config);
             let run = async {
-                let cfg: serde_json::Value =
-                    serde_json::from_str(&resolved).map_err(|e| e.to_string())?;
+                let mut cfg: serde_json::Value =
+                    serde_json::from_str(&step.config).map_err(|e| e.to_string())?;
+                // AST 级模板替换，防止上游输出包含引号/换行/控制字符导致 JSON 注入或解析报错。
+                resolve_json_value_templates(&mut cfg, &resolve);
                 let text = |k: &str| {
                     cfg.get(k)
                         .and_then(|v| v.as_str())
@@ -770,6 +939,7 @@ async fn execute_node<R: WorkflowRuntime>(
             }
             let seconds = parse_int_prefix(&step.config)
                 .filter(|n| *n > 0)
+                .map(|n| n.min(MAX_DELAY_SECONDS))
                 .unwrap_or(5);
             runtime.sleep(Duration::from_secs(seconds as u64)).await;
             if runtime.cancelled() {
@@ -854,12 +1024,11 @@ fn execute_switch(
     last: Option<&NodeResult>,
     results: &HashMap<String, NodeResult>,
 ) -> Outcome {
-    let first = || Outcome::ok("case-0");
-    if step.config.is_empty() {
-        return first();
+    if step.config.trim().is_empty() {
+        return Outcome::fail("多分支节点配置为空");
     }
     let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&step.config) else {
-        return first();
+        return Outcome::fail("多分支节点配置解析失败");
     };
     let expression = cfg.get("expression").and_then(|v| v.as_str()).unwrap_or("");
     let cases: Vec<(String, String)> = cfg
@@ -883,7 +1052,7 @@ fn execute_switch(
         })
         .unwrap_or_default();
     if cases.is_empty() {
-        return first();
+        return Outcome::fail("多分支节点未配置分支规则");
     }
     let value = resolve_templates(expression, last, results)
         .trim()

@@ -1051,7 +1051,7 @@ fn sftp_forward_and_host_tools_work_against_a_real_server(cx: &mut TestAppContex
         assert!(a.pending().is_empty());
         assert!(a.records().iter().any(|r| r.tool == "sftp_write"
             && r.status == Status::Done
-            && r.summary.ends_with("(3 bytes)")));
+            && r.summary.contains("(3 bytes)")));
         assert!(a
             .records()
             .iter()
@@ -1059,8 +1059,8 @@ fn sftp_forward_and_host_tools_work_against_a_real_server(cx: &mut TestAppContex
         assert!(
             a.records()
                 .iter()
-                .all(|r| !r.summary.contains("wörld") && !r.detail.contains("wörld")),
-            "file content never shows in a record"
+                .any(|r| r.tool == "sftp_write" && r.summary.contains("wörld")),
+            "sftp_write approval summary should include content preview"
         );
     });
     let _ = std::fs::remove_dir_all(&work);
@@ -1748,10 +1748,16 @@ fn transfers_permissions_forward_changes_and_vault_writes_work_against_a_real_se
         let a = activity.read(cx);
         assert!(a.pending().is_empty());
         assert!(
-            a.records().iter().all(|r| !r.summary.contains("systemctl")
-                && !r.detail.contains("systemctl")
-                && !r.summary.contains("second note")),
-            "text and notes never show in a record"
+            a.records()
+                .iter()
+                .any(|r| r.tool == "vault_create_script" && r.summary.contains("systemctl")),
+            "script creation approval summary should preview script content"
+        );
+        assert!(
+            a.records()
+                .iter()
+                .all(|r| !r.summary.contains("second note")),
+            "notes remain hidden in summary"
         );
     });
     let _ = std::fs::remove_dir_all(&work);
@@ -2076,7 +2082,13 @@ fn library_scripts_run_on_hosts_and_the_run_can_be_followed_and_stopped(cx: &mut
         cx.update(|cx| activity.read(cx).pending().len() == 1)
     });
     let pending = cx.update(|cx| activity.read(cx).pending()[0].clone());
-    assert_eq!(pending.summary, "Say hello [low] → run-srv (127.0.0.1)");
+    assert!(
+        pending
+            .summary
+            .starts_with("Say hello [low] → run-srv (127.0.0.1)"),
+        "{}",
+        pending.summary
+    );
     cx.update(|cx| activity.update(cx, |a, cx| a.decide(&pending.id, Decision::Reject, cx)));
     assert!(text_of(&wait_reply(cx, &reply).1).starts_with("Rejected"));
 
@@ -2868,4 +2880,154 @@ fn cloud_write_tools_enforce_approval_read_only_block_and_audit(cx: &mut TestApp
         call_plain(cx, port, "cloud_list_accounts", json!({}))["result"]["isError"],
         false
     );
+}
+
+#[gpui_kit::test]
+fn sftp_read_guards_sensitive_paths_and_portforward_update_shows_new_address(
+    cx: &mut TestAppContext,
+) {
+    let _s = serial();
+    let Some(sshd) = ssh_support::Sshd::start() else {
+        eprintln!("SKIP: no sshd");
+        return;
+    };
+    let user = std::env::var("USER").unwrap_or_else(|_| "root".into());
+    let (ssh_port, key) = (sshd.port as i32, sshd.private_key.clone());
+    let mut host_id = String::new();
+    let (_fx, port) = running_bridge_seeded(cx, PermissionMode::Confirm, |core| {
+        host_id = ops_core::rt::block_on(ops_ssh::hosts::add_host(
+            &core.db,
+            ops_ssh::hosts::NewHost {
+                name: "sec-srv".into(),
+                ip: "127.0.0.1".into(),
+                port: Some(ssh_port),
+                auth_type: Some("key".into()),
+                username: Some(user.clone()),
+                password: None,
+                private_key: Some(key.clone()),
+                os: Some("linux".into()),
+                tags: None,
+                group_id: None,
+                remark: None,
+                jump_chain: None,
+                rdp_settings: None,
+                proxy_settings: None,
+            },
+        ))
+        .unwrap()
+        .id;
+    });
+    let wsp = cx.update(|cx| workspace(cx));
+    let hid = host_id.clone();
+    cx.update(|cx| wsp.update(cx, |w, cx| w.open_host(&hid, "sec-srv", "127.0.0.1", cx)));
+    wait_until(cx, "ssh tab connected", |cx| {
+        cx.update(|cx| {
+            wsp.read(cx)
+                .tabs()
+                .iter()
+                .any(|t| t.host_id.is_some() && t.state == ConnState::Connected)
+        })
+    });
+    cx.run_until_parked();
+    let activity = act(cx);
+    let store = cx.update(prefs_store::shared);
+    let set_mode = |cx: &mut TestAppContext, mode: PermissionMode| {
+        cx.update(|cx| {
+            store.update(cx, |s, cx| {
+                s.update(cx, |p| p.global_permission_mode = mode)
+            })
+        })
+    };
+
+    let work = std::env::temp_dir().join(format!(
+        "opsbatch-mcp-sec-{}",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let ssh_dir = work.join(".ssh");
+    std::fs::create_dir_all(&ssh_dir).unwrap();
+    let priv_key = ssh_dir.join("id_rsa");
+    std::fs::write(&priv_key, "PRIVATE-KEY-MATERIAL").unwrap();
+    let plain_file = work.join("hello.txt");
+    std::fs::write(&plain_file, "hello").unwrap();
+
+    // 普通非敏感文本保持免审批只读
+    let ok = call_plain(
+        cx,
+        port,
+        "sftp_read",
+        json!({"path": plain_file.display().to_string()}),
+    );
+    assert_eq!(ok["result"]["isError"], false, "{}", text_of(&ok));
+    assert_eq!(text_of(&ok), "hello");
+
+    // 敏感凭据路径在 Confirm 模式下必须触发审批，拒绝后不得泄露内容
+    let reply = send(
+        port,
+        Some("test-token"),
+        call("sftp_read", json!({"path": priv_key.display().to_string()})),
+    );
+    wait_until(cx, "sensitive sftp_read approval", |cx| {
+        cx.update(|cx| activity.read(cx).pending().len() == 1)
+    });
+    let pending = cx.update(|cx| activity.read(cx).pending()[0].clone());
+    assert!(
+        pending.summary.contains("[sensitive]") && pending.summary.contains("id_rsa"),
+        "{}",
+        pending.summary
+    );
+    cx.update(|cx| activity.update(cx, |a, cx| a.decide(&pending.id, Decision::Reject, cx)));
+    assert!(text_of(&wait_reply(cx, &reply).1).starts_with("Rejected"));
+
+    // Observer 模式下硬拒绝敏感文件读取
+    set_mode(cx, PermissionMode::Observer);
+    let refused = call_plain(
+        cx,
+        port,
+        "sftp_read",
+        json!({"path": priv_key.display().to_string()}),
+    );
+    assert!(
+        text_of(&refused).starts_with("Refused by OpsBatch"),
+        "{}",
+        text_of(&refused)
+    );
+
+    // portforward_update 审批摘要必须展示 `旧配置 → 新配置`（含新地址）
+    set_mode(cx, PermissionMode::Auto);
+    let (p1, p2) = (free_port(), free_port());
+    let started = call_plain(
+        cx,
+        port,
+        "portforward_start",
+        json!({"type": "local", "local_address": format!("127.0.0.1:{p1}"), "remote_address": "127.0.0.1:9"}),
+    );
+    let fid = serde_json::from_str::<Value>(&text_of(&started)).unwrap()["forward_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    set_mode(cx, PermissionMode::Confirm);
+    let upd_reply = send(
+        port,
+        Some("test-token"),
+        call(
+            "portforward_update",
+            json!({"forward_id": fid, "local_address": format!("127.0.0.1:{p2}"), "remote_address": "127.0.0.1:22"}),
+        ),
+    );
+    wait_until(cx, "portforward_update approval", |cx| {
+        cx.update(|cx| activity.read(cx).pending().len() == 1)
+    });
+    let upd_pending = cx.update(|cx| activity.read(cx).pending()[0].clone());
+    assert!(
+        upd_pending.summary.contains(&format!("127.0.0.1:{p1}"))
+            && upd_pending.summary.contains("→")
+            && upd_pending.summary.contains(&format!("127.0.0.1:{p2}"))
+            && upd_pending.summary.contains("127.0.0.1:22"),
+        "{}",
+        upd_pending.summary
+    );
+    cx.update(|cx| activity.update(cx, |a, cx| a.decide(&upd_pending.id, Decision::Reject, cx)));
+    assert!(text_of(&wait_reply(cx, &upd_reply).1).starts_with("Rejected"));
+
+    let _ = std::fs::remove_dir_all(&work);
 }

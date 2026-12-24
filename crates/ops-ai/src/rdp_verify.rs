@@ -64,7 +64,8 @@ fn text_of(value: Option<&Value>) -> String {
 
 /// Read the verdict out of the model's reply (a tagged block, a fenced block or a bare JSON object).
 pub fn parse_verdict(reply: &str) -> Result<StepVerdict, String> {
-    let lower = reply.to_lowercase();
+    // 仅折叠 ASCII 大小写以保证与原字符串字节索引 1:1 对齐，消除 Unicode 字符（如 `İ`）变长引发的切片 Panic。
+    let lower = reply.to_ascii_lowercase();
     let body = match (lower.find("<rdp_verify>"), lower.find("</rdp_verify>")) {
         (Some(start), Some(end)) if end > start => &reply[start + "<rdp_verify>".len()..end],
         (Some(start), None) => &reply[start + "<rdp_verify>".len()..],
@@ -115,6 +116,14 @@ mod tests {
         assert!(parse_verdict("<RDP_VERIFY>{\"ok\":true}").unwrap().ok);
         assert!(parse_verdict("看起来没问题").is_err());
         assert!(parse_verdict("{\"observation\":\"x\"}").is_err());
+    }
+
+    #[test]
+    fn parse_verdict_handles_unicode_case_expansion_without_panicking() {
+        let reply = "İİİ <RDP_VERIFY>{\"ok\":true,\"observation\":\"İstanbul\"}</RDP_VERIFY>";
+        let v = parse_verdict(reply).expect("must not panic on İ");
+        assert!(v.ok);
+        assert_eq!(v.observation, "İstanbul");
     }
 
     #[test]

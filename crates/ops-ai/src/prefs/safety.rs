@@ -305,8 +305,8 @@ pub fn pattern_matches(pattern: &str, value: &str) -> bool {
     cached_std_regex(&compiled).is_some_and(|re| re.is_match(value))
 }
 
-/// Splits a shell line on `&&`, `||`, `;`, `|` and newlines outside quotes; `cd`-like segments are dropped
-/// (`extractGrantableShellCommandSegments`).
+/// 将命令行按引号外的 `&&`、`||`、`;`、`|` 与换行拆分，保留 `cd`/`pushd`/`popd` 等切换目录分段，
+/// 避免静默丢弃分段导致安全审计与白名单匹配出现盲区。
 pub fn command_segments(command: &str) -> Vec<String> {
     let mut segments = Vec::new();
     let mut current = String::new();
@@ -361,28 +361,100 @@ pub fn command_segments(command: &str) -> Vec<String> {
         .into_iter()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .filter(|s| {
-            !matches!(
-                s.split_whitespace()
-                    .next()
-                    .map(str::to_ascii_lowercase)
-                    .as_deref(),
-                Some("cd" | "chdir" | "popd" | "pushd" | "push-location" | "set-location")
-            )
-        })
         .collect()
 }
 
-/// `buildAlwaysAllowCommandPatterns` (simplified): one `<program> *` pattern per segment, or the exact text for a
-/// bare program.
+/// 判断单个 token 是否为前导 `KEY=VALUE` 环境变量赋值。
+fn is_env_assignment(token: &str) -> bool {
+    let Some((key, _)) = token.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn program_basename(program: &str) -> String {
+    program
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(program)
+        .to_ascii_lowercase()
+}
+
+/// 判断程序是否为解释器/提权/包装器等禁止生成顶层 `<program> *` 通配的高风险入口。
+fn is_dangerous_wildcard_program(base: &str) -> bool {
+    base.starts_with("python")
+        || matches!(
+            base,
+            "sh" | "bash"
+                | "zsh"
+                | "dash"
+                | "ksh"
+                | "fish"
+                | "node"
+                | "perl"
+                | "ruby"
+                | "sudo"
+                | "su"
+                | "env"
+                | "find"
+                | "xargs"
+                | "nohup"
+                | "eval"
+                | "exec"
+                | "docker"
+                | "kubectl"
+        )
+}
+
+/// 生成 `AlwaysAllow` 推荐白名单模式：
+/// - 剥离前导 `KEY=VALUE` 环境变量赋值（杜绝生成 `"LC_ALL=C *"` 万能白名单）；
+/// - 禁止为解释器/提权/包装器生成顶层 `<program> *` 通配，仅保留精确匹配或收敛至安全只读子命令（如 `kubectl get *`、`docker ps *`）。
 pub fn always_allow_patterns(command: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for segment in command_segments(command) {
-        let mut words = segment.split_whitespace();
-        let Some(program) = words.next() else {
+        let words: Vec<&str> = segment.split_whitespace().collect();
+        let Some(cmd_idx) = words.iter().position(|w| !is_env_assignment(w)) else {
             continue;
         };
-        let pattern = if words.next().is_some() {
+        let cmd_words = &words[cmd_idx..];
+        let program = cmd_words[0];
+        let base = program_basename(program);
+        let pattern = if is_dangerous_wildcard_program(&base) {
+            let subcmd = cmd_words.get(1).copied().map(str::to_ascii_lowercase);
+            match (base.as_str(), subcmd.as_deref()) {
+                (
+                    "kubectl",
+                    Some(
+                        sub @ ("get" | "describe" | "logs" | "top" | "explain" | "api-resources"
+                        | "version" | "cluster-info"),
+                    ),
+                ) => {
+                    if cmd_words.len() > 2 {
+                        format!("{program} {sub} *")
+                    } else {
+                        format!("{program} {sub}")
+                    }
+                }
+                (
+                    "docker",
+                    Some(
+                        sub @ ("ps" | "images" | "logs" | "inspect" | "stats" | "info" | "version"),
+                    ),
+                ) => {
+                    if cmd_words.len() > 2 {
+                        format!("{program} {sub} *")
+                    } else {
+                        format!("{program} {sub}")
+                    }
+                }
+                _ => segment.clone(),
+            }
+        } else if cmd_words.len() > 1 {
             format!("{program} *")
         } else {
             program.to_string()
@@ -442,8 +514,8 @@ fn rule_matches_target(rule: &PermissionGrantRule, ctx: &MatchContext) -> bool {
         .is_some_and(|sid| pattern_matches(session_pattern, sid))
 }
 
-/// 检测命令行是否包含未受单引号保护的输出重定向、命令替换、进程替换、控制符、ANSI-C 引号或未闭合引号。
-/// 这些语法可被用来绕过 `command_pattern` 白名单（例如 `echo x > /etc/cron.d/pwn`、`echo $'\'' ; id`、`echo ok\rid`）。
+/// 检测命令行是否包含未受单引号保护的重定向（`<`/`>`）、变量展开（`$`）、子 Shell（`(...)`）、
+/// 命令替换、控制符、ANSI-C 引号或未闭合引号，防止绕过 `command_pattern` 白名单。
 fn contains_unsafe_shell_syntax(command: &str) -> bool {
     let chars: Vec<char> = command.chars().collect();
     let mut quote: Option<char> = None;
@@ -464,7 +536,7 @@ fn contains_unsafe_shell_syntax(command: &str) -> bool {
                     i += 1;
                 } else if c == '"' {
                     quote = None;
-                } else if c == '`' || (c == '$' && chars.get(i + 1) == Some(&'(')) {
+                } else if c == '`' || c == '$' {
                     return true;
                 }
             }
@@ -475,10 +547,8 @@ fn contains_unsafe_shell_syntax(command: &str) -> bool {
                 '\\' if i + 1 < chars.len() => {
                     i += 1;
                 }
-                '$' if chars.get(i + 1) == Some(&'\'') => return true,
                 '\'' | '"' => quote = Some(c),
-                '`' | '>' => return true,
-                '$' | '<' if chars.get(i + 1) == Some(&'(') => return true,
+                '`' | '>' | '<' | '$' | '(' | ')' => return true,
                 _ => {}
             },
         }
@@ -623,11 +693,37 @@ mod tests {
     fn command_lines_split_on_operators_outside_quotes() {
         assert_eq!(
             command_segments("cd /tmp && ls -l | grep 'a|b'; echo \"x && y\""),
-            vec!["ls -l", "grep 'a|b'", "echo \"x && y\""]
+            vec!["cd /tmp", "ls -l", "grep 'a|b'", "echo \"x && y\""]
         );
         assert_eq!(
             always_allow_patterns("ls -l /var && uptime"),
             vec!["ls *", "uptime"]
+        );
+        // 剥离前导 KEY=VALUE，杜绝生成 "LC_ALL=C *" 万能白名单
+        assert_eq!(always_allow_patterns("LC_ALL=C ls -la /var"), vec!["ls *"]);
+        // 解释器与提权/包装器禁止生成顶层 `<program> *` 通配
+        assert_eq!(
+            always_allow_patterns("python3 script.py"),
+            vec!["python3 script.py"]
+        );
+        assert_eq!(
+            always_allow_patterns("/bin/bash -c whoami"),
+            vec!["/bin/bash -c whoami"]
+        );
+        assert_eq!(always_allow_patterns("sudo ls -la"), vec!["sudo ls -la"]);
+        // docker / kubectl 仅收敛安全只读子命令
+        assert_eq!(
+            always_allow_patterns("kubectl get pods -n default"),
+            vec!["kubectl get *"]
+        );
+        assert_eq!(
+            always_allow_patterns("kubectl apply -f x.yaml"),
+            vec!["kubectl apply -f x.yaml"]
+        );
+        assert_eq!(always_allow_patterns("docker ps -a"), vec!["docker ps *"]);
+        assert_eq!(
+            always_allow_patterns("docker exec -it app sh"),
+            vec!["docker exec -it app sh"]
         );
     }
 
@@ -739,6 +835,10 @@ mod tests {
         assert!(match_grant(&rules, &ctx("echo $'\\'' > ~/.ssh/authorized_keys #'")).is_none());
         assert!(match_grant(&rules, &ctx("echo ok\rcat /etc/shadow")).is_none());
         assert!(match_grant(&rules, &ctx("echo 'unclosed")).is_none());
+        assert!(match_grant(&rules, &ctx("echo < /etc/passwd")).is_none());
+        assert!(match_grant(&rules, &ctx("echo $SECRET")).is_none());
+        assert!(match_grant(&rules, &ctx("echo \"$SECRET\"")).is_none());
+        assert!(match_grant(&rules, &ctx("echo (id)")).is_none());
     }
 
     #[test]

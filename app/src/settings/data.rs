@@ -50,7 +50,9 @@ impl DataSection {
     }
 
     fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Windows 环境下回退读取 USERPROFILE，避免默认目录为空。
         let dir = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
             .map(std::path::PathBuf::from)
             .unwrap_or_default();
         let rx = cx.prompt_for_new_path(&dir, Some(&Self::default_backup_name()));

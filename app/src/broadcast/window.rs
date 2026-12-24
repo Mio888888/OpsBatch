@@ -236,10 +236,26 @@ impl BatchTerminalWindow {
                     p.set_broadcast(true);
                     p
                 });
-                let sub = cx.subscribe(&pane, |this, _, ev: &PaneEvent, cx| {
-                    if let PaneEvent::UserInput(data) = ev {
+                let sub = cx.subscribe(&pane, move |this, source, ev: &PaneEvent, cx| match ev {
+                    PaneEvent::UserInput(data) => {
                         this.broadcast(data, cx);
                     }
+                    PaneEvent::UserPaste(text) => {
+                        this.broadcast_paste(text, cx);
+                    }
+                    PaneEvent::Closed => {
+                        let pane_id = source.entity_id();
+                        if let Some(s) = this.sessions.get_mut(ix) {
+                            if s.pane.as_ref().is_some_and(|p| p.entity_id() == pane_id)
+                                && s.state != ConnState::Error
+                            {
+                                s.state = ConnState::Error;
+                                s.error = Some(t!("terminalRuntime.closed"));
+                                cx.notify();
+                            }
+                        }
+                    }
+                    PaneEvent::TitleChanged(_) => {}
                 });
                 let s = &mut self.sessions[ix];
                 s.session_id = Some(pane.read(cx).session_id.clone());
@@ -265,6 +281,19 @@ impl BatchTerminalWindow {
         {
             if let Some(p) = &s.pane {
                 p.read(cx).write_raw(data.to_string());
+            }
+        }
+    }
+
+    /// 广播粘贴：让每个已连接窗格依据自身的 `TermMode::BRACKETED_PASTE` 独立编码粘贴内容。
+    pub fn broadcast_paste(&mut self, text: &str, cx: &mut Context<Self>) {
+        for s in self
+            .sessions
+            .iter()
+            .filter(|s| s.state == ConnState::Connected)
+        {
+            if let Some(p) = &s.pane {
+                p.read(cx).write_paste(text);
             }
         }
     }

@@ -31,11 +31,16 @@ use super::guard::{GuardAction, InputGuard};
 const CURSOR_BLINK: Duration = Duration::from_millis(530);
 /// Output processed per UI update; the rest stays queued so input and painting stay responsive during floods.
 const MAX_CHARS_PER_UPDATE: usize = 256 * 1024;
+/// 单批消费输出达到该字节阈值后短暂让步，避免高频输出持续占用主线程饿死 Ctrl+C 与渲染。
+const OUTPUT_YIELD_BYTES: usize = 16 * 1024;
+const OUTPUT_YIELD_INTERVAL: Duration = Duration::from_millis(8);
 
 #[derive(Debug, Clone)]
 pub enum PaneEvent {
-    /// Broadcast mode only: text the user typed or pasted, to be forwarded by the owner instead of written here.
+    /// Broadcast mode only: text the user typed, to be forwarded by the owner instead of written here.
     UserInput(String),
+    /// 广播模式下用户粘贴的原始文本，由各目标窗格按各自的 `BRACKETED_PASTE` 状态独立编码。
+    UserPaste(String),
     TitleChanged(Option<String>),
     /// The session ended (remote closed the channel, shell exited).
     Closed,
@@ -174,6 +179,9 @@ impl TerminalPane {
                     }) {
                         Ok(true) | Err(_) => return,
                         Ok(false) => {}
+                    }
+                    if chars >= OUTPUT_YIELD_BYTES {
+                        cx.background_executor().timer(OUTPUT_YIELD_INTERVAL).await;
                     }
                 }
                 let _ = this.update(cx, |this, cx| this.on_closed(cx));
@@ -460,6 +468,19 @@ impl TerminalPane {
         self.write(data);
     }
 
+    /// 按当前窗格自身的 `BRACKETED_PASTE` 模式独立编码并写入粘贴内容（供广播模式复用）。
+    pub fn write_paste(&self, text: &str) {
+        if self.closed || text.is_empty() {
+            return;
+        }
+        let data = if self.engine.mode().contains(TermMode::BRACKETED_PASTE) {
+            String::from_utf8_lossy(&keys::bracketed_paste(text)).into_owned()
+        } else {
+            String::from_utf8_lossy(&keys::plain_paste(text)).into_owned()
+        };
+        self.write(data);
+    }
+
     fn user_write(&mut self, data: String, cx: &mut Context<Self>) {
         if self.broadcast {
             cx.emit(PaneEvent::UserInput(data));
@@ -546,12 +567,23 @@ impl TerminalPane {
         }
         self.touch();
         self.engine.scroll(Scroll::Bottom);
-        let data = if self.engine.mode().contains(TermMode::BRACKETED_PASTE) {
-            String::from_utf8_lossy(&keys::bracketed_paste(text)).into_owned()
+        let bracketed = self.engine.mode().contains(TermMode::BRACKETED_PASTE);
+        // 含换行符或未开启 bracketed paste 时先经高危命令规则拦截，避免粘贴即误执行破坏性命令。
+        if let Some(rules) = self.guard.check_paste(text, bracketed) {
+            let msg = format!(
+                "\r\n\x1b[33m{}\x1b[0m\r\n\x1b[33m{}\x1b[0m\r\n",
+                t!("terminalRuntime.dangerBlocked", rules = rules.join(", ")),
+                t!("terminalRuntime.dangerConfirm")
+            );
+            self.print_local(&msg);
+            cx.notify();
+            return;
+        }
+        if self.broadcast {
+            cx.emit(PaneEvent::UserPaste(text.to_string()));
         } else {
-            String::from_utf8_lossy(&keys::plain_paste(text)).into_owned()
-        };
-        self.user_write(data, cx);
+            self.write_paste(text);
+        }
         self.guard.reset_line();
         cx.notify();
     }

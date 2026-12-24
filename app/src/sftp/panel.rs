@@ -346,12 +346,17 @@ impl SftpPanel {
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = rx.await {
                 if let Some(dir) = paths.into_iter().next() {
-                    let _ = this.update(cx, |this, cx| {
-                        let result = this.store.update(cx, |s, cx| s.authorize_local(&dir, cx));
-                        if let Err(e) = result {
+                    let task = this
+                        .update(cx, |this, cx| {
+                            this.store
+                                .update(cx, |s, cx| s.authorize_local_async(dir.clone(), cx))
+                        })
+                        .ok();
+                    if let Some(task) = task {
+                        if let Err(e) = task.await {
                             log::warn!("could not authorize {}: {e}", dir.display());
                         }
-                    });
+                    }
                 }
             }
         })
@@ -396,12 +401,33 @@ impl SftpPanel {
     }
 
     fn upload_external(&mut self, paths: &ExternalPaths, cx: &mut Context<Self>) {
-        for p in paths.paths() {
-            if p.is_file() {
-                let p = p.to_string_lossy().to_string();
-                self.store.update(cx, |s, cx| s.upload(&p, cx));
-            }
+        let candidates: Vec<std::path::PathBuf> = paths.paths().to_vec();
+        if candidates.is_empty() {
+            return;
         }
+        // 将磁盘 stat 判定移入后台阻塞池，避免拖拽大批量或网络盘路径时阻塞 UI 主线程。
+        cx.spawn(async move |this, cx| {
+            let files = crate::services::blocking(move || {
+                Ok(candidates
+                    .into_iter()
+                    .filter(|p| p.is_file())
+                    .map(|p| p.to_string_lossy().to_string())
+                    .collect::<Vec<_>>())
+            })
+            .await
+            .unwrap_or_default();
+            if files.is_empty() {
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.store.update(cx, |s, cx| {
+                    for p in files {
+                        s.upload(&p, cx);
+                    }
+                });
+            });
+        })
+        .detach();
     }
 
     fn navigate_keys(&mut self, side: Side, ev: &KeyDownEvent, cx: &mut Context<Self>) {

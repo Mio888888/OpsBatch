@@ -161,7 +161,11 @@ pub fn dialog(cx: &App) -> Option<Entity<crate::vault_dialog::VaultDialog>> {
 }
 
 pub(crate) fn dialog_closed(cx: &mut App) {
-    cx.global_mut::<Vault>().dialog_open = false;
+    if cx.try_global::<Vault>().is_some() {
+        let v = cx.global_mut::<Vault>();
+        v.dialog_open = false;
+        v.dialog = None;
+    }
 }
 
 /// Called by the dialog once the vault is open: answers every request and runs what was waiting.

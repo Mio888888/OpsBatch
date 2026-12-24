@@ -8,6 +8,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
 use gpui_kit::component::{h_flex, v_flex, ActiveTheme as _, Disableable as _, Icon, Sizable as _};
+use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use ops_i18n::t;
 use ops_terminal::monitor::{
@@ -92,6 +93,16 @@ impl HostMonitorPanel {
             }
             cx.background_executor().timer(POLL_INTERVAL).await;
         }));
+        cx.notify();
+    }
+
+    /// 停止实时监控轮询并释放后台任务句柄。
+    pub fn stop_realtime(&mut self, cx: &mut Context<Self>) {
+        if !self.realtime && self._poll.is_none() {
+            return;
+        }
+        self.realtime = false;
+        self._poll = None;
         cx.notify();
     }
 
@@ -249,10 +260,25 @@ impl Render for HostMonitorPanel {
 
         let system = {
             let mut s = section(cx).child(
-                div()
-                    .text_color(theme.primary)
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(format!("─ {} ─", t!("terminal.systemInfo"))),
+                h_flex()
+                    .justify_between()
+                    .items_center()
+                    .child(
+                        div()
+                            .text_color(theme.primary)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(format!("─ {} ─", t!("terminal.systemInfo"))),
+                    )
+                    .when(self.realtime, |d| {
+                        d.child(
+                            Button::new("monitor-stop")
+                                .ghost()
+                                .xsmall()
+                                .icon(Icon::new(IconName::Square))
+                                .label(t!("commands.stop"))
+                                .on_click(cx.listener(|this, _, _, cx| this.stop_realtime(cx))),
+                        )
+                    }),
             );
             if idle {
                 s = s.child(

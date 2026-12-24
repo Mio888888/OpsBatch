@@ -280,6 +280,7 @@ impl Element for TerminalElement {
         let mut rows: Vec<Vec<Seg>> = (0..n_lines).map(|_| Vec::new()).collect();
         let mut bg_quads: Vec<(usize, usize, usize, Rgb)> = Vec::new();
         let mut pending_spaces: Vec<usize> = vec![0; n_lines];
+        let mut cursor_wide = false;
 
         for ic in content.display_iter {
             let row = ic.point.line.0 + display_offset;
@@ -316,7 +317,11 @@ impl Element for TerminalElement {
                 }
             }
 
-            let is_cursor = block_cursor_on && (row as i32, col) == cursor_cell;
+            let is_cursor_cell = (row as i32, col) == cursor_cell;
+            if is_cursor_cell && wide {
+                cursor_wide = true;
+            }
+            let is_cursor = block_cursor_on && is_cursor_cell;
             if cell.c == '\0' || cell.flags.contains(Flags::HIDDEN) {
                 pending_spaces[row] = 0;
                 continue;
@@ -413,7 +418,9 @@ impl Element for TerminalElement {
         if draw_cursor {
             let origin = cell_origin(cursor_row as usize, cursor.point.column.0);
             let cursor_color = hsla_of(colors.cursor);
-            let full = Bounds::new(origin, size(m.cell_w, m.line_h));
+            // CJK 等宽字符占两列，块状/空心块/下划线光标同步扩展为 2 * cell_w。
+            let cursor_w = if cursor_wide { m.cell_w * 2. } else { m.cell_w };
+            let full = Bounds::new(origin, size(cursor_w, m.line_h));
             if !focused {
                 window.paint_quad(outline(full, cursor_color, BorderStyle::Solid));
             } else if cursor_visible {
@@ -421,7 +428,7 @@ impl Element for TerminalElement {
                     CursorShape::Underline => window.paint_quad(fill(
                         Bounds::new(
                             point(origin.x, origin.y + m.line_h - px(2.)),
-                            size(m.cell_w, px(2.)),
+                            size(cursor_w, px(2.)),
                         ),
                         cursor_color,
                     )),

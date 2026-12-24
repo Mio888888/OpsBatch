@@ -85,15 +85,43 @@ pub struct BatchCommandsWindow {
     _tasks: Vec<Task<()>>,
 }
 
+struct ActiveBatchCommands(WeakEntity<BatchCommandsWindow>);
+impl Global for ActiveBatchCommands {}
+
 impl BatchCommandsWindow {
     pub fn open(initial_command: Option<String>, cx: &mut App) {
+        let already_open = window::is_open("batch-commands", cx);
         let options = window::window_options(WindowKind::BatchCommands, &t!("commands.title"), cx);
-        window::open_or_focus("batch-commands", options, cx, move |window, cx| {
-            cx.new(|cx| Self::new(initial_command, window, cx))
+        let next_command = initial_command.clone();
+        let handle = window::open_or_focus("batch-commands", options, cx, move |window, cx| {
+            let entity = cx.new(|cx| Self::new(initial_command, window, cx));
+            cx.set_global(ActiveBatchCommands(entity.downgrade()));
+            entity
         });
+        // 若窗口已打开且调用方带入了新命令，复用窗口的同时同步更新命令输入框内容。
+        if already_open {
+            if let (Some(handle), Some(cmd), Some(weak)) = (
+                handle,
+                next_command,
+                cx.try_global::<ActiveBatchCommands>().map(|g| g.0.clone()),
+            ) {
+                let _ = handle.update(cx, |_, window, cx| {
+                    let _ = weak.update(cx, |this, cx| this.set_command(&cmd, window, cx));
+                });
+            }
+        }
     }
 
     pub fn new(initial: Option<String>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        cx.on_release(move |_, cx| {
+            if cx
+                .try_global::<ActiveBatchCommands>()
+                .is_some_and(|g| g.0.upgrade().is_none())
+            {
+                cx.remove_global::<ActiveBatchCommands>();
+            }
+        })
+        .detach();
         let assets = cx.global::<crate::ui_state::UiState>().assets.clone();
         let library = library_store(cx);
         let command = cx.new(|cx| {
@@ -437,6 +465,8 @@ impl BatchCommandsWindow {
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
         self.run_task = None;
+        self.history_task = None;
+        self._tasks.clear();
         self.runs.clear();
         self.ansi_cache.clear();
         self.active_task = None;
@@ -984,6 +1014,14 @@ impl BatchCommandsWindow {
                     )
             }))
             .into_any_element()
+    }
+}
+
+impl Drop for BatchCommandsWindow {
+    fn drop(&mut self) {
+        self.run_task = None;
+        self.history_task = None;
+        self._tasks.clear();
     }
 }
 

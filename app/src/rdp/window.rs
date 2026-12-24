@@ -2,6 +2,7 @@
 //! picture with mouse/keyboard forwarding, file drop upload, status cards and the AI agent panel.
 
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -192,6 +193,10 @@ pub struct RdpWindow {
     ai: Entity<RdpAiPanel>,
     toast: Option<String>,
     last_mods: Modifiers,
+    /// 当前处于按下态的远端鼠标按键及其最后桌面坐标，用于失焦或越界松开时补发抬起事件。
+    pressed_buttons: HashMap<u8, (u16, u16)>,
+    /// 当前处于按下态的远端键盘按键参数，用于失焦时补发抬起事件避免远端卡键。
+    down_keys: HashMap<String, (Option<String>, KeyModifiers)>,
     wheel: WheelAccumulator,
     /// Text the input method is composing (shown under the picture until it is committed).
     marked: Option<String>,
@@ -209,6 +214,7 @@ pub struct RdpWindow {
     auto_retries: u32,
     connected_at: Option<Instant>,
     tasks: Vec<Task<()>>,
+    _subs: Vec<Subscription>,
 }
 
 impl RdpWindow {
@@ -243,8 +249,10 @@ impl RdpWindow {
             },
             cx,
         );
-        cx.on_release(move |_, cx| crate::app::unregister_quit_hook(hook_id, cx))
-            .detach();
+        cx.on_release(move |_, cx| {
+            crate::app::unregister_quit_hook(hook_id, cx);
+        })
+        .detach();
         let ai = cx.new(|cx| {
             RdpAiPanel::new(
                 weak,
@@ -253,6 +261,21 @@ impl RdpWindow {
                 cx,
             )
         });
+        let weak_ai = ai.downgrade();
+        cx.on_release(move |_, cx| {
+            let _ = weak_ai.update(cx, |panel, cx| panel.cleanup(cx));
+        })
+        .detach();
+        let focus = cx.focus_handle();
+        // 失焦或切出窗口时自动释放按下态键鼠，防止远端桌面卡键。
+        let subs = vec![
+            cx.on_blur(&focus, window, |this, _, cx| this.release_all_input(cx)),
+            cx.observe_window_activation(window, |this, window, cx| {
+                if !window.is_window_active() {
+                    this.release_all_input(cx);
+                }
+            }),
+        ];
         let transport = preferred_transport(host.as_ref());
         let mut this = Self {
             host,
@@ -263,7 +286,7 @@ impl RdpWindow {
             desktop: (1280, 720),
             surface: RemoteSurface::default(),
             tiles: TileLayer::default(),
-            focus: cx.focus_handle(),
+            focus,
             stage_bounds: Rc::new(Cell::new((0.0, 0.0, 0.0, 0.0))),
             fps: FpsCounter {
                 frames: 0,
@@ -276,6 +299,8 @@ impl RdpWindow {
             ai,
             toast: None,
             last_mods: Modifiers::default(),
+            pressed_buttons: HashMap::new(),
+            down_keys: HashMap::new(),
             wheel: WheelAccumulator::default(),
             marked: None,
             pointer: None,
@@ -288,6 +313,7 @@ impl RdpWindow {
             auto_retries: 0,
             connected_at: None,
             tasks: Vec::new(),
+            _subs: subs,
         };
         if this.host.is_some() {
             this.connect(window, cx);
@@ -382,6 +408,9 @@ impl RdpWindow {
 
     pub fn disconnect_active(&mut self) {
         self.last_remote_pointer = None;
+        self.pressed_buttons.clear();
+        self.down_keys.clear();
+        self.last_mods = Modifiers::default();
         if let Some(sid) = self.session_id.take() {
             let _ = rdp_manager_for_drop().disconnect(&sid);
         }
@@ -425,7 +454,8 @@ impl RdpWindow {
         cx.notify();
 
         let core = crate::services::core(cx);
-        let (frame_tx, frame_rx) = flume::unbounded::<Vec<u8>>();
+        // 使用有界帧通道施加背压，避免渲染滞后时高帧率画面无限堆积耗尽内存。
+        let (frame_tx, frame_rx) = flume::bounded::<Vec<u8>>(FRAMES_PER_BATCH);
         let status_rx = core.events.subscribe(format!("rdp-status-{sid}"));
         let metrics_rx = core.events.subscribe(format!("rdp-metrics-{sid}"));
         let transfer_rx = core.events.subscribe(format!("rdp-file-transfer-{sid}"));
@@ -736,6 +766,41 @@ impl RdpWindow {
         )
     }
 
+    fn release_all_input(&mut self, cx: &App) {
+        let buttons: Vec<(u8, (u16, u16))> = self.pressed_buttons.drain().collect();
+        for (code, (x, y)) in buttons {
+            self.send_input(
+                RdpInputEvent::MouseButton {
+                    x,
+                    y,
+                    button: code,
+                    down: false,
+                },
+                cx,
+            );
+        }
+        let keys: Vec<(String, Option<String>, KeyModifiers)> = self
+            .down_keys
+            .drain()
+            .map(|(k, (ch, mods))| (k, ch, mods))
+            .collect();
+        for (key, key_char, mods) in keys {
+            for e in keyboard_input_events(&key, key_char.as_deref(), mods, false, false) {
+                self.send_input(e, cx);
+            }
+        }
+        let km = |m: Modifiers| KeyModifiers {
+            control: m.control,
+            alt: m.alt,
+            platform: m.platform,
+        };
+        let now = Modifiers::default();
+        for e in modifier_events(self.last_mods.shift, now.shift, km(self.last_mods), km(now)) {
+            self.send_input(e, cx);
+        }
+        self.last_mods = now;
+    }
+
     fn mouse_button(
         &mut self,
         button: MouseButton,
@@ -748,12 +813,23 @@ impl RdpWindow {
             window.focus(&self.focus, cx);
         }
         self.pointer = Some(pos);
-        let Some((x, y)) = self.remote_point(pos) else {
-            return;
-        };
         let Some(code) = button_code(button) else {
             return;
         };
+        let coords = if down {
+            self.remote_point(pos)
+        } else {
+            self.remote_point(pos)
+                .or_else(|| self.pressed_buttons.get(&code).copied())
+        };
+        let Some((x, y)) = coords else {
+            return;
+        };
+        if down {
+            self.pressed_buttons.insert(code, (x, y));
+        } else {
+            self.pressed_buttons.remove(&code);
+        }
         self.send_input(
             RdpInputEvent::MouseButton {
                 x,
@@ -763,6 +839,23 @@ impl RdpWindow {
             },
             cx,
         );
+    }
+
+    fn mouse_button_out(&mut self, button: MouseButton, cx: &mut Context<Self>) {
+        let Some(code) = button_code(button) else {
+            return;
+        };
+        if let Some((x, y)) = self.pressed_buttons.remove(&code) {
+            self.send_input(
+                RdpInputEvent::MouseButton {
+                    x,
+                    y,
+                    button: code,
+                    down: false,
+                },
+                cx,
+            );
+        }
     }
 
     /// Sent at once: the session keeps only the last of the moves that pile up while a write is in flight, and a move
@@ -821,6 +914,14 @@ impl RdpWindow {
         );
         if events.is_empty() {
             return;
+        }
+        if down {
+            self.down_keys.insert(
+                ev.keystroke.key.clone(),
+                (ev.keystroke.key_char.clone(), mods),
+            );
+        } else {
+            self.down_keys.remove(&ev.keystroke.key);
         }
         for e in events {
             self.send_input(e, cx);
@@ -1336,12 +1437,37 @@ impl Render for RdpWindow {
                     )
                 }),
             )
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| this.mouse_button_out(MouseButton::Left, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Middle,
+                cx.listener(|this, _, _, cx| this.mouse_button_out(MouseButton::Middle, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Right,
+                cx.listener(|this, _, _, cx| this.mouse_button_out(MouseButton::Right, cx)),
+            )
+            .on_mouse_up_out(
+                MouseButton::Navigate(NavigationDirection::Back),
+                cx.listener(|this, _, _, cx| {
+                    this.mouse_button_out(MouseButton::Navigate(NavigationDirection::Back), cx)
+                }),
+            )
+            .on_mouse_up_out(
+                MouseButton::Navigate(NavigationDirection::Forward),
+                cx.listener(|this, _, _, cx| {
+                    this.mouse_button_out(MouseButton::Navigate(NavigationDirection::Forward), cx)
+                }),
+            )
             .on_mouse_move(
                 cx.listener(|this, ev: &MouseMoveEvent, _, cx| this.mouse_moved(ev.position, cx)),
             )
             .on_scroll_wheel(cx.listener(|this, ev: &ScrollWheelEvent, _, cx| this.wheel(ev, cx)))
             .on_key_down(cx.listener(|this, ev: &KeyDownEvent, _, cx| this.key(ev, true, cx)))
             .on_key_up(cx.listener(|this, ev: &KeyUpEvent, _, cx| {
+                this.down_keys.remove(&ev.keystroke.key);
                 let m = ev.keystroke.modifiers;
                 let mods = KeyModifiers {
                     control: m.control,

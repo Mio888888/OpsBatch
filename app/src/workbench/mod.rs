@@ -271,6 +271,16 @@ impl Workbench {
 
     pub fn set_mode(&mut self, mode: Mode, cx: &mut Context<Self>) {
         if self.mode != mode {
+            // 切离终端工作区时暂停主机监控后台轮询，避免隐藏页面持续发起 SSH 采样。
+            if self.mode == Mode::Terminal && mode != Mode::Terminal {
+                if let Some(monitor) = self
+                    .terminal
+                    .as_ref()
+                    .and_then(|page| page.read(cx).monitor().cloned())
+                {
+                    monitor.update(cx, |m, cx| m.stop_realtime(cx));
+                }
+            }
             self.mode = mode;
             cx.global_mut::<crate::ui_state::UiState>().mode = mode;
             cx.notify();

@@ -121,6 +121,9 @@ pub struct EditorWindow {
     loading: bool,
     saving: bool,
     dirty: bool,
+    read_only: bool,
+    /// 加载或最近一次保存完成后的远端 `(modified, size)` 快照，用于保存前检测并发修改。
+    loaded_meta: Option<(Option<String>, u64)>,
     tree: Option<TreeNode>,
     tree_loading: bool,
     /// Explicit expand/collapse choices; unlisted directories follow the default (only the top level is open).
@@ -172,6 +175,8 @@ impl EditorWindow {
             loading: false,
             saving: false,
             dirty: false,
+            read_only: false,
+            loaded_meta: None,
             tree: None,
             tree_loading: false,
             expanded: HashMap::new(),
@@ -198,6 +203,9 @@ impl EditorWindow {
     }
     pub fn is_saving(&self) -> bool {
         self.saving
+    }
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
     pub fn error(&self) -> Option<&str> {
         self.error.as_deref()
@@ -257,12 +265,29 @@ impl EditorWindow {
         self.saving = false;
         let seq = self.load_seq;
         self.loading = true;
+        self.read_only = false;
+        self.loaded_meta = None;
         self.error = None;
         cx.notify();
         let (ctx, host, p) = (crate::services::ctx(cx), self.host_id.clone(), path.clone());
         cx.spawn_in(window, async move |this, cx| {
             let result = ops_core::rt::run(async move {
-                ops_ssh::sftp::sftp_read_file_bytes(ctx, host, p, Some(MAX_FILE_BYTES)).await
+                let bytes = ops_ssh::sftp::sftp_read_file_bytes(
+                    ctx.clone(),
+                    host.clone(),
+                    p.clone(),
+                    Some(MAX_FILE_BYTES),
+                )
+                .await?;
+                let meta = tokio::task::spawn_blocking(move || {
+                    ops_ssh::sftp::sftp_stat(&ctx.sftp, host, p)
+                        .ok()
+                        .map(|entry| (entry.modified, entry.size))
+                })
+                .await
+                .ok()
+                .flatten();
+                Ok::<_, String>((bytes, meta))
             })
             .await
             .and_then(|r| r);
@@ -272,15 +297,22 @@ impl EditorWindow {
                 }
                 this.loading = false;
                 match result {
-                    Ok(bytes) => {
+                    Ok((bytes, meta)) => {
                         let name = base_name(&path);
-                        let text = decode_text(&bytes);
+                        let (text, read_only, warning) = match decode_text(&bytes) {
+                            Ok(text) => (text, false, None),
+                            Err(reason) => (
+                                String::from_utf8_lossy(&bytes).into_owned(),
+                                true,
+                                Some(reason.to_string()),
+                            ),
+                        };
                         let language = guess_language(Some(&name));
                         let state = cx.new(|cx| EditorState::new(window, cx).language(language));
                         state.update(cx, |s, cx| s.set_value(text.clone(), window, cx));
                         this._sub =
                             Some(cx.subscribe(&state, |this, state, ev: &InputEvent, cx| {
-                                if matches!(ev, InputEvent::Change) {
+                                if matches!(ev, InputEvent::Change) && !this.read_only {
                                     let v = state.read(cx).value();
                                     let dirty = v.len() != this.original_len
                                         || text_hash(v.as_ref()) != this.original_hash
@@ -296,6 +328,9 @@ impl EditorWindow {
                         this.original_hash = text_hash(&text);
                         this.original = text;
                         this.dirty = false;
+                        this.read_only = read_only;
+                        this.loaded_meta = meta;
+                        this.error = warning;
                         this.current_path = Some(path.clone());
                         this.current_name = Some(name);
                         this.update_title(window);
@@ -359,6 +394,12 @@ impl EditorWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Task<Result<(), String>> {
+        if self.read_only {
+            let msg = "当前文件为只读预览（二进制或非 UTF-8 编码），禁止保存".to_string();
+            self.error = Some(msg.clone());
+            cx.notify();
+            return cx.spawn(async move |_, _| Err(msg));
+        }
         if self.saving {
             return cx.spawn(async move |_, _| Err("正在保存，请稍候".to_string()));
         }
@@ -369,6 +410,7 @@ impl EditorWindow {
         let save_seq = self.save_seq;
         let load_seq = self.load_seq;
         let save_path = path.clone();
+        let expected_meta = self.loaded_meta.clone();
         let content = editor.read(cx).value().to_string();
         self.saving = true;
         self.error = None;
@@ -377,17 +419,45 @@ impl EditorWindow {
         let saved = content.clone();
         cx.spawn_in(window, async move |this, cx| {
             let result = blocking(move || {
+                // 保存前校验远端文件 mtime 与 size，避免静默覆盖并发变更；
+                // 若远端文件已被删除（不存在），放行写入以允许恢复或重试保存。
+                if let Some(expected) = expected_meta {
+                    match ops_ssh::sftp::sftp_stat(&ctx.sftp, host.clone(), path.clone()) {
+                        Ok(current) => {
+                            let actual = (current.modified, current.size);
+                            if actual != expected {
+                                return Err(
+                                    "远端文件已被外部修改（mtime 或 size 不一致），请重新加载后再保存"
+                                        .to_string(),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            let lower = err.to_lowercase();
+                            let missing = lower.contains("no such file")
+                                || lower.contains("not found")
+                                || lower.contains("does not exist");
+                            if !missing {
+                                return Err(err);
+                            }
+                        }
+                    }
+                }
                 ops_ssh::sftp::sftp_write_file(
                     &ctx.db,
                     &ctx.sftp,
                     &ctx.registry,
-                    host,
-                    path,
+                    host.clone(),
+                    path.clone(),
                     content,
-                )
+                )?;
+                let next_meta = ops_ssh::sftp::sftp_stat(&ctx.sftp, host, path)
+                    .ok()
+                    .map(|entry| (entry.modified, entry.size));
+                Ok(next_meta)
             })
             .await;
-            let r = result.clone();
+            let r = result.as_ref().map(|_| ()).map_err(Clone::clone);
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.save_seq == save_seq {
                     this.saving = false;
@@ -399,7 +469,8 @@ impl EditorWindow {
                     return;
                 }
                 match result {
-                    Ok(()) => {
+                    Ok(next_meta) => {
+                        this.loaded_meta = next_meta;
                         this.original_len = saved.len();
                         this.original_hash = text_hash(&saved);
                         this.original = saved;
@@ -752,7 +823,7 @@ impl Render for EditorWindow {
                                 .primary()
                                 .small()
                                 .label(format!("{} ⌘S", t!("editor.save")))
-                                .disabled(!self.dirty || self.saving)
+                                .disabled(!self.dirty || self.saving || self.read_only)
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.save(window, cx).detach()
                                 })),

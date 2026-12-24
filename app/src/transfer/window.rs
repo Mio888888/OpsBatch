@@ -32,6 +32,7 @@ pub struct BatchTransferWindow {
     timeout: Entity<InputState>,
     transferring: bool,
     active_task: Option<String>,
+    run_task: Option<Task<()>>,
     results: Vec<HostResult>,
     targets_expanded: bool,
     _subs: Vec<Subscription>,
@@ -94,6 +95,7 @@ impl BatchTransferWindow {
             timeout,
             transferring: false,
             active_task: None,
+            run_task: None,
             results: Vec::new(),
             targets_expanded: false,
             _subs: subs,
@@ -193,7 +195,7 @@ impl BatchTransferWindow {
             concurrency: Some(concurrency),
         };
         let c = ctx.clone();
-        cx.spawn_in(window, async move |this, cx| {
+        self.run_task = Some(cx.spawn_in(window, async move |this, cx| {
             let start = blocking(move || ops_ssh::transfer::file_transfer(c.clone(), &c.db, request)).await;
             match start {
                 Ok(_) => {
@@ -203,6 +205,7 @@ impl BatchTransferWindow {
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.transferring = false;
                         this.active_task = None;
+                        this.run_task = None;
                         toast::error(window, cx, t!("batchTransfer.msgFailed", error = e));
                         cx.notify();
                     });
@@ -219,6 +222,7 @@ impl BatchTransferWindow {
                             merge_results(&mut this.results, results);
                             this.transferring = false;
                             this.active_task = None;
+                            this.run_task = None;
                             if failed > 0 {
                                 toast::error(window, cx, t!("batchTransfer.msgDoneFailed", count = failed));
                             } else {
@@ -236,14 +240,15 @@ impl BatchTransferWindow {
                     }
                 }
             }
-        })
-        .detach();
+        }));
     }
 
     pub fn clear(&mut self, cx: &mut Context<Self>) {
+        // 传输进行中禁止清空状态与结果，避免与正在运行的后台事件监听任务失步。
+        if self.transferring || self.active_task.is_some() {
+            return;
+        }
         self.results.clear();
-        self.active_task = None;
-        self.transferring = false;
         cx.notify();
     }
 }
@@ -617,6 +622,7 @@ impl Render for BatchTransferWindow {
                                     Button::new("batch-clear")
                                         .xsmall()
                                         .label(t!("batchTransfer.clear"))
+                                        .disabled(self.transferring || self.active_task.is_some())
                                         .on_click(cx.listener(|this, _, _, cx| this.clear(cx))),
                                 )
                             }),

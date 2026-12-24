@@ -21,6 +21,7 @@ pub struct InputGuard {
     rules: Vec<CompiledDangerRule>,
     line: String,
     pending_confirm: Option<String>,
+    pending_paste_confirm: Option<String>,
 }
 
 impl Default for InputGuard {
@@ -36,6 +37,7 @@ impl InputGuard {
             rules: default_compiled_danger_rules(),
             line: String::new(),
             pending_confirm: None,
+            pending_paste_confirm: None,
         }
     }
 
@@ -79,6 +81,39 @@ impl InputGuard {
     pub fn reset_line(&mut self) {
         self.line.clear();
         self.pending_confirm = None;
+        self.pending_paste_confirm = None;
+    }
+
+    /// 校验粘贴文本是否命中高危命令规则：仅在包含换行符或未开启 `BRACKETED_PASTE` 时拦截，
+    /// 首次命中返回规则名列表并要求用户再次粘贴相同内容确认。
+    pub fn check_paste(&mut self, text: &str, bracketed: bool) -> Option<Vec<String>> {
+        if bracketed && !text.contains(['\r', '\n']) {
+            self.pending_paste_confirm = None;
+            return None;
+        }
+        if self.pending_paste_confirm.as_deref() == Some(text) {
+            self.pending_paste_confirm = None;
+            return None;
+        }
+        let mut matched = check_dangerous_command(&self.rules, text);
+        for line in text.split(['\r', '\n']) {
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            for rule in check_dangerous_command(&self.rules, trimmed) {
+                if !matched.contains(&rule) {
+                    matched.push(rule);
+                }
+            }
+        }
+        if matched.is_empty() {
+            self.pending_paste_confirm = None;
+            None
+        } else {
+            self.pending_paste_confirm = Some(text.to_string());
+            Some(matched)
+        }
     }
 }
 

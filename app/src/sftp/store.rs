@@ -37,6 +37,18 @@ fn sanitize_preview_filename(raw: &str) -> String {
     }
 }
 
+/// 在 Unix 平台上收紧临时预览目录（0o700）与文件（0o600）权限，避免其他本地用户读取远端敏感文件。
+#[cfg(unix)]
+fn set_unix_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)) {
+        log::warn!("failed to set mode {:o} on {}: {err}", mode, path.display());
+    }
+}
+
+#[cfg(not(unix))]
+fn set_unix_mode(_path: &Path, _mode: u32) {}
+
 async fn cleanup_orphan_preview_dirs(root: PathBuf, max_age: std::time::Duration) {
     let Ok(mut entries) = tokio::fs::read_dir(&root).await else {
         return;
@@ -178,6 +190,13 @@ pub fn close_if_initialized(cx: &mut App) {
     }
 }
 
+/// 退出流程专用：同步限时删除当前会话残留的外部预览临时目录。
+pub fn cleanup_previews_on_quit(cx: &mut App) {
+    if let Some(store) = cx.try_global::<SftpHandle>().map(|h| h.0.clone()) {
+        store.update(cx, |s, _| s.cleanup_temp_previews_sync());
+    }
+}
+
 const BOOKMARKS_KEY: &str = "sftpBookmarks";
 
 fn new_id(prefix: &str) -> String {
@@ -302,18 +321,30 @@ impl SftpStore {
         .detach();
     }
 
-    fn cleanup_temp_previews(&mut self) {
+    /// 同步限时清理全部外部预览临时目录，消除进程退出后分离线程未完成导致的残留。
+    pub fn cleanup_temp_previews_sync(&mut self) {
         let dirs = std::mem::take(&mut self.preview_temp_dirs);
-        if !dirs.is_empty() {
-            std::thread::spawn(move || {
+        if dirs.is_empty() {
+            return;
+        }
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("opsbatch-preview-cleanup".into())
+            .spawn(move || {
                 for (dir, _) in dirs {
                     let _ = std::fs::remove_dir_all(dir);
                 }
+                let _ = tx.send(());
             });
-        }
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+    }
+
+    fn cleanup_temp_previews(&mut self) {
+        self.cleanup_temp_previews_sync();
     }
 
     pub fn close_session(&mut self, cx: &mut Context<Self>) {
+        self.cleanup_temp_previews();
         let Some(host) = self.host_id.take() else {
             return;
         };
@@ -453,6 +484,25 @@ impl SftpStore {
         let canonical = ops_ssh::local_fs::local_authorize_directory(&ctx.local_fs, dir)?;
         self.navigate(Side::Local, &canonical, cx);
         Ok(())
+    }
+
+    /// 在后台阻塞池中校验并授权本地目录，避免主线程同步执行文件系统解析阻塞 UI。
+    pub fn authorize_local_async(
+        &mut self,
+        dir: PathBuf,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<(), String>> {
+        let ctx = crate::services::ctx(cx);
+        cx.spawn(async move |this, cx| {
+            let result =
+                blocking(move || ops_ssh::local_fs::local_authorize_directory(&ctx.local_fs, &dir))
+                    .await;
+            if let Ok(canonical) = &result {
+                let canonical = canonical.clone();
+                let _ = this.update(cx, |this, cx| this.navigate(Side::Local, &canonical, cx));
+            }
+            result.map(|_| ())
+        })
     }
 
     // ---- transfers ----
@@ -911,12 +961,22 @@ impl SftpStore {
             new_id("preview"),
         );
         cx.spawn(async move |this, cx| {
+            let target_perm = target.clone();
             let result = ops_core::rt::run(async move {
+                if let Some(root) = dir.parent() {
+                    tokio::fs::create_dir_all(root)
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    set_unix_mode(root, 0o700);
+                }
                 tokio::fs::create_dir_all(&dir)
                     .await
                     .map_err(|e| e.to_string())?;
+                set_unix_mode(&dir, 0o700);
                 let res = ops_ssh::sftp::sftp_download(ctx, host, remote, local, task_id).await;
-                if res.is_err() {
+                if res.is_ok() {
+                    set_unix_mode(&target_perm, 0o600);
+                } else {
                     let _ = tokio::fs::remove_dir_all(&dir).await;
                 }
                 res

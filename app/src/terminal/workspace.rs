@@ -376,13 +376,85 @@ impl TerminalWorkspace {
 
     fn make_pane(
         &mut self,
+        tab_key: String,
+        is_split: bool,
         session_id: String,
         cx: &mut Context<Self>,
     ) -> (Entity<TerminalPane>, Subscription) {
         let ctx = self.ctx.clone();
         let pane = cx.new(|cx| TerminalPane::new(ctx, session_id, cx));
-        let sub = cx.subscribe(&pane, |_, _, _: &PaneEvent, cx| cx.notify());
+        let sub = cx.subscribe(&pane, move |this, source, ev: &PaneEvent, cx| match ev {
+            PaneEvent::Closed => {
+                this.on_pane_closed(&tab_key, is_split, source.entity_id(), cx);
+            }
+            PaneEvent::TitleChanged(title) => {
+                this.on_pane_title_changed(&tab_key, is_split, source.entity_id(), title, cx);
+            }
+            PaneEvent::UserInput(_) | PaneEvent::UserPaste(_) => cx.notify(),
+        });
         (pane, sub)
+    }
+
+    fn on_pane_closed(
+        &mut self,
+        tab_key: &str,
+        is_split: bool,
+        pane_id: gpui_kit::EntityId,
+        cx: &mut Context<Self>,
+    ) {
+        let message = t!("terminalRuntime.closed");
+        let mut changed = false;
+        if let Some(tab) = self.tab_mut(tab_key) {
+            if is_split {
+                if let Some(split) = tab.split.as_mut() {
+                    if split
+                        .pane
+                        .as_ref()
+                        .is_some_and(|p| p.entity_id() == pane_id)
+                        && split.state != ConnState::Error
+                    {
+                        split.state = ConnState::Error;
+                        split.error = Some(message);
+                        changed = true;
+                    }
+                }
+            } else if tab.pane.as_ref().is_some_and(|p| p.entity_id() == pane_id)
+                && tab.state != ConnState::Error
+            {
+                // 同步标记主窗格为断开态，使 Shell exit 后再次点击资产树可正常发起重连。
+                tab.state = ConnState::Error;
+                tab.error = Some(message);
+                changed = true;
+            }
+        }
+        if changed {
+            self.changed(cx);
+        }
+    }
+
+    fn on_pane_title_changed(
+        &mut self,
+        tab_key: &str,
+        is_split: bool,
+        pane_id: gpui_kit::EntityId,
+        title: &Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        if is_split {
+            return;
+        }
+        let Some(new_title) = title.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if let Some(tab) = self.tab_mut(tab_key) {
+            if tab.pane.as_ref().is_some_and(|p| p.entity_id() == pane_id)
+                && tab.kind == TabKind::Local
+                && tab.host_name != new_title
+            {
+                tab.host_name = new_title.to_string();
+                self.changed(cx);
+            }
+        }
     }
 
     fn finish_connect(
@@ -404,7 +476,7 @@ impl TerminalWorkspace {
         }
         match result {
             Ok(session_id) => {
-                let (pane, sub) = self.make_pane(session_id, cx);
+                let (pane, sub) = self.make_pane(key.to_string(), false, session_id, cx);
                 let tab = self.tab_mut(key).expect("checked above");
                 tab.attempt = None;
                 tab.pane = Some(pane);
@@ -480,7 +552,7 @@ impl TerminalWorkspace {
         }
         match result {
             Ok(sid) => {
-                let (pane, sub) = self.make_pane(sid, cx);
+                let (pane, sub) = self.make_pane(key.to_string(), true, sid, cx);
                 if let Some(split) = self.tab_mut(key).and_then(|t| t.split.as_mut()) {
                     split.attempt = None;
                     split.state = ConnState::Connected;

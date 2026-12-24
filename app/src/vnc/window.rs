@@ -68,10 +68,18 @@ impl VncState {
     }
 }
 
+/// 计算剪贴板文本指纹 `(byte_len, hash)`，用于轮询短路去重，避免超限大文本反复全量拷贝与计数。
+fn clipboard_fingerprint(text: &str) -> (usize, u64) {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    text.hash(&mut hasher);
+    (text.len(), hasher.finish())
+}
+
 /// Text from the other side is only mirrored when it is small enough and actually new.
 pub fn is_syncable_clipboard_text(text: &str, last: Option<&str>) -> bool {
-    // 先判重再统计字符数，避免剪贴板未变动时每次轮询都遍历整段文本。
-    last != Some(text) && text.chars().count() <= CLIPBOARD_MAX_CHARS
+    // 先判重再短路统计字符数，避免剪贴板未变动或超限时遍历整段大文本。
+    last != Some(text) && text.chars().take(CLIPBOARD_MAX_CHARS + 1).count() <= CLIPBOARD_MAX_CHARS
 }
 
 pub struct VncWindow {
@@ -92,6 +100,8 @@ pub struct VncWindow {
     pointer: (u16, u16),
     down_keys: HashMap<String, (u32, Option<Modifiers>)>,
     last_clipboard: Option<String>,
+    /// 最近一次轮询观察到的本机剪贴板指纹（含超限文本），防止每 500ms 重复处理大文本。
+    last_clipboard_fingerprint: Option<(usize, u64)>,
     clipboard_open: bool,
     clipboard_input: Entity<TextareaState>,
     clipboard_input_synced_local: Option<String>,
@@ -176,6 +186,7 @@ impl VncWindow {
             pointer: (0, 0),
             down_keys: HashMap::new(),
             last_clipboard: None,
+            last_clipboard_fingerprint: None,
             clipboard_open: false,
             clipboard_input,
             clipboard_input_synced_local: None,
@@ -252,6 +263,7 @@ impl VncWindow {
         self.down_keys.clear();
         self.wheel.reset();
         self.last_clipboard = None;
+        self.last_clipboard_fingerprint = None;
         self.clipboard_open = false;
         self.clipboard_input_synced_local = None;
         self.remote_clipboard = None;
@@ -455,8 +467,16 @@ impl VncWindow {
         let Some(text) = cx.read_from_clipboard().and_then(|c| c.text()) else {
             return;
         };
+        let fp = clipboard_fingerprint(&text);
+        if !force && self.last_clipboard_fingerprint == Some(fp) {
+            return;
+        }
+        self.last_clipboard_fingerprint = Some(fp);
+        if text.chars().take(CLIPBOARD_MAX_CHARS + 1).count() > CLIPBOARD_MAX_CHARS {
+            return;
+        }
         let last = (!force).then_some(self.last_clipboard.as_deref()).flatten();
-        if !is_syncable_clipboard_text(&text, last) {
+        if last == Some(text.as_str()) {
             return;
         }
         if force && text.is_empty() {
@@ -579,6 +599,7 @@ impl VncWindow {
         }
         self.release_all_input();
         self.last_clipboard = None;
+        self.last_clipboard_fingerprint = None;
         self.send(VncCommand::Copy {
             remote_is_mac: self.remote_is_mac,
         });

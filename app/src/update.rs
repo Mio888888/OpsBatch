@@ -535,18 +535,43 @@ impl UpdateStore {
         .detach();
     }
 
-    /// 手动安装回退模式下，重新在系统文件管理器中打开或展示已下载的安装包。
-    pub fn open_manual_installer(&self) {
+    /// 手动安装回退模式下，校验安装包非符号链接且位于 `download_dir` 内后，再调用系统打开器并反馈错误。
+    pub fn open_manual_installer(&mut self, cx: &mut Context<Self>) {
         let Some(PreparedUpdate::ManualInstall { installer_path, .. }) = self.prepared.as_ref()
         else {
             return;
         };
         let path = installer_path.clone();
-        let _ = std::thread::Builder::new()
-            .name("opsbatch-open-installer".into())
-            .spawn(move || {
-                let _ = open_installer(&path);
-            });
+        let download_dir = self.download_dir.clone();
+        cx.spawn(async move |this, cx| {
+            let outcome = crate::services::blocking(move || {
+                let meta = std::fs::symlink_metadata(&path)
+                    .map_err(|e| format!("无法读取安装包信息: {e}"))?;
+                if meta.file_type().is_symlink() {
+                    return Err("拒绝打开符号链接路径的安装包".to_string());
+                }
+                let canonical_dir = download_dir
+                    .canonicalize()
+                    .map_err(|e| format!("无法解析更新目录: {e}"))?;
+                let canonical_path = path
+                    .canonicalize()
+                    .map_err(|e| format!("无法解析安装包路径: {e}"))?;
+                if !canonical_path.starts_with(&canonical_dir) {
+                    return Err("安装包不在受信任的更新下载目录内".to_string());
+                }
+                open_installer(&canonical_path)
+            })
+            .await;
+            if let Err(err) = outcome {
+                log::warn!("failed to open manual installer: {err}");
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some(err.clone());
+                    cx.emit(UpdateEvent::InstallFailed(err));
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
     }
 }
 
@@ -946,7 +971,7 @@ impl Render for UpdateModal {
                             Button::new("update-open-installer")
                                 .label(t!("appUpdate.openInstaller"))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.store.read(cx).open_manual_installer()
+                                    this.store.update(cx, |s, cx| s.open_manual_installer(cx))
                                 })),
                         )
                     })

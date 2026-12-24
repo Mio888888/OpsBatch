@@ -116,6 +116,7 @@ pub fn run_quit_cleanup(cx: &mut App) {
     {
         ws.update(cx, |w, cx| w.close_all_sessions(cx));
     }
+    crate::sftp::store::cleanup_previews_on_quit(cx);
     crate::sftp::store::close_if_initialized(cx);
     crate::mcp_bridge::shutdown_if_initialized(cx);
     crate::logging::flush_ui_logs();
@@ -165,6 +166,7 @@ pub fn run(ctx: Arc<Ctx>) {
 
             // Closing the last window quits unless "minimize to tray" is on.
             cx.on_window_closed(move |cx, _| {
+                window::prune_closed(cx);
                 if cx.windows().is_empty() && !crate::ui_state::minimize_to_tray(cx) {
                     graceful_quit(cx);
                 }

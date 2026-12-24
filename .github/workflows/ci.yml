@@ -41,3 +41,4 @@ jobs:
           # tests assume the macOS default.
           SHELL: ${{ matrix.os == 'macos-latest' && '/bin/zsh' || '/bin/bash' }}
       - run: cargo test --locked -p ops-core --features real-vault --no-fail-fast
+      - run: cargo test --locked -p opsbatch --features real-vault --test vault

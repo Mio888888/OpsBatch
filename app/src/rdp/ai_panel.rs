@@ -910,6 +910,18 @@ impl RdpAiPanel {
         cx.notify();
     }
 
+    /// 关窗时取消所有进行中的 AI/目标/批处理任务，并清理 `AiChatStore` 中对应会话记录。
+    pub fn cleanup(&mut self, cx: &mut Context<Self>) {
+        self.stop_goal(cx);
+        self.send_gen = self.send_gen.wrapping_add(1);
+        self.send_task = None;
+        self.batch_task = None;
+        self.batch_id = None;
+        self.tasks.clear();
+        let sid = self.sid.clone();
+        self.store.update(cx, |s, cx| s.clear_session(&sid, cx));
+    }
+
     fn send_goal_message(&mut self, target: &str, round: u32, check: bool, cx: &mut Context<Self>) {
         if self.is_sending_screenshot() {
             return;

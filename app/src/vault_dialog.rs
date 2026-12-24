@@ -49,6 +49,9 @@ impl VaultDialog {
     }
 
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        // 未解锁状态下若宿主窗口被关闭至托盘，释放对话框实体时必须重置 dialog_open 防止永久死锁。
+        cx.on_release(|_, cx| crate::vault::dialog_closed(cx))
+            .detach();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("keychainNotice.inputPlaceholder"))

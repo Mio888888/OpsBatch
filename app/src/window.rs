@@ -89,6 +89,25 @@ pub fn init(cx: &mut App) {
     cx.set_global(WindowRegistry::default());
 }
 
+/// 清理注册表中已关闭失效的窗口句柄，防止长期开闭弹窗后残留无效条目。
+pub fn prune_closed(cx: &mut App) {
+    let Some(labels) = cx
+        .try_global::<WindowRegistry>()
+        .map(|reg| reg.windows.keys().cloned().collect::<Vec<_>>())
+    else {
+        return;
+    };
+    let live: std::collections::HashSet<_> = cx.windows().into_iter().collect();
+    let reg = cx.global_mut::<WindowRegistry>();
+    for label in labels {
+        if let Some(handle) = reg.windows.get(&label) {
+            if !live.contains(handle) {
+                reg.windows.remove(&label);
+            }
+        }
+    }
+}
+
 /// Is a window with this label open?
 pub fn is_open(label: &str, cx: &mut App) -> bool {
     let handle = cx.global::<WindowRegistry>().windows.get(label).copied();

@@ -60,11 +60,11 @@ jobs:
       - id: plan
         env:
           PUBLISH: ${{ startsWith(github.ref, 'refs/tags/v') || inputs.publish }}
-          ALLOW_UNSIGNED_RELEASE: ${{ vars.ALLOW_UNSIGNED_RELEASE }}
+          OPSBATCH_REQUIRE_CODESIGN: ${{ vars.OPSBATCH_REQUIRE_CODESIGN }}
         run: |
           set -eu
           PUBLISH=${PUBLISH:-false}
-          ALLOW_UNSIGNED_RELEASE=${ALLOW_UNSIGNED_RELEASE:-false}
+          OPSBATCH_REQUIRE_CODESIGN=${OPSBATCH_REQUIRE_CODESIGN:-false}
           version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
           echo "$version" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$' || {
             echo "::error::version $version in Cargo.toml is not valid SemVer"
@@ -72,7 +72,7 @@ jobs:
           }
           tag="v$version"
           require_codesign=false
-          if [ "$PUBLISH" = true ] && [ "$ALLOW_UNSIGNED_RELEASE" != true ]; then
+          if [ "$PUBLISH" = true ] && [ "$OPSBATCH_REQUIRE_CODESIGN" = true ]; then
             require_codesign=true
           fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
@@ -149,7 +149,7 @@ jobs:
         env:
           OPSBATCH_TARGET: ${{ matrix.target }}
           MACOS_SIGN_IDENTITY: ${{ secrets.MACOS_SIGN_IDENTITY }}
-          OPSBATCH_REQUIRE_CODESIGN: ${{ (needs.plan.outputs.require_codesign == 'true' || secrets.MACOS_SIGN_IDENTITY != '' || vars.OPSBATCH_REQUIRE_CODESIGN == 'true') && '1' || '0' }}
+          OPSBATCH_REQUIRE_CODESIGN: ${{ (needs.plan.outputs.require_codesign == 'true' || secrets.MACOS_CERT_P12 != '' || secrets.MACOS_SIGN_IDENTITY != '' || vars.OPSBATCH_REQUIRE_CODESIGN == 'true') && '1' || '0' }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}

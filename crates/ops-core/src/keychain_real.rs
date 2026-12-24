@@ -1026,25 +1026,34 @@ fn legacy_get_secret(account: &str) -> Result<String, SecretError> {
 }
 
 #[cfg(target_os = "macos")]
+const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
+
+#[cfg(target_os = "macos")]
+fn map_macos_keychain_error(error: security_framework::base::Error) -> SecretError {
+    // 直接比较 OSStatus，避免依赖受系统语言影响的本地化错误文案（例如中文系统返回“在钥匙串中找不到指定的项。”）。
+    if error.code() == ERR_SEC_ITEM_NOT_FOUND {
+        SecretError::Missing
+    } else {
+        SecretError::Backend(format!(
+            "macOS keychain 读取失败 (code={}): {}",
+            error.code(),
+            error
+        ))
+    }
+}
+
+#[cfg(target_os = "macos")]
 fn macos_keychain() -> Result<SecKeychain, String> {
     SecKeychain::default_for_domain(SecPreferencesDomain::User)
-        .map_err(|e| format!("macOS keychain 打开失败: {}", e))
+        .map_err(|e| format!("macOS keychain 打开失败 (code={}): {}", e.code(), e))
 }
 
 #[cfg(target_os = "macos")]
 fn macos_get_secret(account: &str) -> Result<String, SecretError> {
     let keychain = macos_keychain().map_err(SecretError::Backend)?;
     let (password, _) =
-        find_generic_password(Some(&[keychain]), system_keychain_service(), account).map_err(
-            |e| {
-                let text = e.to_string();
-                if text.contains("-25300") || text.contains("could not be found") {
-                    SecretError::Missing
-                } else {
-                    SecretError::Backend(format!("macOS keychain 读取失败: {}", text))
-                }
-            },
-        )?;
+        find_generic_password(Some(&[keychain]), system_keychain_service(), account)
+            .map_err(map_macos_keychain_error)?;
     String::from_utf8(password.to_vec())
         .map_err(|e| SecretError::Backend(format!("macOS keychain UTF-8 解码失败: {}", e)))
 }
@@ -1195,6 +1204,28 @@ mod tests {
                 .as_nanos()
         );
         std::env::temp_dir().join(unique)
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_keychain_error_uses_osstatus_code_instead_of_localized_text() {
+        let missing = map_macos_keychain_error(security_framework::base::Error::from_code(
+            ERR_SEC_ITEM_NOT_FOUND,
+        ));
+        assert_eq!(missing, SecretError::Missing);
+
+        for code in [-25293, -128] {
+            let err = map_macos_keychain_error(security_framework::base::Error::from_code(code));
+            match err {
+                SecretError::Backend(msg) => {
+                    assert!(
+                        msg.contains(&format!("code={code}")),
+                        "expected error code in message: {msg}"
+                    );
+                }
+                other => panic!("expected SecretError::Backend for code {code}, got {other:?}"),
+            }
+        }
     }
 
     #[test]

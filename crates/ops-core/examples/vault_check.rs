@@ -121,6 +121,12 @@ fn main() {
                     k::delete_github_token("r1").is_ok() && k::get_github_token("r1").is_err(),
                     String::new(),
                 );
+                let never_stored = k::get_ssh_host_key("never-stored.invalid:22");
+                check(
+                    "missing ssh host key falls back cleanly to SecretError::Missing",
+                    never_stored == Err(k::SecretError::Missing),
+                    format!("{never_stored:?}"),
+                );
                 let vault = std::fs::read_to_string(
                     std::path::Path::new(&dir).join("opsbatch-secrets.vault.json"),
                 )

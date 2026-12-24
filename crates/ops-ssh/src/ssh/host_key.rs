@@ -80,7 +80,11 @@ fn fingerprint_mismatch(fingerprint: &str) -> String {
 fn fingerprint_read_error(error: SecretError) -> String {
     match error {
         SecretError::Locked => SecretError::Locked.to_string(),
-        _ => "SSH 主机密钥指纹读取失败，请检查本地安全存储。".to_string(),
+        SecretError::Backend(detail) => {
+            log::warn!("SSH host key fingerprint read failed: {}", detail);
+            "SSH 主机密钥指纹读取失败，请检查本地安全存储。".to_string()
+        }
+        SecretError::Missing => "SSH 主机密钥指纹读取失败，请检查本地安全存储。".to_string(),
     }
 }
 

@@ -17,7 +17,7 @@ uuid.workspace = true
 chrono.workspace = true
 log.workspace = true
 russh = { version = "=0.61.1", features = ["aws-lc-rs"] }
-russh-sftp = "2.3"
+russh-sftp = "3.0"
 rusqlite = { version = "0.31", features = ["bundled"] }
 dashmap = "6"
 regex = "1"

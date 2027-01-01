@@ -2546,6 +2546,9 @@ name = "fastrand"
 version = "2.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223"
+dependencies = [
+ "getrandom 0.4.3",
+]
 
 [[package]]
 name = "fax"
@@ -2657,22 +2660,11 @@ dependencies = [
 
 [[package]]
 name = "flume"
-version = "0.11.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "da0e4dd2a88388a1f4ccc7c9ce104604dab68d9f408dc34cd45823d5a9069095"
-dependencies = [
- "futures-core",
- "futures-sink",
- "nanorand",
- "spin 0.9.9",
-]
-
-[[package]]
-name = "flume"
 version = "0.12.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5e139bc46ca777eb5efaf62df0ab8cc5fd400866427e56c68b22e414e53bd3be"
 dependencies = [
+ "fastrand",
  "futures-core",
  "futures-sink",
  "spin 0.9.9",
@@ -4128,7 +4120,7 @@ dependencies = [
  "async-task",
  "backtrace",
  "chrono",
- "flume 0.12.0",
+ "flume",
  "futures",
  "parking_lot 0.12.5",
  "rand 0.9.5",
@@ -6155,15 +6147,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "nanorand"
-version = "0.7.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6a51313c5820b0b02bd422f4b44776fbf47961755c74ce64afc73bfad10226c3"
-dependencies = [
- "getrandom 0.2.17",
-]
-
-[[package]]
 name = "nasm-rs"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -7020,7 +7003,7 @@ dependencies = [
  "chrono",
  "dashmap",
  "fancy-regex 0.20.2",
- "flume 0.11.1",
+ "flume",
  "futures",
  "ops-core",
  "regex",
@@ -7059,7 +7042,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "dashmap",
- "flume 0.11.1",
+ "flume",
  "keyring",
  "libc",
  "log",
@@ -7113,7 +7096,7 @@ dependencies = [
  "arboard",
  "bytes",
  "dashmap",
- "flume 0.11.1",
+ "flume",
  "fs4",
  "ironrdp",
  "ironrdp-dvc",
@@ -7145,7 +7128,7 @@ dependencies = [
  "bytes",
  "chrono",
  "dashmap",
- "flume 0.11.1",
+ "flume",
  "log",
  "ops-core",
  "portable-pty",
@@ -7175,7 +7158,7 @@ dependencies = [
  "anyhow",
  "des",
  "flate2",
- "flume 0.11.1",
+ "flume",
  "md-5 0.11.0",
  "num-bigint 0.5.1",
  "ops-core",
@@ -7209,7 +7192,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "env_logger",
- "flume 0.11.1",
+ "flume",
  "futures",
  "gpui-kit",
  "image",
@@ -9875,7 +9858,7 @@ dependencies = [
 name = "spike-rdp-gpu"
 version = "1.1.4"
 dependencies = [
- "flume 0.11.1",
+ "flume",
  "gpui-kit",
  "image",
  "openh264",
@@ -9886,7 +9869,7 @@ name = "spike-terminal"
 version = "1.1.4"
 dependencies = [
  "alacritty_terminal",
- "flume 0.11.1",
+ "flume",
  "gpui-kit",
  "parking_lot 0.13.0",
  "portable-pty",

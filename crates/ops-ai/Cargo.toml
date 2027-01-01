@@ -19,5 +19,5 @@ flume.workspace = true
 rusqlite = { version = "0.31", features = ["bundled"] }
 reqwest = { version = "0.13", features = ["json", "blocking", "stream"] }
 regex = "1"
-fancy-regex = "0.20"
+fancy-regex = "0.22"
 dashmap = "6"
